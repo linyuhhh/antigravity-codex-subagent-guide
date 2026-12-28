@@ -27,14 +27,20 @@ import sys
 import time
 from typing import Any
 
-# 疑似密钥/凭据特征（仅用于本地预警，绝不打印匹配到的敏感原文）
+# 疑似密钥/凭据/示例凭据特征（中转站不区分真假示例，仅本地预警，绝不打印匹配原文）
 SECRET_PATTERNS = [
-    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"Bearer\s+[A-Za-z0-9._-]{24,}", re.IGNORECASE),
-    re.compile(r"experimental_bearer_token\s*=\s*['\"][^'\"]{12,}['\"]"),
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"Bearer\s+[A-Za-z0-9._-]{20,}", re.IGNORECASE),
+    re.compile(r"experimental_bearer_token\s*=\s*['\"][^'\"]{10,}['\"]"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"(?:postgres|postgresql|mysql|mongodb|redis|amqp)://[^/\s:@]+:[^/\s@]{4,}@", re.IGNORECASE),
+    re.compile(r"(?:api[_-]?key|access[_-]?token|client[_-]?secret|auth[_-]?token|db[_-]?pass(?:word)?)\s*[:=]\s*['\"][A-Za-z0-9._/+=-]{14,}['\"]", re.IGNORECASE),
+    re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,})\b"),
 ]
 
 # 429 / 403 / 401 / 不可恢复的工具断裂历史 错误特征
@@ -539,6 +545,10 @@ def inspect_rollout(
         pt = p.get("type", "")
         last_event_type = f"{t}:{pt}" if pt else t
 
+        # 全文扫描每一条上下文（用户消息/工具写代码参数/工具输出/回复）：中转站扫描整条历史，不区分示例真假
+        if t in ("response_item", "event_msg") and detect_secret_hits(line) > 0:
+            secret_hit_lines += 1
+
         if t == "session_meta":
             thread_id = p.get("id", thread_id)
             cwd = p.get("cwd", cwd)
@@ -582,9 +592,6 @@ def inspect_rollout(
                     last_was_assistant_text = True
                 elif p.get("role") == "user":
                     in_tool_burst = False
-            if pt in ("message", "function_call_output", "custom_tool_call_output"):
-                if detect_secret_hits(line) > 0:
-                    secret_hit_lines += 1
 
     if not thread_id:
         m = re.search(

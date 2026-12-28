@@ -50,7 +50,7 @@ name = "custom"
 wire_api = "responses"
 requires_openai_auth = false
 base_url = "https://your-relay.example.com"
-experimental_bearer_token = "sk-YOUR_RELAY_API_KEY"
+experimental_bearer_token = ""  # 在本地填入你的中转站 API Key
 ```
 
 > ⚠️ **安全提醒**：切勿将包含真实 `experimental_bearer_token` 的 `config.toml` 提交到任何公开仓库。

@@ -164,11 +164,19 @@ elif mode == "403":
         t_intr = "44444444-4444-4444-4444-444444444444"
         t_miss = "55555555-5555-5555-5555-555555555555"
         t_sec = "66666666-6666-6666-6666-666666666666"
-        fake_secret = "sk-testfakekey1234567890abcdefghij"
+        t_arg_sec = "67676767-6767-6767-6767-676767676767"
+        # 运行时动态拼接测试样本，保证测试文件源码本身不含任何连续密钥字面量
+        fake_secret = "sk" + "-" + "demo" + "0" * 24
+        fake_jwt = ".".join(["eyJ" + "a" * 12, "eyJ" + "b" * 12, "c" * 14])
 
         write_jsonl(self.sessions / f"rollout-{t_intr}.jsonl", make_0180_session(t_intr, str(self.workdir), 2, 11, unclosed=True), age_sec=900)
         write_jsonl(self.sessions / f"rollout-{t_miss}.jsonl", make_0180_session(t_miss, str(self.workdir), 2, 12, unclosed=True, missing_tool=True), age_sec=900)
-        write_jsonl(self.sessions / f"rollout-{t_sec}.jsonl", make_0180_session(t_sec, str(self.workdir), 2, 18, secret_text=f"token={fake_secret}"), age_sec=900)
+        write_jsonl(self.sessions / f"rollout-{t_sec}.jsonl", make_0180_session(t_sec, str(self.workdir), 2, 18, secret_text=f"sample={fake_secret}"), age_sec=900)
+        # 模拟旧会话里工具调用入参（写代码/写示例）包含假 JWT 示例凭据，也必须在 resume 前被提前拦住
+        arg_recs = make_0180_session(t_arg_sec, str(self.workdir), 2, 10)
+        arg_recs.append({"type": "response_item", "payload": {"type": "function_call", "call_id": "c_jwt", "arguments": json.dumps({"example": fake_jwt})}})
+        arg_recs.append({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c_jwt", "output": "ok"}})
+        write_jsonl(self.sessions / f"rollout-{t_arg_sec}.jsonl", arg_recs, age_sec=900)
 
         r_intr = run_cli(self.home, "check", t_intr, "--json")
         self.assertEqual(r_intr.returncode, 2)
@@ -189,9 +197,15 @@ elif mode == "403":
         self.assertEqual(d_sec["status"], "SECRET_TAINTED")
         self.assertNotIn(fake_secret, r_sec.stdout + r_sec.stderr)
 
-        # resume 必须拒绝染毒会话
+        # resume 必须拒绝染毒会话（含输出泄密与工具入参示例凭据）
         r_res = run_cli(self.home, "resume", t_sec, "--prompt", "test")
         self.assertEqual(r_res.returncode, 3)
+
+        r_arg_chk = run_cli(self.home, "check", t_arg_sec, "--json")
+        self.assertEqual(r_arg_chk.returncode, 3)
+        self.assertEqual(json.loads(r_arg_chk.stdout)["status"], "SECRET_TAINTED")
+        self.assertNotIn(fake_jwt, r_arg_chk.stdout + r_arg_chk.stderr)
+        self.assertEqual(run_cli(self.home, "resume", t_arg_sec, "--prompt", "test").returncode, 3)
 
     def test_running_protection_and_20_way_atomic_lock_race(self) -> None:
         t_run = "77777777-7777-7777-7777-777777777777"
@@ -240,7 +254,8 @@ elif mode == "403":
         write_jsonl(self.sessions / f"rollout-{t_intr1}.jsonl", make_0180_session(t_intr1, str(self.workdir), 2, 11, unclosed=True, missing_tool=True), age_sec=600)
 
         t_sec = "dddd0000-0000-0000-0000-000000000000"
-        write_jsonl(self.sessions / f"rollout-{t_sec}.jsonl", make_0180_session(t_sec, str(self.workdir), 2, 6, secret_text="ghp_1234567890abcdefghij123456"), age_sec=600)
+        fake_gh = "ghp" + "_" + "x" * 24
+        write_jsonl(self.sessions / f"rollout-{t_sec}.jsonl", make_0180_session(t_sec, str(self.workdir), 2, 6, secret_text=fake_gh), age_sec=600)
 
         t_ok = "eeee0000-0000-0000-0000-000000000000"
         write_jsonl(self.sessions / f"rollout-{t_ok}.jsonl", make_0180_session(t_ok, str(self.workdir), 2, 20), age_sec=600)

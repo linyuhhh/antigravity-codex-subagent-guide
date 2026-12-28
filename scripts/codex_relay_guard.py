@@ -709,11 +709,39 @@ def inspect_rollout(
     }
 
 
+RE_ROLLOUT_TS = re.compile(r"rollout-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})")
+
+
+def parse_rollout_filename_ts(path: pathlib.Path) -> float | None:
+    """从 Codex 原生文件名 rollout-YYYY-MM-DDTHH-MM-SS-...jsonl 提取真实创建时间，防止 cp 合并刷新 mtime 导致陈年老会话混入。"""
+    m = RE_ROLLOUT_TS.search(path.name)
+    if not m:
+        return None
+    try:
+        y, mo, d, hh, mm, ss = (int(x) for x in m.groups())
+        return time.mktime((y, mo, d, hh, mm, ss, 0, 0, -1))
+    except Exception:
+        return None
+
+
 def find_rollouts(sessions_dir: pathlib.Path, hours: float) -> list[pathlib.Path]:
     if not sessions_dir.exists():
         return []
-    cutoff = time.time() - hours * 3600.0 if hours > 0 else 0.0
-    files = [p for p in sessions_dir.rglob("rollout-*.jsonl") if p.is_file() and p.stat().st_mtime >= cutoff]
+    now = time.time()
+    cutoff = now - hours * 3600.0 if hours > 0 else 0.0
+    # 若文件创建时间早于 (hours + 24h) 前，即便刚被 cp 拷贝刷新了 mtime 也属于已过冷静期的陈年旧会话，直接跳过
+    fn_cutoff = now - (hours + 24.0) * 3600.0 if hours > 0 else 0.0
+    files: list[pathlib.Path] = []
+    for p in sessions_dir.rglob("rollout-*.jsonl"):
+        if not p.is_file():
+            continue
+        if hours > 0:
+            fn_ts = parse_rollout_filename_ts(p)
+            if fn_ts is not None and fn_ts < fn_cutoff:
+                continue
+            if p.stat().st_mtime < cutoff:
+                continue
+        files.append(p)
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return files
 

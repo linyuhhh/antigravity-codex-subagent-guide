@@ -450,6 +450,22 @@ print("slow ok")
         self.assertEqual(rec2["skipped_unrecoverable_count"], 1)
         self.assertEqual([x["thread_id"] for x in rec2["dispatch_resume_queue"]], [t_clean])
 
+    def test_copied_old_rollout_skipped_by_filename_date(self) -> None:
+        """模拟合并旧目录时 cp 刷掉了 mtime：3 天前的 rollout 文件即使 mtime 是刚刚，也必须被文件名时间戳自动过滤，防止误回补陈年老会话。"""
+        t_old = "a1a1a1a1-1111-1111-1111-111111111111"
+        t_now = "a2a2a2a2-2222-2222-2222-222222222222"
+        old_name = time.strftime("rollout-%Y-%m-%dT%H-%M-%S", time.localtime(time.time() - 5 * 86400)) + f"-{t_old}.jsonl"
+        now_name = time.strftime("rollout-%Y-%m-%dT%H-%M-%S", time.localtime(time.time() - 1200)) + f"-{t_now}.jsonl"
+
+        # 两个文件 mtime 都是 10 分钟前（模拟刚被 cp 合并），但 old_name 实际是 5 天前创建的
+        write_jsonl(self.sessions / old_name, make_0180_session(t_old, str(self.workdir), 2, 7), age_sec=600)
+        write_jsonl(self.sessions / now_name, make_0180_session(t_now, str(self.workdir), 2, 8), age_sec=600)
+
+        r_plan = run_cli(self.home, "--max-concurrency", "6", "plan", "--hours", "24", "--json")
+        self.assertEqual(r_plan.returncode, 0, r_plan.stdout + r_plan.stderr)
+        q_ids = [x["thread_id"] for x in json.loads(r_plan.stdout)["dispatch_resume_queue"]]
+        self.assertEqual(q_ids, [t_now], f"Expired copied rollout should be skipped, got {q_ids}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

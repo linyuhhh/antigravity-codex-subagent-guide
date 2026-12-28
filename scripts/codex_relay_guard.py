@@ -75,7 +75,6 @@ SECRET_PATTERNS = [
     re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,})\b"),
 ]
 
-CACHE_SCHEMA_VERSION = 4
 
 # 429 / 403 / 401 / 不可恢复的工具断裂历史 错误特征
 RE_429 = re.compile(r"(?:http\s*429|\b429\b|too many requests|rate[_ -]?limit)", re.IGNORECASE)
@@ -84,11 +83,18 @@ RE_403_401 = re.compile(
     re.IGNORECASE,
 )
 RE_UNRECOVERABLE_HISTORY = re.compile(
-    r"(?:no tool output found for function call|missing tool[_ ]?output|unmatched tool call|tool_call_id.*not found|工具执行结果缺失)",
+    r"(?:no tool output found for function call|missing tool[_ ]?output|unmatched tool call|tool_call_id.*not found|工具执行结果缺失|不支持上下文压缩|context_length_exceeded)",
+    re.IGNORECASE,
+)
+RE_CAPPED_100 = re.compile(r"(?:已达\s*100\s*次上限|100\s*次上限|max_requests_per_session)", re.IGNORECASE)
+RE_RELAY_SECRET_ERROR = re.compile(
+    r"(?:疑似真实密钥|疑似密钥|登录凭据|接口认证头|敏感违规|私钥/凭据)",
     re.IGNORECASE,
 )
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
+
+CACHE_SCHEMA_VERSION = 5
 
 
 def find_missing_config_env_keys(codex_home: str | None, env: dict[str, str]) -> list[str]:
@@ -606,6 +612,13 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     last_meaningful_kind = ""  # assistant_message | reasoning | tool_call | tool_output | user_message | aborted
     turn_aborted_at_end = False
     last_task_complete_has_msg = False
+    last_task_complete_clean = False
+    last_task_error_msg = ""
+    relay_secret_rejected = False
+    capped_100 = False
+    context_wall_hit = False
+    rounds_in_current_turn = 0
+    failed_empty_turns = 0
     task_started = 0
     task_complete = 0
     call_ids: set[str] = set()
@@ -618,7 +631,6 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
             for line in fh:
                 if not line or line == "\n":
                     continue
-                # 极速跳过无关超大行（如 world_state 等），不做 json.loads 与正则
                 if (
                     '"response_item"' not in line
                     and '"event_msg"' not in line
@@ -648,31 +660,67 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                     in_tool_burst = False
                 elif t == "token_usage_record":
                     top_token_usage_count += 1
+                    rounds_in_current_turn += 1
                 elif t == "event_msg":
                     if pt == "task_started":
                         task_started += 1
                         in_tool_burst = False
                         turn_aborted_at_end = False
                         last_task_complete_has_msg = False
+                        last_task_complete_clean = False
+                        last_task_error_msg = ""
+                        rounds_in_current_turn = 0
                     elif pt == "task_complete":
                         task_complete += 1
                         in_tool_burst = False
-                        if p.get("error"):
+                        err_val = p.get("error")
+                        err_str = ""
+                        if isinstance(err_val, dict):
+                            err_str = str(err_val.get("message") or err_val)
+                        elif err_val:
+                            err_str = str(err_val)
+                        if err_str:
+                            last_task_error_msg = err_str[:200]
+                            last_task_complete_has_msg = False
+                            last_task_complete_clean = False
+                            if RE_RELAY_SECRET_ERROR.search(err_str):
+                                relay_secret_rejected = True
+                            elif RE_CAPPED_100.search(err_str):
+                                capped_100 = True
+                            elif RE_UNRECOVERABLE_HISTORY.search(err_str):
+                                context_wall_hit = True
+                            if rounds_in_current_turn == 0:
+                                failed_empty_turns += 1
                             turn_aborted_at_end = True
                             last_meaningful_kind = "aborted"
-                            last_task_complete_has_msg = False
-                        elif p.get("last_agent_message"):
-                            last_meaningful_kind = "assistant_message"
-                            last_was_assistant_text = True
+                        else:
+                            last_task_complete_clean = True
                             turn_aborted_at_end = False
-                            last_task_complete_has_msg = True
+                            if p.get("last_agent_message"):
+                                last_meaningful_kind = "assistant_message"
+                                last_was_assistant_text = True
+                                last_task_complete_has_msg = True
                     elif pt == "agent_message":
                         last_meaningful_kind = "assistant_message"
                         last_was_assistant_text = True
                         turn_aborted_at_end = False
+                    elif pt == "item_completed":
+                        item = p.get("item") if isinstance(p.get("item"), dict) else {}
+                        it = str(item.get("type") or "").lower()
+                        if it in ("agent_message", "assistant_message") or (it == "message" and item.get("role") == "assistant"):
+                            last_meaningful_kind = "assistant_message"
+                            last_was_assistant_text = True
+                            turn_aborted_at_end = False
                     elif pt in ("turn_aborted", "error", "stream_error", "task_failed"):
                         turn_aborted_at_end = True
                         last_meaningful_kind = "aborted"
+                        err_hint = str(p.get("message") or p.get("error") or "")
+                        if RE_RELAY_SECRET_ERROR.search(err_hint):
+                            relay_secret_rejected = True
+                        elif RE_CAPPED_100.search(err_hint):
+                            capped_100 = True
+                        elif RE_UNRECOVERABLE_HISTORY.search(err_hint):
+                            context_wall_hit = True
                     elif pt == "user_message":
                         user_msg_event_count += 1
                         last_meaningful_kind = "user_message"
@@ -685,8 +733,10 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                             if tt != last_total_tokens:
                                 event_token_count_unique += 1
                                 last_total_tokens = tt
+                                rounds_in_current_turn += 1
                         else:
                             event_token_count_unique += 1
+                            rounds_in_current_turn += 1
                 elif t == "response_item":
                     cid = p.get("call_id")
                     if pt in ("function_call", "custom_tool_call") and cid:
@@ -724,7 +774,9 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         if m:
             thread_id = m.group(1)
 
-    user_turns = turn_context_count or user_msg_event_count or task_started
+    raw_user_turns = turn_context_count or user_msg_event_count or task_started
+    # 扣除末尾 0 轮空失败 turn（如缺 env_key / 429 未发出），避免把空失败误算作有效用户轮
+    user_turns = max(0, raw_user_turns - failed_empty_turns) if failed_empty_turns > 0 else raw_user_turns
     if top_token_usage_count > 0:
         assistant_rounds = top_token_usage_count
         round_source = "token_usage_record"
@@ -735,16 +787,32 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         assistant_rounds = fallback_tool_rounds + (1 if last_was_assistant_text else 0)
         round_source = "response_item_fallback"
 
-    # 判断末尾是否“假闭合但回复中途结束”：
-    # 1) 明确出现 turn_aborted / error / task_complete.error
-    # 2) 未收到任何收尾助手回复（无 agent_message / assistant message / task_complete.last_agent_message），且停在 reasoning / tool_call / tool_output / user_message
-    incomplete_tail = bool(
+    # 若末轮为空失败尝试(如 429/缺 env，没产生任何助手输出)，且前序已完成则不算中途断流，交由轮数判定是否达标
+    transient_empty_fail = bool(
         turn_aborted_at_end
-        or (
-            not last_task_complete_has_msg
-            and last_meaningful_kind in ("reasoning", "tool_call", "tool_output", "user_message", "aborted")
-        )
+        and rounds_in_current_turn == 0
+        and last_task_error_msg
+        and (RE_429.search(last_task_error_msg) or RE_MISSING_ENV.search(last_task_error_msg))
     )
+
+    # 精准判定末尾断流：
+    # 已明确归类为空429/缺env试探、100次上限、压缩墙或站方密钥拒收的，不再误走末尾断流分支
+    if transient_empty_fail or capped_100 or context_wall_hit or relay_secret_rejected:
+        incomplete_tail = False
+    else:
+        incomplete_tail = bool(
+            turn_aborted_at_end
+            or (
+                not last_task_complete_has_msg
+                and not last_task_complete_clean
+                and last_meaningful_kind in ("reasoning", "tool_call", "tool_output", "user_message", "aborted")
+            )
+            or (
+                last_task_complete_clean
+                and not last_task_complete_has_msg
+                and last_meaningful_kind in ("reasoning", "tool_call")
+            )
+        )
 
     static_rec = {
         "size": st.st_size,
@@ -759,6 +827,10 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         "task_complete": task_complete,
         "missing_tool_count": len(call_ids - output_ids),
         "secret_hit_lines": secret_hit_lines,
+        "relay_secret_rejected": relay_secret_rejected,
+        "capped_100": capped_100,
+        "context_wall_hit": context_wall_hit,
+        "last_task_error_msg": last_task_error_msg,
         "last_event": last_event_type,
         "last_meaningful_kind": last_meaningful_kind,
         "incomplete_tail": incomplete_tail,
@@ -811,6 +883,10 @@ def inspect_rollout(
     task_complete = int(static_rec["task_complete"])
     missing_tool_count = int(static_rec["missing_tool_count"])
     secret_hit_lines = int(static_rec["secret_hit_lines"])
+    relay_secret_rejected = bool(static_rec.get("relay_secret_rejected", False))
+    capped_100 = bool(static_rec.get("capped_100", False))
+    context_wall_hit = bool(static_rec.get("context_wall_hit", False))
+    last_task_error_msg = str(static_rec.get("last_task_error_msg") or "")
     last_event_type = static_rec["last_event"]
     last_meaningful_kind = str(static_rec.get("last_meaningful_kind") or "")
     incomplete_tail = bool(static_rec.get("incomplete_tail", False))
@@ -837,9 +913,17 @@ def inspect_rollout(
         reasons.append(f"会话正在运行中({running_reason})")
     elif unrec_info:
         reasons.append(f"已标记不可恢复({unrec_info.get('reason', '')})")
-    else:
+    elif relay_secret_rejected or secret_hit_lines > 0:
+        if relay_secret_rejected:
+            reasons.append(f"中转站已拒收密钥/认证头/违规({last_task_error_msg[:60]})")
         if secret_hit_lines > 0:
             reasons.append(f"疑似命中密钥/凭据({secret_hit_lines}行)")
+    elif capped_100:
+        if assistant_rounds < min_assistant_rounds:
+            reasons.append("已达 100 次上限且未满标，无法继续")
+    elif context_wall_hit:
+        reasons.append("已触及中转站上下文压缩墙，无法继续 resume")
+    else:
         if unclosed:
             reasons.append(f"会话中途被掐断(started={task_started},complete={task_complete})")
         elif incomplete_tail:
@@ -859,14 +943,18 @@ def inspect_rollout(
         status = "RUNNING"
         resumable = False
         advice = "该会话正在执行中！占 1 个并发槽位，严禁重入 resume 或强杀进程。"
-    elif unrec_info:
-        status = "UNRECOVERABLE"
-        resumable = False
-        advice = "此前续跑已被中转站拒收不闭合工具历史，自动跳过避免死循环浪费额度。"
-    elif secret_hit_lines > 0:
+    elif relay_secret_rejected or secret_hit_lines > 0:
         status = "SECRET_TAINTED"
         resumable = False
-        advice = "命中疑似密钥/凭据泄露，请勿续跑；清理项目敏感文件后新开会话。"
+        advice = "命中密钥/认证头/违规拦截，永久禁止续跑；清理敏感文件后新开会话。"
+    elif unrec_info or context_wall_hit or (capped_100 and assistant_rounds < min_assistant_rounds):
+        status = "UNRECOVERABLE"
+        resumable = False
+        advice = "该会话已撞上下文压缩墙/100次上限或断裂工具历史，自动跳过避免浪费额度。"
+    elif capped_100 and assistant_rounds >= min_assistant_rounds:
+        status = "OK"
+        resumable = False
+        advice = "已满 100 次上限且已达标，封存即可，严禁再次 resume。"
     elif len(reasons) == 0:
         status = "OK"
         resumable = False

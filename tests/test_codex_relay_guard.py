@@ -588,6 +588,61 @@ print("slow ok")
         )
         self.assertEqual(r_fail.returncode, 2, r_fail.stdout + r_fail.stderr)
 
+    def test_relay_terminal_errors_100cap_contextwall_authheader_and_empty_error(self) -> None:
+        """覆盖中转站真实终态：EMPTY_ERROR正常闭合(OK)、100次上限(OK不重补)、不支持上下文压缩(UNRECOVERABLE)、接口认证头(SECRET_TAINTED)、已满15轮空429(OK) vs 未满15轮空429(NEED_RESUME)。"""
+        # 1) 0.177.4 EMPTY_ERROR + item_completed 正常闭合 -> OK
+        t_clean = "10101010-1111-1111-1111-111111111111"
+        r_clean = make_0180_session(t_clean, str(self.workdir), 2, 18)
+        r_clean.append({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "agent_message"}}})
+        r_clean.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": None, "error": None}})
+        write_jsonl(self.sessions / f"rollout-{t_clean}.jsonl", r_clean, age_sec=600)
+
+        # 2) 已达 100 次上限 -> OK (封顶绝不再 resume)
+        t_cap = "10101010-2222-2222-2222-222222222222"
+        r_cap = make_0180_session(t_cap, str(self.workdir), 2, 95)
+        r_cap.append({"type": "event_msg", "payload": {"type": "task_started"}})
+        r_cap.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"message": "本会话累计调用已达 100 次上限"}}})
+        write_jsonl(self.sessions / f"rollout-{t_cap}.jsonl", r_cap, age_sec=600)
+
+        # 3) 本站不支持上下文压缩 -> UNRECOVERABLE (退出码 3)
+        t_ctx = "10101010-3333-3333-3333-333333333333"
+        r_ctx = make_0180_session(t_ctx, str(self.workdir), 2, 40)
+        r_ctx.append({"type": "event_msg", "payload": {"type": "task_started"}})
+        r_ctx.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"message": "本站不支持上下文压缩"}}})
+        write_jsonl(self.sessions / f"rollout-{t_ctx}.jsonl", r_ctx, age_sec=600)
+
+        # 4) 当前请求包含接口认证头代码 -> SECRET_TAINTED (退出码 3)
+        t_hdr = "10101010-4444-4444-4444-444444444444"
+        r_hdr = make_0180_session(t_hdr, str(self.workdir), 2, 20)
+        r_hdr.append({"type": "event_msg", "payload": {"type": "task_started"}})
+        r_hdr.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"message": "当前请求包含接口认证头代码"}}})
+        write_jsonl(self.sessions / f"rollout-{t_hdr}.jsonl", r_hdr, age_sec=600)
+
+        # 5) 原本已有 2轮 / 20助手轮，第 3 轮空试探撞 429 -> 扣除空失败 turn 后仍满标 => OK（不白补）
+        t_429_ok = "10101010-5555-5555-5555-555555555555"
+        r_429_ok = make_0180_session(t_429_ok, str(self.workdir), 2, 20)
+        r_429_ok.append({"type": "turn_context", "payload": {"turn": 2}})
+        r_429_ok.append({"type": "event_msg", "payload": {"type": "task_started"}})
+        r_429_ok.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"message": "exceeded retry limit, last status: 429 Too Many Requests"}}})
+        write_jsonl(self.sessions / f"rollout-{t_429_ok}.jsonl", r_429_ok, age_sec=600)
+
+        # 6) 原本只有 1轮 / 9助手轮，第 2 轮空试探撞 429 -> 扣除空失败 turn 后未满标 => NEED_RESUME（进队列补）
+        t_429_need = "10101010-6666-6666-6666-666666666666"
+        r_429_need = make_0180_session(t_429_need, str(self.workdir), 1, 9)
+        r_429_need.append({"type": "turn_context", "payload": {"turn": 1}})
+        r_429_need.append({"type": "event_msg", "payload": {"type": "task_started"}})
+        r_429_need.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"message": "exceeded retry limit, last status: 429 Too Many Requests"}}})
+        write_jsonl(self.sessions / f"rollout-{t_429_need}.jsonl", r_429_need, age_sec=600)
+
+        self.assertEqual(run_cli(self.home, "check", t_clean, "--json").returncode, 0)
+        self.assertEqual(run_cli(self.home, "check", t_cap, "--json").returncode, 0)
+        self.assertEqual(run_cli(self.home, "check", t_ctx, "--json").returncode, 3)
+        self.assertEqual(run_cli(self.home, "check", t_hdr, "--json").returncode, 3)
+        self.assertEqual(run_cli(self.home, "check", t_429_ok, "--json").returncode, 0)
+        r_need = run_cli(self.home, "check", t_429_need, "--json")
+        self.assertEqual(r_need.returncode, 2)
+        self.assertEqual(json.loads(r_need.stdout)["status"], "NEED_RESUME")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

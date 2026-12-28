@@ -87,6 +87,25 @@ RE_UNRECOVERABLE_HISTORY = re.compile(
     r"(?:no tool output found for function call|missing tool[_ ]?output|unmatched tool call|tool_call_id.*not found|工具执行结果缺失)",
     re.IGNORECASE,
 )
+RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
+RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
+
+
+def find_missing_config_env_keys(codex_home: str | None, env: dict[str, str]) -> list[str]:
+    """仅只读检查 config.toml 声明的 env_key 变量名是否存在于当前环境（绝不读取或输出任何密钥值）。"""
+    cfg = resolve_codex_home(codex_home) / "config.toml"
+    if not cfg.exists():
+        return []
+    try:
+        text = cfg.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    missing: list[str] = []
+    for name in RE_ENV_KEY_CFG.findall(text):
+        if not env.get(name):
+            if name not in missing:
+                missing.append(name)
+    return missing
 
 _CACHED_BOOT_ID: str | None = None
 
@@ -1226,6 +1245,18 @@ def cmd_resume(args: argparse.Namespace) -> int:
         print("ERROR: 未找到 codex 可执行文件，请通过 --codex-bin 指定路径。", file=sys.stderr)
         return 5
 
+    # 启动前预检 config.toml 声明的 env_key 环境变量是否存在（绝不打印密钥值）
+    env_preview = os.environ.copy()
+    if args.codex_home:
+        env_preview["CODEX_HOME"] = str(resolve_codex_home(args.codex_home))
+    missing_envs = find_missing_config_env_keys(args.codex_home, env_preview)
+    if missing_envs:
+        print(
+            f"ERROR [ENV_MISSING]: config.toml 需要环境变量 {', '.join(missing_envs)}，但当前环境未设置！已拒绝启动 codex。",
+            file=sys.stderr,
+        )
+        return 9
+
     locked, lock_err = acquire_thread_lock(args.codex_home, before["thread_id"])
     if not locked:
         print(f"ABORT [RUNNING]: thread_id={before['thread_id']} {lock_err}，跳过。", file=sys.stderr)
@@ -1274,6 +1305,14 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 7
+            if RE_MISSING_ENV.search(combined):
+                m_env = RE_MISSING_ENV.search(combined)
+                var_name = m_env.group(1) if m_env else "UNKNOWN"
+                print(
+                    f"\n[ENV_MISSING] codex 报错缺少环境变量 {var_name}，本次未连通中转站！请通过进程环境变量传入（勿写入 prompt/文件）。",
+                    file=sys.stderr,
+                )
+                return 9
             if RE_UNRECOVERABLE_HISTORY.search(combined):
                 mark_unrecoverable(args.codex_home, before["thread_id"], "中转站拒收不闭合工具调用历史")
                 print(f"\n[UNRECOVERABLE] thread={before['thread_id']} 工具历史断裂不可续跑，已加入黑名单跳过。", file=sys.stderr)
@@ -1295,6 +1334,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
         f"用户={after['user_turns']}轮 助手={after['assistant_rounds']}轮 "
         f"运行中={after['running']} 中断={after['interrupted']} 缺工具={after['missing_tool_count']}"
     )
+    # 严禁粉饰失败：只要 codex 进程非零退出，绝不返回 0 (OK)
+    if proc.returncode != 0:
+        return 2
     return 0 if after["status"] == "OK" else 2
 
 

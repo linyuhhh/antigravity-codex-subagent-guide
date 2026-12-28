@@ -539,6 +539,36 @@ print("slow ok")
         self.assertEqual(p["breakdown_by_status"]["NEED_RESUME"], 1)
         self.assertEqual(p["breakdown_by_status"]["INTERRUPTED_RESUMABLE"], 1)
 
+    def test_missing_env_key_preflight_and_nonzero_exit_never_ok(self) -> None:
+        """验证：config.toml 配了 env_key 但环境缺失时直接退出码 9 拦截；codex 进程 exit=1 绝不误报 0(OK)。"""
+        tid = "f9f9f9f9-9999-9999-9999-999999999999"
+        write_jsonl(self.sessions / f"rollout-{tid}.jsonl", make_0180_session(tid, str(self.workdir), 2, 10), age_sec=600)
+        (self.home / "config.toml").write_text('model_provider = "custom"\n[model_providers.custom]\nenv_key = "MY_RELAY_TEST_ENV_KEY"\n', encoding="utf-8")
+
+        # 1) 缺环境变量时在启动 codex 前直接拦截返回 9
+        r_miss = run_cli(self.home, "resume", tid, "--codex-bin", sys.executable, "--jitter", "0", "--prompt", "hi")
+        self.assertEqual(r_miss.returncode, 9, r_miss.stdout + r_miss.stderr)
+        self.assertIn("MY_RELAY_TEST_ENV_KEY", r_miss.stderr)
+
+        # 2) 补齐环境变量后，若 codex 非零退出(exit=1)，即使会话原本已有 18 轮，resume 也绝不返回 0(OK)
+        tid_ok = "fafafafa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        write_jsonl(self.sessions / f"rollout-{tid_ok}.jsonl", make_0180_session(tid_ok, str(self.workdir), 2, 18), age_sec=600)
+        py_fail = pathlib.Path(self._tmp.name) / "mock_codex_fail1.py"
+        py_fail.write_text('import sys\nprint("generic failure", file=sys.stderr)\nsys.exit(1)\n', encoding="utf-8")
+        if os.name == "nt":
+            mock_fail = pathlib.Path(self._tmp.name) / "mock_codex_fail1.cmd"
+            mock_fail.write_text(f'@echo off\r\n"{sys.executable}" "{py_fail}" %*\r\n', encoding="utf-8")
+        else:
+            mock_fail = pathlib.Path(self._tmp.name) / "mock_codex_fail1.sh"
+            mock_fail.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_fail}" "$@"\n', encoding="utf-8")
+            mock_fail.chmod(0o755)
+
+        r_fail = run_cli(
+            self.home, "resume", tid_ok, "--codex-bin", str(mock_fail), "--jitter", "0", "--prompt", "hi",
+            extra_env={"MY_RELAY_TEST_ENV_KEY": "placeholder_non_secret"},
+        )
+        self.assertEqual(r_fail.returncode, 2, r_fail.stdout + r_fail.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -116,3 +116,15 @@ python scripts/codex_relay_guard.py breaker --trip-403 --reason "worker-2 hit 40
 # 5. 403 人工排查换 Key 后手动解除硬停机
 python scripts/codex_relay_guard.py breaker --reset --max-concurrency 20
 ```
+
+---
+
+## 六、线上实战必守三条防坑铁律
+
+1. **所有给 Codex 的提示词必须明确禁止内部派生子代理**：
+   - 在每次任务/回补 prompt 里显式加上：`严禁调用 spawn_agent 派生内部子代理，请在当前单会话内直接完成修改、测试与验证`。
+   - 否则 Codex 内部派生出的子代理 `thread_id` 同样会消耗中转站额度并被单独判分，极易产生大量 `<15` 轮短会话与 `turn_aborted` 中断。
+2. **0 轮会话自动归类 `ZERO_ROUND_SKIP`，严禁复活**：
+   - 对应中转站后台“不计入 / 太短不计”，不影响通过率；脚本已自动跳过，避免浪费并发槽位。
+3. **同一会话多份 rollout 副本自动按 `thread_id` 去重**：
+   - Codex CLI `0.177.4` 每次 `resume` 会写新 rollout 文件；脚本自动聚合所有副本（任一副本命中密钥/认证头则整体永久标为 `SECRET_TAINTED` 禁跑）。

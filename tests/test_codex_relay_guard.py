@@ -677,11 +677,21 @@ print("slow ok")
         ]
         write_jsonl(self.sessions / f"rollout-2026-12-28T12-00-00-{t_aborted_spawn}.jsonl", recs_spawn, age_sec=600)
 
-        # 4) 子代理线程 -> SUBAGENT_SKIP（不入待回补队列，check/resume 返回 3）
+        # 4) 子代理线程默认按真实轮数评估（不误藏已合格或待救的 spawn_agent 线程），仅在显式 --skip-subagent 时跳过；
+        #    另外新增 0 轮(不计入/太短不计)线程 -> 默认自动 ZERO_ROUND_SKIP 不浪费槽位
         t_sub = "20202020-4444-4444-4444-444444444444"
-        sub_recs = make_0180_session(t_sub, str(self.workdir), 1, 3, unclosed=True)
+        sub_recs = make_0180_session(t_sub, str(self.workdir), 2, 18)
         sub_recs[0]["payload"]["source"] = {"subagent": {"parent": t_dup_ok}}
         write_jsonl(self.sessions / f"rollout-2026-12-28T12-10-00-{t_sub}.jsonl", sub_recs, age_sec=600)
+
+        t_zero = "20202020-9999-9999-9999-999999999999"
+        zero_recs = [
+            {"type": "session_meta", "payload": {"id": t_zero, "cwd": str(self.workdir), "source": "exec"}},
+            {"type": "turn_context", "payload": {"turn": 0}},
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+            {"type": "event_msg", "payload": {"type": "task_complete", "error": {"message": "429 Too Many Requests"}}},
+        ]
+        write_jsonl(self.sessions / f"rollout-2026-12-28T12-15-00-{t_zero}.jsonl", zero_recs, age_sec=600)
 
         # 5) 其余 4 类认证头/凭据盲区样本（运行时动态拼接，测试文件源码无连续凭据字面量）
         samples = [
@@ -706,27 +716,37 @@ print("slow ok")
         d_sp = json.loads(r_sp.stdout)
         self.assertEqual((d_sp["status"], d_sp["missing_tool_count"], d_sp["interrupted"]), ("OK", 0, False))
 
-        r_sub = run_cli(self.home, "check", t_sub, "--json")
-        self.assertEqual(r_sub.returncode, 3)
-        self.assertEqual(json.loads(r_sub.stdout)["status"], "SUBAGENT_SKIP")
-        self.assertEqual(run_cli(self.home, "resume", t_sub, "--prompt", "no").returncode, 3)
+        # 默认不藏 subagent（18 轮合格应判 OK），仅 --skip-subagent 时返回 3(SUBAGENT_SKIP)
+        r_sub_def = run_cli(self.home, "check", t_sub, "--json")
+        self.assertEqual(r_sub_def.returncode, 0)
+        self.assertEqual((json.loads(r_sub_def.stdout)["status"], json.loads(r_sub_def.stdout)["is_subagent"]), ("OK", True))
+        r_sub_skip = run_cli(self.home, "--skip-subagent", "check", t_sub, "--json")
+        self.assertEqual(r_sub_skip.returncode, 3)
+        self.assertEqual(json.loads(r_sub_skip.stdout)["status"], "SUBAGENT_SKIP")
+        self.assertEqual(run_cli(self.home, "--skip-subagent", "resume", t_sub, "--prompt", "no").returncode, 3)
+
+        # 0 轮会话自动归类 ZERO_ROUND_SKIP，不浪费并发槽位
+        r_zero = run_cli(self.home, "check", t_zero, "--json")
+        self.assertEqual(r_zero.returncode, 3)
+        self.assertEqual(json.loads(r_zero.stdout)["status"], "ZERO_ROUND_SKIP")
+        self.assertEqual(run_cli(self.home, "resume", t_zero, "--prompt", "no").returncode, 3)
 
         for tid, _ in samples:
             r_s = run_cli(self.home, "check", tid, "--json")
             self.assertEqual(r_s.returncode, 3, f"Expected SECRET_TAINTED for {tid}, got {r_s.stdout}")
             self.assertEqual(json.loads(r_s.stdout)["status"], "SECRET_TAINTED")
 
-        # plan 必须将 10 个文件去重折叠为 8 个唯一会话，且待回补队列为 0（全部 OK / SECRET_TAINTED / SUBAGENT_SKIP）
+        # plan 必须将 11 个文件去重折叠为 9 个唯一会话，且待回补队列为 0（3 OK + 5 SECRET_TAINTED + 1 ZERO_ROUND_SKIP）
         r_plan = run_cli(self.home, "--max-concurrency", "6", "plan", "--hours", "0", "--json")
         self.assertEqual(r_plan.returncode, 0)
         p = json.loads(r_plan.stdout)
-        self.assertEqual(p["scanned_total_files"], 10)
-        self.assertEqual(p["scanned_total_sessions"], 8)
+        self.assertEqual(p["scanned_total_files"], 11)
+        self.assertEqual(p["scanned_total_sessions"], 9)
         self.assertEqual(p["duplicate_files_collapsed"], 2)
         self.assertEqual(p["total_resumable_candidates"], 0)
-        self.assertEqual(p["breakdown_by_status"]["OK"], 2)
+        self.assertEqual(p["breakdown_by_status"]["OK"], 3)
         self.assertEqual(p["breakdown_by_status"]["SECRET_TAINTED"], 5)
-        self.assertEqual(p["breakdown_by_status"]["SUBAGENT_SKIP"], 1)
+        self.assertEqual(p["breakdown_by_status"]["ZERO_ROUND_SKIP"], 1)
 
 
 if __name__ == "__main__":

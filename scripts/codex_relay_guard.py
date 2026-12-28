@@ -128,7 +128,7 @@ RE_RELAY_SECRET_ERROR = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 6
+CACHE_SCHEMA_VERSION = 7
 
 
 def find_missing_config_env_keys(codex_home: str | None, env: dict[str, str]) -> list[str]:
@@ -703,10 +703,13 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                     thread_id = p.get("id", thread_id)
                     cwd = p.get("cwd", cwd)
                     src = p.get("source")
-                    if isinstance(src, str) and "subagent" in src.lower():
-                        is_subagent = True
-                    elif isinstance(src, dict) and any("subagent" in str(k).lower() for k in src.keys()):
-                        is_subagent = True
+                    if src is not None:
+                        if isinstance(src, str):
+                            is_subagent = "subagent" in src.lower()
+                        elif isinstance(src, dict):
+                            is_subagent = any("subagent" in str(k).lower() for k in src.keys())
+                        else:
+                            is_subagent = False
                 elif t == "turn_context":
                     turn_context_count += 1
                     in_tool_burst = False
@@ -921,6 +924,7 @@ def inspect_rollout(
     unrecoverable_map: dict[str, Any] | None = None,
     active_grace_sec: int = 300,
     after_reboot: bool = False,
+    skip_subagent: bool = False,
     scan_cache: dict[str, Any] | None = None,
     cache_dirty_out: list[bool] | None = None,
 ) -> dict[str, Any]:
@@ -983,8 +987,8 @@ def inspect_rollout(
     unrec_info = unrecoverable_map.get(thread_id)
 
     reasons: list[str] = []
-    if is_subagent:
-        reasons.append("子代理内部线程(source=subagent)，不参与顶层回补")
+    if skip_subagent and is_subagent:
+        reasons.append("子代理内部线程(source=subagent)，已按 --skip-subagent 跳过")
     elif running:
         reasons.append(f"会话正在运行中({running_reason})")
     elif unrec_info:
@@ -994,6 +998,8 @@ def inspect_rollout(
             reasons.append(f"中转站已拒收密钥/认证头/违规({last_task_error_msg[:60]})")
         if secret_hit_lines > 0:
             reasons.append(f"疑似命中密钥/凭据/认证头({secret_hit_lines}行)")
+    elif assistant_rounds == 0:
+        reasons.append("助手 0 轮(中转站不计入/太短不计)，无需消耗并发槽位回补")
     elif capped_100:
         if assistant_rounds < min_assistant_rounds:
             reasons.append("已达 100 次上限且未满标，无法继续")
@@ -1015,10 +1021,10 @@ def inspect_rollout(
         if assistant_rounds > max_assistant_rounds:
             reasons.append(f"超出上限({assistant_rounds}>{max_assistant_rounds})")
 
-    if is_subagent:
+    if skip_subagent and is_subagent:
         status = "SUBAGENT_SKIP"
         resumable = False
-        advice = "内部子代理 rollout，自动跳过，禁止对其顶层 resume。"
+        advice = "内部子代理 rollout（--skip-subagent 已开启），自动跳过。"
     elif running:
         status = "RUNNING"
         resumable = False
@@ -1031,6 +1037,10 @@ def inspect_rollout(
         status = "UNRECOVERABLE"
         resumable = False
         advice = "该会话已撞上下文压缩墙/100次上限或断裂工具历史，自动跳过避免浪费额度。"
+    elif assistant_rounds == 0:
+        status = "ZERO_ROUND_SKIP"
+        resumable = False
+        advice = "助手 0 轮（站方不计入/太短不计），自动跳过不浪费并发槽位。"
     elif capped_100 and assistant_rounds >= min_assistant_rounds:
         status = "OK"
         resumable = False
@@ -1117,7 +1127,6 @@ def dedupe_records_by_thread(records: list[dict[str, Any]]) -> list[dict[str, An
         best = dict(max(grp, key=_completeness))
         tainted_copy = next((x for x in grp if x.get("status") == "SECRET_TAINTED"), None)
         running_copy = next((x for x in grp if x.get("status") == "RUNNING"), None)
-        subagent_copy = next((x for x in grp if x.get("status") == "SUBAGENT_SKIP"), None)
         unrec_copy = next((x for x in grp if x.get("status") == "UNRECOVERABLE"), None)
 
         if tainted_copy is not None:
@@ -1135,13 +1144,6 @@ def dedupe_records_by_thread(records: list[dict[str, Any]]) -> list[dict[str, An
             best["running_reason"] = running_copy.get("running_reason", "")
             best["reasons"] = list(running_copy.get("reasons") or ["会话正在运行中"])
             best["advice"] = running_copy.get("advice", best.get("advice", ""))
-        elif subagent_copy is not None:
-            best["status"] = "SUBAGENT_SKIP"
-            best["qualified"] = False
-            best["resumable"] = False
-            best["is_subagent"] = True
-            best["reasons"] = list(subagent_copy.get("reasons") or ["子代理内部线程"])
-            best["advice"] = subagent_copy.get("advice", best.get("advice", ""))
         elif unrec_copy is not None and best.get("status") != "OK":
             best["status"] = "UNRECOVERABLE"
             best["qualified"] = False
@@ -1221,6 +1223,7 @@ def inspect_thread_paths(
     min_assistant_rounds: int = 15,
     active_grace_sec: int = 300,
     after_reboot: bool = False,
+    skip_subagent: bool = False,
 ) -> dict[str, Any]:
     active_procs = get_active_codex_processes()
     unnamed_cnt = count_unnamed_exec_procs(active_procs)
@@ -1236,6 +1239,7 @@ def inspect_thread_paths(
             unrecoverable_map=unrec_map,
             active_grace_sec=active_grace_sec,
             after_reboot=after_reboot,
+            skip_subagent=skip_subagent,
         )
         for p in paths
     ]
@@ -1263,6 +1267,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
             unnamed_exec_count=unnamed_cnt,
             unrecoverable_map=unrec_map,
             active_grace_sec=args.active_grace_sec,
+            skip_subagent=args.skip_subagent,
             scan_cache=scan_cache,
             cache_dirty_out=cache_dirty,
         )
@@ -1272,7 +1277,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         save_scan_cache(args.codex_home, scan_cache)
     records = dedupe_records_by_thread(raw_records)
     if args.only_unqualified:
-        records = [r for r in records if not r.get("qualified") and r.get("status") not in ("UNRECOVERABLE", "SUBAGENT_SKIP")]
+        records = [r for r in records if not r.get("qualified") and r.get("status") not in ("UNRECOVERABLE", "SUBAGENT_SKIP", "ZERO_ROUND_SKIP")]
     if args.skip_running:
         records = [r for r in records if not r.get("running")]
 
@@ -1329,6 +1334,7 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
             unrecoverable_map=unrec_map,
             active_grace_sec=args.active_grace_sec,
             after_reboot=after_reboot,
+            skip_subagent=args.skip_subagent,
             scan_cache=scan_cache,
             cache_dirty_out=cache_dirty,
         )
@@ -1406,6 +1412,7 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         ],
         "deferred_resume_count": max(0, len(candidates) - len(dispatch_resumes)),
         "skipped_unrecoverable_count": breakdown.get("UNRECOVERABLE", 0),
+        "skipped_zero_round_count": breakdown.get("ZERO_ROUND_SKIP", 0),
         "skipped_subagent_count": breakdown.get("SUBAGENT_SKIP", 0),
         "allow_new_session_slots": new_session_slots,
     }
@@ -1476,6 +1483,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         min_user_turns=args.min_user_turns,
         min_assistant_rounds=args.min_assistant_rounds,
         active_grace_sec=args.active_grace_sec,
+        skip_subagent=args.skip_subagent,
     )
     if args.json:
         print(json.dumps(r, ensure_ascii=False, indent=2))
@@ -1493,7 +1501,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 0
     if r["status"] == "RUNNING":
         return 6
-    if r["status"] in ("SECRET_TAINTED", "UNRECOVERABLE", "SUBAGENT_SKIP"):
+    if r["status"] in ("SECRET_TAINTED", "UNRECOVERABLE", "SUBAGENT_SKIP", "ZERO_ROUND_SKIP"):
         return 3
     return 2
 
@@ -1538,11 +1546,12 @@ def cmd_resume(args: argparse.Namespace) -> int:
         min_assistant_rounds=args.min_assistant_rounds,
         active_grace_sec=args.active_grace_sec,
         after_reboot=args.after_reboot,
+        skip_subagent=args.skip_subagent,
     )
     if before["status"] == "RUNNING":
         print(f"ABORT [RUNNING]: thread_id={args.thread_id} 正在运行中（{before['running_reason']}），拒绝并发 resume！", file=sys.stderr)
         return 6
-    if before["status"] in ("SECRET_TAINTED", "UNRECOVERABLE", "SUBAGENT_SKIP"):
+    if before["status"] in ("SECRET_TAINTED", "UNRECOVERABLE", "SUBAGENT_SKIP", "ZERO_ROUND_SKIP"):
         print(f"ERROR [{before['status']}]: thread_id={args.thread_id} 不可续跑（{'; '.join(before['reasons'])}）。", file=sys.stderr)
         return 3
 
@@ -1659,6 +1668,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-assistant-rounds", type=int, default=15, help="最低助手回复轮数（默认 15）")
     p.add_argument("--max-concurrency", type=int, default=20, help="总并发槽位上限（默认 20，回补与新开共享）")
     p.add_argument("--active-grace-sec", type=int, default=300, help="未名新建进程静默保护秒数（默认 300s）")
+    p.add_argument("--skip-subagent", action="store_true", help="可选：跳过纯 subagent 线程（默认关闭，因中转站同样对子代理 thread_id 判分且可 resume 救活）")
 
     sub = p.add_subparsers(dest="command", required=True)
 

@@ -823,6 +823,34 @@ print("slow ok")
         self.assertEqual(r_try2.returncode, 3)
         self.assertEqual(json.loads(run_cli(self.home, "check", t_intr_4, "--json").stdout)["status"], "UNRECOVERABLE")
 
+    def test_parallel_normal_and_resume_quota_high_and_low_concurrency(self) -> None:
+        """验证高并发(20)与低并发(6)下，--max-resume-slots 能让回补与正常新任务稳定并行互不饿死，且自动扣减在跑回补锁数。"""
+        # 制造 8 条待回补单 + 1 条正在跑的回补(带活原子锁)
+        t_running_res = "40404040-0000-0000-0000-000000000000"
+        write_jsonl(self.sessions / f"rollout-2026-12-28T15-00-00-{t_running_res}.jsonl", make_0180_session(t_running_res, str(self.workdir), 1, 6, unclosed=True), age_sec=600)
+        ok, _ = guard.acquire_thread_lock(str(self.home), t_running_res)
+        self.assertTrue(ok)
+        for i in range(1, 9):
+            tid = f"40404040-{i:04d}-0000-0000-000000000000"
+            write_jsonl(self.sessions / f"rollout-2026-12-28T15-0{i}-00-{tid}.jsonl", make_0180_session(tid, str(self.workdir), 1, 5 + i % 6), age_sec=600)
+
+        # 1) 高并发 20 + 回补上限 4：已有 1 路在跑回补 -> 新派 3 路回补(总回补=4) + 留 16 路给正常新任务(总并发=20)
+        r_hi = run_cli(self.home, "--max-concurrency", "20", "plan", "--hours", "24", "--only-under-target", "--max-resume-slots", "4", "--json")
+        self.assertEqual(r_hi.returncode, 0, r_hi.stdout + r_hi.stderr)
+        phi = json.loads(r_hi.stdout)
+        self.assertEqual(phi["active_resume_slots"], 1)
+        self.assertEqual(phi["dispatch_batch_size"], 3)
+        self.assertEqual(phi["allow_new_session_slots"], 16)
+        self.assertEqual(phi["active_slots"] + phi["dispatch_batch_size"] + phi["allow_new_session_slots"], 20)
+
+        # 2) 低并发 6 + 回补上限 2：已有 1 路在跑回补 -> 新派 1 路回补(总回补=2) + 留 4 路给正常新任务(总并发=6)
+        r_lo = run_cli(self.home, "--max-concurrency", "6", "plan", "--hours", "24", "--only-under-target", "--max-resume-slots", "2", "--json")
+        self.assertEqual(r_lo.returncode, 0, r_lo.stdout + r_lo.stderr)
+        plo = json.loads(r_lo.stdout)
+        self.assertEqual(plo["dispatch_batch_size"], 1)
+        self.assertEqual(plo["allow_new_session_slots"], 4)
+        self.assertEqual(plo["active_slots"] + plo["dispatch_batch_size"] + plo["allow_new_session_slots"], 6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

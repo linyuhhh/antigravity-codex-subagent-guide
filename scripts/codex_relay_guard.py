@@ -474,6 +474,21 @@ def read_active_lock(codex_home: str | None, thread_id: str) -> dict[str, Any] |
         return None
 
 
+def count_active_resume_locks(codex_home: str | None) -> int:
+    """统计当前存活的本机回补原子锁数量（即正在由 guard 管理的并行回补路数）。"""
+    gdir = resolve_guard_dir(codex_home)
+    active = 0
+    for lp in gdir.glob("lock_*.json"):
+        try:
+            data = json.loads(lp.read_text(encoding="utf-8"))
+            tid = str(data.get("thread_id") or "")
+            if tid and read_active_lock(codex_home, tid) is not None:
+                active += 1
+        except Exception:
+            pass
+    return active
+
+
 def purge_stale_locks(codex_home: str | None) -> int:
     """扫描 relay_guard/ 下全部锁文件，自动清理跨重启(boot_id不同)或已死PID的僵尸锁。"""
     gdir = resolve_guard_dir(codex_home)
@@ -1403,7 +1418,8 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
     records = dedupe_records_by_thread(raw_records)
 
     running_list = [r for r in records if r["status"] == "RUNNING"]
-    active_slots = max(len(running_list), len(active_procs))
+    active_resume_slots = count_active_resume_locks(args.codex_home)
+    active_slots = max(len(running_list), len(active_procs), active_resume_slots)
     effective_cap = min(args.max_concurrency, int(brk.get("recommended_max_concurrency") or args.max_concurrency))
     if after_reboot:
         # 云端重启刚恢复时采用保守冷启动并发（默认最多先放 5 路错峰探路，避免瞬间齐发 20 路撞 429）
@@ -1429,6 +1445,7 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
     else:
         dispatch_pool = candidates
 
+    max_resume_slots = int(getattr(args, "max_resume_slots", 0) or 0)
     if brk["state"] == "HALT_403":
         free_slots = 0
         dispatch_resumes: list[dict[str, Any]] = []
@@ -1441,7 +1458,11 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         exit_code = 7
     else:
         free_slots = max(0, effective_cap - active_slots)
-        dispatch_resumes = dispatch_pool[:free_slots]
+        if max_resume_slots > 0:
+            resume_budget = min(free_slots, max(0, max_resume_slots - active_resume_slots))
+        else:
+            resume_budget = free_slots
+        dispatch_resumes = dispatch_pool[:resume_budget]
         new_session_slots = max(0, free_slots - len(dispatch_resumes))
         exit_code = 0
 
@@ -1461,7 +1482,9 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         "breaker": brk,
         "requested_max_concurrency": args.max_concurrency,
         "effective_max_concurrency": effective_cap,
+        "max_resume_slots": max_resume_slots,
         "active_slots": active_slots,
+        "active_resume_slots": active_resume_slots,
         "free_slots": free_slots,
         "stagger_delay_sec": [2.0, 4.0] if after_reboot else [1.5, 3.0],
         "running_threads": [r["thread_id"] for r in running_list],
@@ -1773,6 +1796,7 @@ def build_parser() -> argparse.ArgumentParser:
     pp = sub.add_parser("plan", help="计算当前并发槽位：优先回补队列 + 剩余可新开槽位 + 熔断状态")
     pp.add_argument("--hours", type=float, default=24.0, help="扫描待回补会话的小时窗口（默认 24）")
     pp.add_argument("--only-under-target", action="store_true", help="硬过滤：dispatch_resume_queue 仅输出未满目标轮数(<15)的会话，彻底避免通宵巡检重补高轮数会话")
+    pp.add_argument("--max-resume-slots", type=int, default=0, help="回补最大并行槽位数（0=不限；设为 2~4 可保证高/低并发下正常新任务与回补稳定并行，互不饿死）")
     pp.add_argument("--json", action="store_true", help="输出结构化 JSON")
     pp.set_defaults(func=cmd_plan)
 
@@ -1780,6 +1804,7 @@ def build_parser() -> argparse.ArgumentParser:
     prec.add_argument("--hours", type=float, default=24.0, help="扫描待救活会话的小时窗口（默认 24）")
     prec.add_argument("--reboot-warmup-concurrency", type=int, default=5, help="重启后首批冷启动并发上限（默认 5，防重启瞬间 20 路齐发撞 429）")
     prec.add_argument("--only-under-target", action="store_true", help="硬过滤：仅派发未满目标轮数(<15)的会话")
+    prec.add_argument("--max-resume-slots", type=int, default=0, help="回补最大并行槽位数（0=不限）")
     prec.add_argument("--json", action="store_true", help="输出结构化 JSON")
     prec.set_defaults(func=cmd_recover)
 

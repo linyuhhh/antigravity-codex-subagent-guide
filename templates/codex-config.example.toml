@@ -1,0 +1,24 @@
+# Codex CLI 中转站配置模板（请复制到 ~/.codex/config.toml 并替换为你自己的中转站地址与 Key）
+# 注意：切勿将包含真实 API Key 的配置提交到 Git！
+
+cli_auth_credentials_store = "file"
+sandbox_mode = "danger-full-access"
+
+# 按你的中转站支持情况设置默认模型与推理深度
+model = "gpt-6.3-astra"
+model_reasoning_effort = "ultra"
+model_reasoning_summary = "auto"
+service_tier = "default"
+
+# 关键：显式指定走自定义中转站，禁止回退官方 OpenAI 账号
+model_provider = "custom"
+
+[model_providers.custom]
+name = "custom"
+wire_api = "responses"
+requires_openai_auth = false
+base_url = "https://your-relay.example.com"
+experimental_bearer_token = "sk-YOUR_RELAY_API_KEY"
+
+[features]
+respect_system_proxy = true

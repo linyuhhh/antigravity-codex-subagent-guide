@@ -1,0 +1,116 @@
+# Antigravity × 中转站 Codex 子代理完整实战指南
+
+> 在 **Google Antigravity** 中通过 `agy-powertools` 稳定调用 **本地 Codex CLI（走第三方/中转站 Responses API）** 作为自主编程子代理：完整配置、零轮询自动唤醒、防中转站判定不合格铁律，以及 Powertools 面板精准轮数统计与窄侧栏优化补丁。
+
+## 为什么做这套方案？
+
+在日常工程开发中，将 **Antigravity 主代理**（擅长多模态看图/视频、桌面 GUI 操控、全局统筹与验收）与 **本地 Codex CLI 子代理**（擅长深度代码重构、C++/着色器/脚本编写、编译与回归测试）分工协作，效率可以成倍提升。
+
+但在实际接入 **中转站 Codex（如 Pirten 等自定义 `responses` 协议中转站）** 时，容易踩到几个高频坑：
+1. 不小心回退到官方 OpenAI 账号或错误走了无工具的 `external_ask` 触发 `HTTP 400`；
+2. 开了 1–3 轮的短探活会话或单轮会话，触发中转站“助手回复轮数不足（<15 轮）/ 有效提问不足（<2 轮）”；
+3. Powertools 原生面板按 `steps.length` 统计步数（把调工具前的中间说明文本也算成一步），导致显示步数虚高 30%–45%，误以为已达标；
+4. Powertools 停靠在侧边栏（宽度 `≤720px`）时，子代理切换侧栏被 CSS 强制 `display: none` 隐藏。
+
+本仓库整理了一套经过真实多轮工程实战验证的**开箱即用配置、全局规则模板与面板增强方案**。
+
+---
+
+## 整体协作架构
+
+```mermaid
+flowchart LR
+    U[用户需求 / 截图 / 视频] --> AGY[Antigravity 主代理<br/>看图/GUI操控/统筹审查]
+    AGY -->|external_worker_run<br/>full-access + 自动唤醒| PT[agy-powertools MCP<br/>本地 Codex CLI 桥接]
+    PT -->|codex exec / resume| CLI[本地 Codex CLI<br/>读取 ~/.codex/config.toml]
+    CLI -->|model_provider = custom<br/>wire_api = responses| RELAY[自定义中转站 API]
+    CLI -->|读写代码/编译/测试| WS[本地工作区]
+    PT -->|原生 Reactive Wakeup| AGY
+    AGY -->|审查产出 + 第2轮验收反馈| PT
+```
+
+---
+
+## 快速上手（3 步配置）
+
+### 第 1 步：配置本地 Codex CLI 走中转站
+
+编辑 `~/.codex/config.toml`（Windows 为 `%USERPROFILE%\.codex\config.toml`），确保 `model_provider = "custom"` 且 `requires_openai_auth = false`，避免回退到官方账号。
+
+完整脱敏模板见 [templates/codex-config.example.toml](templates/codex-config.example.toml)：
+
+```toml
+sandbox_mode = "danger-full-access"
+model_provider = "custom"
+model = "gpt-6.3-astra"
+model_reasoning_effort = "ultra"
+
+[model_providers.custom]
+name = "custom"
+wire_api = "responses"
+requires_openai_auth = false
+base_url = "https://your-relay.example.com"
+experimental_bearer_token = "sk-YOUR_RELAY_API_KEY"
+```
+
+> ⚠️ **安全提醒**：切勿将包含真实 `experimental_bearer_token` 的 `config.toml` 提交到任何公开仓库。
+
+### 第 2 步：配置 Antigravity `agy-powertools` 子代理设置
+
+在 Antigravity 的 Powertools 设置中确认：
+- 启用 **外部子智能体（External Subagents）**；
+- 默认目标设为本地 Codex 模型（例如 `codex::gpt-6.3-astra`），推理档位按需设为 `ultra` / `xhigh` / `high`；
+- 权限上限设为 `full-access`（调用 `external_worker_run` 时显式传入 `permission: "full-access"`）；
+- 开启 **原生自动唤醒（Native Reactive Wakeup）**，避免主代理轮询浪费上下文。
+
+### 第 3 步：安装全局调用铁律（所有新会话自动生效）
+
+将本仓库中的 [rules/codex-relay-hygiene.md](rules/codex-relay-hygiene.md) 复制到 Antigravity 全局规则目录：
+
+- **Windows**：`%USERPROFILE%\.gemini\config\rules\codex-relay-hygiene.md`
+- **macOS / Linux**：`~/.gemini/config/rules/codex-relay-hygiene.md`
+
+文件包含 `trigger: always_on` 元数据，新开对话会自动加载并强制执行全部中转站防坑规则。
+
+---
+
+## 中转站防判定不合格核心铁律
+
+| 风险项 | 常见诱因 | 正确做法 |
+|---|---|---|
+| **助手回复轮数不足** | 新开 1–3 轮探活会话，或把中等任务拆成多个短会话 | 查连通只看本地配置与 `external_list_workers`；将诊断、改码、编译、测试合并在同一会话，确保真实助手轮数落在 **15–100 轮** |
+| **有效提问轮数不足** | 单轮派发完直接结束会话 | 同一会话按真实研发闭环至少进行 **2 轮有效交互**（第 1 轮实现部署，主代理审查后同 `sessionId` 发第 2 轮真实验收/复核） |
+| **步数虚高导致误判** | 把 Powertools 的 `steps.length` 当成中转站助手轮数 | 按「含 `toolCalls` 的 step 数 + 每轮末尾纯文本总结」核对真实助手轮数（见下方补丁） |
+| **工具结果缺失 / 回复中途结束** | 后台流式执行时手动点“停止”或强制中断 | `wakeArmed: true` 后立刻结束回合等自动唤醒，绝不中途打断流 |
+| **缺少系统指令 / 未提供工具** | 调用无工具的 `external_ask` 或纯问答请求 | 一律使用 `external_worker_run` 走完整本地 Codex CLI |
+| **触及 100 次上限 / 上下文墙** | 让 Codex 全盘扫盘或在内部再派子代理 | 提示词给精准文件与编译器路径，禁止全盘递归扫描与内部派生子代理；**已达标会话即封存，新独立需求开新会话** |
+
+---
+
+## Powertools 面板增强补丁（可选）
+
+如果你也希望在 Antigravity 的 Powertools 子代理面板中：
+1. **底部状态栏实时显示精准的 `用户X · 助手Y轮`**（与中转站真实口径对齐，满 `用户 ≥2 轮 && 助手 ≥15 轮` 自动变绿）；
+2. **停靠侧栏模式（宽度 `≤720px`）下也能一键展开右侧紧凑小侧边栏**切换多个子代理，而无需切到完整视图；
+
+详细改动代码与定位说明见：[patches/powertools-ui-enhancements.md](patches/powertools-ui-enhancements.md)。
+
+---
+
+## 仓库目录结构
+
+```text
+.
+├── README.md                              # 完整实战教程与架构说明
+├── templates/
+│   └── codex-config.example.toml          # 脱敏版 Codex 中转站配置模板
+├── rules/
+│   └── codex-relay-hygiene.md             # Antigravity 全局规则（always_on）
+├── patches/
+│   └── powertools-ui-enhancements.md      # Powertools 精准轮数统计与窄侧栏增强补丁
+└── LICENSE                                # MIT License
+```
+
+## License
+
+[MIT](LICENSE)

@@ -4,3 +4,5 @@ Thumbs.db
 *.local.*
 .env
 config.toml
+__pycache__/
+*.pyc

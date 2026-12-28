@@ -27,23 +27,31 @@ import sys
 import time
 from typing import Any
 
-# 疑似密钥/凭据/示例凭据特征（中转站不区分真假示例，仅本地预警，绝不打印匹配原文）
-# 先用极快字面量锚点预筛，再对命中的行跑无回溯正则，避免在几百 KB 超长单行 JSON 上拖慢几十倍
-SECRET_FAST_ANCHORS = (
+# 疑似密钥/凭据/示例凭据/接口认证头特征（中转站不区分真假示例，仅本地预警，绝不打印匹配原文）
+# 先用极快字面量锚点预筛，再对命中的行先还原 JSON 转义引号 \" 后跑无回溯正则，避免拖慢扫描且杜绝 JSON 转义盲区
+SECRET_FAST_ANCHORS_LOWER = (
     "sk-",
+    "sk_",
+    "pk_live_",
+    "pk_test_",
+    "rk_live_",
+    "rk_test_",
     "ghp_",
     "gho_",
     "ghu_",
     "ghs_",
     "ghr_",
     "github_pat_",
-    "AKIA",
-    "AIza",
-    "eyJ",
-    "PRIVATE KEY-----",
+    "hf_",
+    "whsec_",
+    "shpat_",
     "experimental_bearer_token",
+    "authorization",
+    "x-api-key",
+    "x-auth-token",
+    "cookie",
     "bearer ",
-    "Bearer ",
+    "basic ",
     "xoxb-",
     "xoxp-",
     "xoxa-",
@@ -55,24 +63,50 @@ SECRET_FAST_ANCHORS = (
     "api_key",
     "api-key",
     "access_token",
+    "refresh_token",
     "client_secret",
     "auth_token",
+    "secret_key",
+    "private_key",
+    "app_secret",
+    "bot_token",
+    "webhook_secret",
     "db_pass",
+    "password",
+    "passwd",
+    "ssh-rsa ",
+    "ssh-ed25519 ",
+)
+
+SECRET_FAST_ANCHORS_CASE = (
+    "AKIA",
+    "AIza",
+    "eyJ",
+    "SG.",
+    "PRIVATE KEY-----",
 )
 
 SECRET_PATTERNS = [
-    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\b[spr]k[-_](?:proj[-_]|ant[-_]|live[-_]|test[-_]|admin[-_])?[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-    re.compile(r"\bBearer[ \t]+[A-Za-z0-9._-]{20,}", re.IGNORECASE),
-    re.compile(r"experimental_bearer_token[ \t]*=[ \t]*['\"][^'\"]{10,}['\"]"),
+    re.compile(r"\bAuthorization[ \t]*['\"]?[ \t]*[:=][ \t]*['\"]?(?:Bearer|Basic|Token|ApiKey|Digest|AWS4-HMAC-SHA256)[ \t]+[^\s'\"\\,;}{]{4,}", re.IGNORECASE),
+    re.compile(r"\bBearer[ \t]+[A-Za-z0-9._/+=-]{10,}", re.IGNORECASE),
+    re.compile(r"\bBasic[ \t]+[A-Za-z0-9+/]{12,}={0,2}\b"),
+    re.compile(r"\b(?:X-API-Key|X-Auth-Token|Api-Key)[ \t]*['\"]?[ \t]*[:=][ \t]*['\"]?[A-Za-z0-9._/+=-]{8,}", re.IGNORECASE),
+    re.compile(r"\b(?:Cookie|Set-Cookie)[ \t]*['\"]?[ \t]*[:=][ \t]*['\"]?[A-Za-z0-9_.-]{2,32}=[A-Za-z0-9._/+=-]{12,}", re.IGNORECASE),
+    re.compile(r"experimental_bearer_token[ \t]*=[ \t]*['\"][^'\"]{6,}['\"]"),
     re.compile(r"-----BEGIN [A-Z0-9 ]{0,24}PRIVATE KEY-----"),
-    re.compile(r"\b(?:postgres|postgresql|mysql|mongodb|redis|amqp)://[A-Za-z0-9._%+-]{1,64}:[^\s@'\"\\]{4,128}@", re.IGNORECASE),
-    re.compile(r"\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|auth[_-]?token|db[_-]?pass(?:word)?)[ \t]*[:=][ \t]*['\"][A-Za-z0-9._/+=-]{14,128}['\"]", re.IGNORECASE),
-    re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,})\b"),
+    re.compile(r"\bssh-(?:rsa|ed25519|dss)[ \t]+AAAA[A-Za-z0-9+/=]{24,}"),
+    re.compile(r"\b(?:https?|ftps?|sftp|wss?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[A-Za-z0-9._%+-]{1,64}:[^\s@'\"\\]{4,128}@", re.IGNORECASE),
+    re.compile(
+        r"\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|secret[_-]?key|private[_-]?key|app[_-]?secret|bot[_-]?token|webhook[_-]?secret|db[_-]?pass(?:word)?|passwd|password)[ \t]*['\"]?[ \t]*[:=][ \t]*['\"]?(?!(?:None|null|true|false|undefined|self\.|this\.|os\.|env\.|process\.|config\.|cfg\.|args\.|params\.|req\.|res\.))[A-Za-z0-9._/+=-]{10,128}(?:['\"]|(?=$|[\s,;&}]))",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|shpat_[A-Za-z0-9]{16,}|SG\.[A-Za-z0-9._-]{20,})\b"),
 ]
 
 
@@ -94,7 +128,7 @@ RE_RELAY_SECRET_ERROR = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 5
+CACHE_SCHEMA_VERSION = 6
 
 
 def find_missing_config_env_keys(codex_home: str | None, env: dict[str, str]) -> list[str]:
@@ -215,9 +249,20 @@ def detect_secret_hits(text: str) -> int:
         return 0
     low = text.lower()
     # 快速字面量预筛：绝大多数行直接 O(1) 跳过，零正则开销
-    if not any(a in text or a in low for a in SECRET_FAST_ANCHORS):
+    if not (
+        any(a in low for a in SECRET_FAST_ANCHORS_LOWER)
+        or any(a in text for a in SECRET_FAST_ANCHORS_CASE)
+    ):
         return 0
-    return sum(1 for pat in SECRET_PATTERNS if pat.search(text))
+    # 还原 JSON 行内的转义引号与空白符，彻底消灭 \" 导致的正则漏检盲区
+    norm = (
+        text.replace('\\"', '"')
+        .replace("\\'", "'")
+        .replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\t", "\t")
+    )
+    return sum(1 for pat in SECRET_PATTERNS if pat.search(norm))
 
 
 def load_scan_cache(codex_home: str | None) -> dict[str, Any]:
@@ -601,6 +646,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
 
     thread_id = ""
     cwd = ""
+    is_subagent = False
     turn_context_count = 0
     user_msg_event_count = 0
     top_token_usage_count = 0
@@ -611,6 +657,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     last_was_assistant_text = False
     last_meaningful_kind = ""  # assistant_message | reasoning | tool_call | tool_output | user_message | aborted
     turn_aborted_at_end = False
+    in_open_turn = False
     last_task_complete_has_msg = False
     last_task_complete_clean = False
     last_task_error_msg = ""
@@ -655,6 +702,11 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                 if t == "session_meta":
                     thread_id = p.get("id", thread_id)
                     cwd = p.get("cwd", cwd)
+                    src = p.get("source")
+                    if isinstance(src, str) and "subagent" in src.lower():
+                        is_subagent = True
+                    elif isinstance(src, dict) and any("subagent" in str(k).lower() for k in src.keys()):
+                        is_subagent = True
                 elif t == "turn_context":
                     turn_context_count += 1
                     in_tool_burst = False
@@ -664,6 +716,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                 elif t == "event_msg":
                     if pt == "task_started":
                         task_started += 1
+                        in_open_turn = True
                         in_tool_burst = False
                         turn_aborted_at_end = False
                         last_task_complete_has_msg = False
@@ -672,13 +725,23 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                         rounds_in_current_turn = 0
                     elif pt == "task_complete":
                         task_complete += 1
+                        in_open_turn = False
                         in_tool_burst = False
                         err_val = p.get("error")
                         err_str = ""
                         if isinstance(err_val, dict):
-                            err_str = str(err_val.get("message") or err_val)
+                            msg = str(err_val.get("message") or "").strip()
+                            cei = err_val.get("codex_error_info")
+                            cei_str = ""
+                            if isinstance(cei, dict):
+                                cei_str = " ".join(f"{k}:{v}" for k, v in cei.items() if v)
+                            elif cei:
+                                cei_str = str(cei).strip()
+                            err_str = " | ".join(x for x in (msg, cei_str) if x).strip()
+                            if not err_str and any(bool(v) for v in err_val.values()):
+                                err_str = str(err_val)
                         elif err_val:
-                            err_str = str(err_val)
+                            err_str = str(err_val).strip()
                         if err_str:
                             last_task_error_msg = err_str[:200]
                             last_task_complete_has_msg = False
@@ -696,6 +759,9 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                         else:
                             last_task_complete_clean = True
                             turn_aborted_at_end = False
+                            # 只要后续回合干净完成，此前被 turn_aborted 中止的早期工具调用(如 spawn_agent)已证明不阻塞会话
+                            call_ids.clear()
+                            output_ids.clear()
                             if p.get("last_agent_message"):
                                 last_meaningful_kind = "assistant_message"
                                 last_was_assistant_text = True
@@ -712,6 +778,8 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                             last_was_assistant_text = True
                             turn_aborted_at_end = False
                     elif pt in ("turn_aborted", "error", "stream_error", "task_failed"):
+                        if pt in ("turn_aborted", "task_failed"):
+                            in_open_turn = False
                         turn_aborted_at_end = True
                         last_meaningful_kind = "aborted"
                         err_hint = str(p.get("message") or p.get("error") or "")
@@ -820,11 +888,13 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         "mtime_ns": st.st_mtime_ns,
         "thread_id": thread_id,
         "cwd": cwd,
+        "is_subagent": is_subagent,
         "user_turns": user_turns,
         "assistant_rounds": assistant_rounds,
         "round_source": round_source,
         "task_started": task_started,
         "task_complete": task_complete,
+        "in_open_turn": in_open_turn,
         "missing_tool_count": len(call_ids - output_ids),
         "secret_hit_lines": secret_hit_lines,
         "relay_secret_rejected": relay_secret_rejected,
@@ -876,11 +946,14 @@ def inspect_rollout(
 
     thread_id = static_rec["thread_id"]
     cwd = static_rec["cwd"]
+    is_subagent = bool(static_rec.get("is_subagent", False))
+    file_size = int(static_rec.get("size") or 0)
     user_turns = int(static_rec["user_turns"])
     assistant_rounds = int(static_rec["assistant_rounds"])
     round_source = static_rec["round_source"]
     task_started = int(static_rec["task_started"])
     task_complete = int(static_rec["task_complete"])
+    in_open_turn = bool(static_rec.get("in_open_turn", (task_started > task_complete) or (task_started > 0 and task_complete == 0)))
     missing_tool_count = int(static_rec["missing_tool_count"])
     secret_hit_lines = int(static_rec["secret_hit_lines"])
     relay_secret_rejected = bool(static_rec.get("relay_secret_rejected", False))
@@ -892,7 +965,8 @@ def inspect_rollout(
     incomplete_tail = bool(static_rec.get("incomplete_tail", False))
     mtime = float(static_rec["mtime"])
 
-    unclosed = (task_started > task_complete) or (task_started > 0 and task_complete == 0)
+    # 只看最后一个回合是否仍处于打开未闭合状态，不被早期 turn_aborted 的 started>complete 历史差值误伤
+    unclosed = in_open_turn
     mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
 
     running, running_reason = is_session_running(
@@ -909,7 +983,9 @@ def inspect_rollout(
     unrec_info = unrecoverable_map.get(thread_id)
 
     reasons: list[str] = []
-    if running:
+    if is_subagent:
+        reasons.append("子代理内部线程(source=subagent)，不参与顶层回补")
+    elif running:
         reasons.append(f"会话正在运行中({running_reason})")
     elif unrec_info:
         reasons.append(f"已标记不可恢复({unrec_info.get('reason', '')})")
@@ -917,7 +993,7 @@ def inspect_rollout(
         if relay_secret_rejected:
             reasons.append(f"中转站已拒收密钥/认证头/违规({last_task_error_msg[:60]})")
         if secret_hit_lines > 0:
-            reasons.append(f"疑似命中密钥/凭据({secret_hit_lines}行)")
+            reasons.append(f"疑似命中密钥/凭据/认证头({secret_hit_lines}行)")
     elif capped_100:
         if assistant_rounds < min_assistant_rounds:
             reasons.append("已达 100 次上限且未满标，无法继续")
@@ -925,7 +1001,7 @@ def inspect_rollout(
         reasons.append("已触及中转站上下文压缩墙，无法继续 resume")
     else:
         if unclosed:
-            reasons.append(f"会话中途被掐断(started={task_started},complete={task_complete})")
+            reasons.append(f"末回合未闭合(started={task_started},complete={task_complete})")
         elif incomplete_tail:
             reasons.append(f"末尾助手回复未完整结束(停在 {last_meaningful_kind})")
         if missing_tool_count > 0:
@@ -939,7 +1015,11 @@ def inspect_rollout(
         if assistant_rounds > max_assistant_rounds:
             reasons.append(f"超出上限({assistant_rounds}>{max_assistant_rounds})")
 
-    if running:
+    if is_subagent:
+        status = "SUBAGENT_SKIP"
+        resumable = False
+        advice = "内部子代理 rollout，自动跳过，禁止对其顶层 resume。"
+    elif running:
         status = "RUNNING"
         resumable = False
         advice = "该会话正在执行中！占 1 个并发槽位，严禁重入 resume 或强杀进程。"
@@ -974,6 +1054,9 @@ def inspect_rollout(
 
     return {
         "file": str(path),
+        "file_size": file_size,
+        "duplicate_files": 1,
+        "is_subagent": is_subagent,
         "mtime": mtime,
         "mtime_str": mtime_str,
         "idle_seconds": int(max(0.0, time.time() - mtime)),
@@ -996,6 +1079,81 @@ def inspect_rollout(
         "reasons": reasons,
         "advice": advice,
     }
+
+
+def dedupe_records_by_thread(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按 thread_id 合并同一会话的多份 rollout 副本（0.177.4 每次 resume 都会生成新副本）：
+    - 任一副本为 SECRET_TAINTED -> 整个 thread_id 永久染毒禁跑
+    - 否则任一副本为 RUNNING -> 整个 thread_id 标记运行中占位
+    - 否则任一副本为 SUBAGENT_SKIP -> 整个 thread_id 自动跳过
+    - 否则选取进度最完整/最新的副本作为唯一权威状态（若非 OK 且任一副本已 UNRECOVERABLE 则保持不可恢复）
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for r in records:
+        tid = str(r.get("thread_id") or "").strip().lower()
+        key = tid if tid else f"__file__:{r.get('file', '')}"
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(r)
+
+    merged: list[dict[str, Any]] = []
+    for key in order:
+        grp = groups[key]
+        if len(grp) == 1:
+            merged.append(grp[0])
+            continue
+
+        def _completeness(rec: dict[str, Any]) -> tuple[int, int, int, int, float]:
+            return (
+                int(rec.get("assistant_rounds") or 0),
+                int(rec.get("task_complete") or 0),
+                1 if rec.get("status") == "OK" else 0,
+                int(rec.get("file_size") or 0),
+                float(rec.get("mtime") or 0.0),
+            )
+
+        best = dict(max(grp, key=_completeness))
+        tainted_copy = next((x for x in grp if x.get("status") == "SECRET_TAINTED"), None)
+        running_copy = next((x for x in grp if x.get("status") == "RUNNING"), None)
+        subagent_copy = next((x for x in grp if x.get("status") == "SUBAGENT_SKIP"), None)
+        unrec_copy = next((x for x in grp if x.get("status") == "UNRECOVERABLE"), None)
+
+        if tainted_copy is not None:
+            best["status"] = "SECRET_TAINTED"
+            best["qualified"] = False
+            best["resumable"] = False
+            best["reasons"] = list(tainted_copy.get("reasons") or ["任一历史副本命中密钥/认证头拦截"])
+            best["advice"] = tainted_copy.get("advice", best.get("advice", ""))
+            best["secret_hit_lines"] = max(int(x.get("secret_hit_lines") or 0) for x in grp)
+        elif running_copy is not None:
+            best["status"] = "RUNNING"
+            best["qualified"] = False
+            best["resumable"] = False
+            best["running"] = True
+            best["running_reason"] = running_copy.get("running_reason", "")
+            best["reasons"] = list(running_copy.get("reasons") or ["会话正在运行中"])
+            best["advice"] = running_copy.get("advice", best.get("advice", ""))
+        elif subagent_copy is not None:
+            best["status"] = "SUBAGENT_SKIP"
+            best["qualified"] = False
+            best["resumable"] = False
+            best["is_subagent"] = True
+            best["reasons"] = list(subagent_copy.get("reasons") or ["子代理内部线程"])
+            best["advice"] = subagent_copy.get("advice", best.get("advice", ""))
+        elif unrec_copy is not None and best.get("status") != "OK":
+            best["status"] = "UNRECOVERABLE"
+            best["qualified"] = False
+            best["resumable"] = False
+            best["reasons"] = list(unrec_copy.get("reasons") or ["不可恢复会话"])
+            best["advice"] = unrec_copy.get("advice", best.get("advice", ""))
+
+        best["duplicate_files"] = len(grp)
+        merged.append(best)
+
+    merged.sort(key=lambda x: float(x.get("mtime") or 0.0), reverse=True)
+    return merged
 
 
 RE_ROLLOUT_TS = re.compile(r"rollout-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})")
@@ -1035,19 +1193,54 @@ def find_rollouts(sessions_dir: pathlib.Path, hours: float) -> list[pathlib.Path
     return files
 
 
-def find_by_thread_id(sessions_dir: pathlib.Path, thread_id: str) -> pathlib.Path | None:
+def find_all_by_thread_id(sessions_dir: pathlib.Path, thread_id: str) -> list[pathlib.Path]:
     if not sessions_dir.exists():
-        return None
+        return []
     needle = thread_id.strip().lower()
     direct = [p for p in sessions_dir.rglob(f"*{needle}*.jsonl") if p.is_file()]
     if direct:
         direct.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        return direct[0]
+        return direct
+    matches: list[pathlib.Path] = []
     for p in find_rollouts(sessions_dir, hours=72):
         info = inspect_rollout(p, active_procs=[], unnamed_exec_count=0, unrecoverable_map={})
         if info.get("thread_id", "").lower() == needle:
-            return p
-    return None
+            matches.append(p)
+    return matches
+
+
+def find_by_thread_id(sessions_dir: pathlib.Path, thread_id: str) -> pathlib.Path | None:
+    found = find_all_by_thread_id(sessions_dir, thread_id)
+    return found[0] if found else None
+
+
+def inspect_thread_paths(
+    paths: list[pathlib.Path],
+    codex_home: str | None = None,
+    min_user_turns: int = 2,
+    min_assistant_rounds: int = 15,
+    active_grace_sec: int = 300,
+    after_reboot: bool = False,
+) -> dict[str, Any]:
+    active_procs = get_active_codex_processes()
+    unnamed_cnt = count_unnamed_exec_procs(active_procs)
+    unrec_map = load_unrecoverable(codex_home)
+    recs = [
+        inspect_rollout(
+            p,
+            codex_home=codex_home,
+            min_user_turns=min_user_turns,
+            min_assistant_rounds=min_assistant_rounds,
+            active_procs=active_procs,
+            unnamed_exec_count=unnamed_cnt,
+            unrecoverable_map=unrec_map,
+            active_grace_sec=active_grace_sec,
+            after_reboot=after_reboot,
+        )
+        for p in paths
+    ]
+    merged = dedupe_records_by_thread(recs)
+    return merged[0]
 
 
 # ---------------- 子命令 ----------------
@@ -1060,7 +1253,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     scan_cache = load_scan_cache(args.codex_home)
     cache_dirty = [False]
     files = find_rollouts(sessions_dir, args.hours)
-    records = [
+    raw_records = [
         inspect_rollout(
             p,
             codex_home=args.codex_home,
@@ -1077,8 +1270,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
     ]
     if cache_dirty[0]:
         save_scan_cache(args.codex_home, scan_cache)
+    records = dedupe_records_by_thread(raw_records)
     if args.only_unqualified:
-        records = [r for r in records if not r.get("qualified") and r.get("status") != "UNRECOVERABLE"]
+        records = [r for r in records if not r.get("qualified") and r.get("status") not in ("UNRECOVERABLE", "SUBAGENT_SKIP")]
     if args.skip_running:
         records = [r for r in records if not r.get("running")]
 
@@ -1124,7 +1318,7 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
     scan_cache = load_scan_cache(args.codex_home)
     cache_dirty = [False]
     files = find_rollouts(sessions_dir, args.hours)
-    records = [
+    raw_records = [
         inspect_rollout(
             p,
             codex_home=args.codex_home,
@@ -1142,6 +1336,7 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
     ]
     if cache_dirty[0]:
         save_scan_cache(args.codex_home, scan_cache)
+    records = dedupe_records_by_thread(raw_records)
 
     running_list = [r for r in records if r["status"] == "RUNNING"]
     active_slots = max(len(running_list), len(active_procs))
@@ -1185,7 +1380,9 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         "boot_id": get_boot_id(),
         "after_reboot_mode": after_reboot,
         "purged_stale_locks": purged_locks,
+        "scanned_total_files": len(files),
         "scanned_total_sessions": len(records),
+        "duplicate_files_collapsed": max(0, len(files) - len(records)),
         "breakdown_by_status": breakdown,
         "breaker": brk,
         "requested_max_concurrency": args.max_concurrency,
@@ -1209,6 +1406,7 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         ],
         "deferred_resume_count": max(0, len(candidates) - len(dispatch_resumes)),
         "skipped_unrecoverable_count": breakdown.get("UNRECOVERABLE", 0),
+        "skipped_subagent_count": breakdown.get("SUBAGENT_SKIP", 0),
         "allow_new_session_slots": new_session_slots,
     }
     return payload, exit_code
@@ -1266,14 +1464,14 @@ def cmd_recover(args: argparse.Namespace) -> int:
 
 def cmd_check(args: argparse.Namespace) -> int:
     sessions_dir = resolve_sessions_dir(args.codex_home)
-    path = find_by_thread_id(sessions_dir, args.thread_id)
-    if not path:
+    paths = find_all_by_thread_id(sessions_dir, args.thread_id)
+    if not paths:
         out = {"found": False, "thread_id": args.thread_id, "sessions_dir": str(sessions_dir)}
         print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"未找到 thread_id={args.thread_id}")
         return 4
 
-    r = inspect_rollout(
-        path,
+    r = inspect_thread_paths(
+        paths,
         codex_home=args.codex_home,
         min_user_turns=args.min_user_turns,
         min_assistant_rounds=args.min_assistant_rounds,
@@ -1283,7 +1481,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(json.dumps(r, ensure_ascii=False, indent=2))
     else:
         print(
-            f"[{r['status']}] thread={r['thread_id']} | 用户={r['user_turns']}轮 | "
+            f"[{r['status']}] thread={r['thread_id']} (副本={r.get('duplicate_files', 1)}) | 用户={r['user_turns']}轮 | "
             f"助手={r['assistant_rounds']}轮({r['round_source']}) | 运行中={r['running']} | "
             f"中断={r['interrupted']} | 缺工具={r['missing_tool_count']}"
         )
@@ -1295,7 +1493,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 0
     if r["status"] == "RUNNING":
         return 6
-    if r["status"] in ("SECRET_TAINTED", "UNRECOVERABLE"):
+    if r["status"] in ("SECRET_TAINTED", "UNRECOVERABLE", "SUBAGENT_SKIP"):
         return 3
     return 2
 
@@ -1328,13 +1526,13 @@ def cmd_resume(args: argparse.Namespace) -> int:
         return 7
 
     sessions_dir = resolve_sessions_dir(args.codex_home)
-    path = find_by_thread_id(sessions_dir, args.thread_id)
-    if not path:
+    paths = find_all_by_thread_id(sessions_dir, args.thread_id)
+    if not paths:
         print(f"ERROR: 在 {sessions_dir} 中找不到 thread_id={args.thread_id}，已拒绝执行（防误新开）。", file=sys.stderr)
         return 4
 
-    before = inspect_rollout(
-        path,
+    before = inspect_thread_paths(
+        paths,
         codex_home=args.codex_home,
         min_user_turns=args.min_user_turns,
         min_assistant_rounds=args.min_assistant_rounds,
@@ -1344,7 +1542,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if before["status"] == "RUNNING":
         print(f"ABORT [RUNNING]: thread_id={args.thread_id} 正在运行中（{before['running_reason']}），拒绝并发 resume！", file=sys.stderr)
         return 6
-    if before["status"] in ("SECRET_TAINTED", "UNRECOVERABLE"):
+    if before["status"] in ("SECRET_TAINTED", "UNRECOVERABLE", "SUBAGENT_SKIP"):
         print(f"ERROR [{before['status']}]: thread_id={args.thread_id} 不可续跑（{'; '.join(before['reasons'])}）。", file=sys.stderr)
         return 3
 
@@ -1421,6 +1619,10 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 9
+            if RE_RELAY_SECRET_ERROR.search(combined):
+                mark_unrecoverable(args.codex_home, before["thread_id"], "中转站密钥/认证头拦截，永久禁止续跑")
+                print(f"\n[SECRET_TAINTED] thread={before['thread_id']} 被中转站密钥/认证头拦截，已永久封禁跳过。", file=sys.stderr)
+                return 3
             if RE_UNRECOVERABLE_HISTORY.search(combined):
                 mark_unrecoverable(args.codex_home, before["thread_id"], "中转站拒收不闭合工具调用历史")
                 print(f"\n[UNRECOVERABLE] thread={before['thread_id']} 工具历史断裂不可续跑，已加入黑名单跳过。", file=sys.stderr)
@@ -1430,8 +1632,10 @@ def cmd_resume(args: argparse.Namespace) -> int:
     finally:
         release_thread_lock(args.codex_home, before["thread_id"])
 
-    after = inspect_rollout(
-        path,
+    # 0.177.4 每次 resume 可能写入全新 rollout 文件，必须按 thread_id 重新聚合全部副本复核
+    after_paths = find_all_by_thread_id(sessions_dir, before["thread_id"]) or paths
+    after = inspect_thread_paths(
+        after_paths,
         codex_home=args.codex_home,
         min_user_turns=args.min_user_turns,
         min_assistant_rounds=args.min_assistant_rounds,

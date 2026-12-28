@@ -643,6 +643,91 @@ print("slow ok")
         self.assertEqual(r_need.returncode, 2)
         self.assertEqual(json.loads(r_need.stdout)["status"], "NEED_RESUME")
 
+    def test_thread_dedup_aborted_spawn_agent_subagent_and_5_secret_blindspots(self) -> None:
+        """覆盖 Muse 线上实测 4 大真坑：
+        1) 同一 thread_id 多个 rollout 副本去重（旧中断 + 新 OK -> 聚合为 1 条 OK；任一副本染毒 -> 整体 SECRET_TAINTED）；
+        2) 早期 turn_aborted 的 spawn_agent 缺输出，后续回合干净闭合(task_complete error=None) -> 不再误报中断/缺工具；
+        3) subagent 内部线程自动归类 SUBAGENT_SKIP 不进回补队列；
+        4) 5 类密钥/认证头盲区（JSON 转义引号、Authorization 头、Cookie、下划线测试 key、带账号密码的 URL）全部提前拦住且零原文回显。
+        """
+        # 1) 同一 thread_id 两份副本：旧副本中断 6 轮，新副本已完成 20 轮 -> 合并为 1 条 OK
+        t_dup_ok = "20202020-1111-1111-1111-111111111111"
+        write_jsonl(self.sessions / f"rollout-2026-12-28T10-00-00-{t_dup_ok}.jsonl", make_0180_session(t_dup_ok, str(self.workdir), 1, 6, unclosed=True, missing_tool=True), age_sec=1200)
+        write_jsonl(self.sessions / f"rollout-2026-12-28T11-00-00-{t_dup_ok}.jsonl", make_0180_session(t_dup_ok, str(self.workdir), 2, 20), age_sec=600)
+
+        # 2) 同一 thread_id 两份副本：其中一份带 JSON 转义引号示例密钥 -> 整体粘性 SECRET_TAINTED
+        t_dup_sec = "20202020-2222-2222-2222-222222222222"
+        write_jsonl(self.sessions / f"rollout-2026-12-28T10-00-00-{t_dup_sec}.jsonl", make_0180_session(t_dup_sec, str(self.workdir), 2, 18), age_sec=1200)
+        escaped_kv = 'api' + '_key = "' + 'demoSecretVal987654"'
+        write_jsonl(self.sessions / f"rollout-2026-12-28T11-00-00-{t_dup_sec}.jsonl", make_0180_session(t_dup_sec, str(self.workdir), 2, 10, secret_text=escaped_kv), age_sec=600)
+
+        # 3) 早期回合调用 spawn_agent 后被 turn_aborted（无 task_complete 且无 tool_output），随后新回合干净闭合 -> OK 且 missing_tool=0
+        t_aborted_spawn = "20202020-3333-3333-3333-333333333333"
+        recs_spawn = [
+            {"type": "session_meta", "payload": {"id": t_aborted_spawn, "cwd": str(self.workdir), "source": "exec"}},
+            {"type": "turn_context", "payload": {"turn": 0}},
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent", "call_id": "call_sp_1"}},
+            {"type": "event_msg", "payload": {"type": "turn_aborted"}},
+            {"type": "turn_context", "payload": {"turn": 1}},
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+        ] + [{"type": "token_usage_record", "payload": {"total_tokens": (i + 1) * 200}} for i in range(18)] + [
+            {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "finished cleanly"}},
+            {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "finished cleanly", "error": {}}},
+        ]
+        write_jsonl(self.sessions / f"rollout-2026-12-28T12-00-00-{t_aborted_spawn}.jsonl", recs_spawn, age_sec=600)
+
+        # 4) 子代理线程 -> SUBAGENT_SKIP（不入待回补队列，check/resume 返回 3）
+        t_sub = "20202020-4444-4444-4444-444444444444"
+        sub_recs = make_0180_session(t_sub, str(self.workdir), 1, 3, unclosed=True)
+        sub_recs[0]["payload"]["source"] = {"subagent": {"parent": t_dup_ok}}
+        write_jsonl(self.sessions / f"rollout-2026-12-28T12-10-00-{t_sub}.jsonl", sub_recs, age_sec=600)
+
+        # 5) 其余 4 类认证头/凭据盲区样本（运行时动态拼接，测试文件源码无连续凭据字面量）
+        samples = [
+            ("20202020-5555-5555-5555-555555555555", "Authori" + "zation: Bea" + "rer testTok123456"),
+            ("20202020-6666-6666-6666-666666666666", "Coo" + "kie: sess_id=" + "AbCdEf1234567890"),
+            ("20202020-7777-7777-7777-777777777777", "sk" + "_test_" + "9876543210abcdef"),
+            ("20202020-8888-8888-8888-888888888888", "ht" + "tps://alice:" + "passWord123@example.com/api"),
+        ]
+        for tid, payload_txt in samples:
+            write_jsonl(self.sessions / f"rollout-2026-12-28T12-20-00-{tid}.jsonl", make_0180_session(tid, str(self.workdir), 2, 10, secret_text=payload_txt), age_sec=600)
+
+        r_dup_ok = run_cli(self.home, "check", t_dup_ok, "--json")
+        self.assertEqual(r_dup_ok.returncode, 0, r_dup_ok.stdout + r_dup_ok.stderr)
+        d_ok = json.loads(r_dup_ok.stdout)
+        self.assertEqual((d_ok["status"], d_ok["duplicate_files"], d_ok["assistant_rounds"]), ("OK", 2, 20))
+
+        self.assertEqual(run_cli(self.home, "check", t_dup_sec, "--json").returncode, 3)
+        self.assertEqual(run_cli(self.home, "resume", t_dup_sec, "--prompt", "no").returncode, 3)
+
+        r_sp = run_cli(self.home, "check", t_aborted_spawn, "--json")
+        self.assertEqual(r_sp.returncode, 0, r_sp.stdout + r_sp.stderr)
+        d_sp = json.loads(r_sp.stdout)
+        self.assertEqual((d_sp["status"], d_sp["missing_tool_count"], d_sp["interrupted"]), ("OK", 0, False))
+
+        r_sub = run_cli(self.home, "check", t_sub, "--json")
+        self.assertEqual(r_sub.returncode, 3)
+        self.assertEqual(json.loads(r_sub.stdout)["status"], "SUBAGENT_SKIP")
+        self.assertEqual(run_cli(self.home, "resume", t_sub, "--prompt", "no").returncode, 3)
+
+        for tid, _ in samples:
+            r_s = run_cli(self.home, "check", tid, "--json")
+            self.assertEqual(r_s.returncode, 3, f"Expected SECRET_TAINTED for {tid}, got {r_s.stdout}")
+            self.assertEqual(json.loads(r_s.stdout)["status"], "SECRET_TAINTED")
+
+        # plan 必须将 10 个文件去重折叠为 8 个唯一会话，且待回补队列为 0（全部 OK / SECRET_TAINTED / SUBAGENT_SKIP）
+        r_plan = run_cli(self.home, "--max-concurrency", "6", "plan", "--hours", "0", "--json")
+        self.assertEqual(r_plan.returncode, 0)
+        p = json.loads(r_plan.stdout)
+        self.assertEqual(p["scanned_total_files"], 10)
+        self.assertEqual(p["scanned_total_sessions"], 8)
+        self.assertEqual(p["duplicate_files_collapsed"], 2)
+        self.assertEqual(p["total_resumable_candidates"], 0)
+        self.assertEqual(p["breakdown_by_status"]["OK"], 2)
+        self.assertEqual(p["breakdown_by_status"]["SECRET_TAINTED"], 5)
+        self.assertEqual(p["breakdown_by_status"]["SUBAGENT_SKIP"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

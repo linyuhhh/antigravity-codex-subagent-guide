@@ -519,9 +519,27 @@ print("slow ok")
         cut_recs.append({"type": "event_msg", "payload": {"type": "task_complete"}})
         write_jsonl(self.sessions / f"rollout-{t_cut}.jsonl", cut_recs, age_sec=600)
 
+        # 构造一条 0.177.4 正常结束的会话：response_item 停在 tool_output，但紧接着有 event_msg:agent_message + task_complete(last_agent_message) -> 必须是 OK 绝不误杀！
+        t_0177_ok = "e3e3e3e3-3333-3333-3333-333333333333"
+        ok177_recs = make_0180_session(t_0177_ok, str(self.workdir), 2, 18, unclosed=False)
+        ok177_recs.append({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c_tail"}})
+        ok177_recs.append({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c_tail"}})
+        ok177_recs.append({"type": "event_msg", "payload": {"type": "agent_message", "message": "all done"}})
+        ok177_recs.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "all done"}})
+        write_jsonl(self.sessions / f"rollout-{t_0177_ok}.jsonl", ok177_recs, age_sec=600)
+
+        # 构造一条 task_complete 带 error 字段的失败假闭合会话 -> 必须标为 INTERRUPTED_RESUMABLE
+        t_err_tc = "e4e4e4e4-4444-4444-4444-444444444444"
+        err_recs = make_0180_session(t_err_tc, str(self.workdir), 2, 18)
+        err_recs.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"message": "stream disconnected"}}})
+        write_jsonl(self.sessions / f"rollout-{t_err_tc}.jsonl", err_recs, age_sec=600)
+
         # 构造一条 3 天前未满 15 轮的历史会话
         old_name = time.strftime("rollout-%Y-%m-%dT%H-%M-%S", time.localtime(time.time() - 3 * 86400)) + f"-{t_old_short}.jsonl"
         write_jsonl(self.sessions / old_name, make_0180_session(t_old_short, str(self.workdir), 2, 10), age_sec=3 * 86400)
+
+        self.assertEqual(run_cli(self.home, "check", t_0177_ok, "--json").returncode, 0)
+        self.assertEqual(run_cli(self.home, "check", t_err_tc, "--json").returncode, 2)
 
         r_chk = run_cli(self.home, "check", t_cut, "--json")
         self.assertEqual(r_chk.returncode, 2, r_chk.stdout + r_chk.stderr)
@@ -529,15 +547,16 @@ print("slow ok")
         self.assertEqual(d_chk["status"], "INTERRUPTED_RESUMABLE")
         self.assertTrue(d_chk["interrupted"])
 
-        # --hours 0 全量扫描应同时捞出 t_cut 和 3 天前的 t_old_short，且 max-concurrency=1 时明确给出 total=2, batch=1, deferred=1
+        # --hours 0 全量扫描应捞出 t_cut、t_err_tc 和 3 天前的 t_old_short(共3条)，t_0177_ok 必须是 OK
         r_plan = run_cli(self.home, "--max-concurrency", "1", "plan", "--hours", "0", "--json")
         self.assertEqual(r_plan.returncode, 0)
         p = json.loads(r_plan.stdout)
-        self.assertEqual(p["total_resumable_candidates"], 2)
+        self.assertEqual(p["total_resumable_candidates"], 3)
         self.assertEqual(p["dispatch_batch_size"], 1)
-        self.assertEqual(p["deferred_resume_count"], 1)
+        self.assertEqual(p["deferred_resume_count"], 2)
+        self.assertEqual(p["breakdown_by_status"]["OK"], 1)
         self.assertEqual(p["breakdown_by_status"]["NEED_RESUME"], 1)
-        self.assertEqual(p["breakdown_by_status"]["INTERRUPTED_RESUMABLE"], 1)
+        self.assertEqual(p["breakdown_by_status"]["INTERRUPTED_RESUMABLE"], 2)
 
     def test_missing_env_key_preflight_and_nonzero_exit_never_ok(self) -> None:
         """验证：config.toml 配了 env_key 但环境缺失时直接退出码 9 拦截；codex 进程 exit=1 绝不误报 0(OK)。"""

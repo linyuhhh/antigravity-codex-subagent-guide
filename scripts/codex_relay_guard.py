@@ -75,7 +75,7 @@ SECRET_PATTERNS = [
     re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,})\b"),
 ]
 
-CACHE_SCHEMA_VERSION = 3
+CACHE_SCHEMA_VERSION = 4
 
 # 429 / 403 / 401 / 不可恢复的工具断裂历史 错误特征
 RE_429 = re.compile(r"(?:http\s*429|\b429\b|too many requests|rate[_ -]?limit)", re.IGNORECASE)
@@ -605,6 +605,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     last_was_assistant_text = False
     last_meaningful_kind = ""  # assistant_message | reasoning | tool_call | tool_output | user_message | aborted
     turn_aborted_at_end = False
+    last_task_complete_has_msg = False
     task_started = 0
     task_complete = 0
     call_ids: set[str] = set()
@@ -652,9 +653,23 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                         task_started += 1
                         in_tool_burst = False
                         turn_aborted_at_end = False
+                        last_task_complete_has_msg = False
                     elif pt == "task_complete":
                         task_complete += 1
                         in_tool_burst = False
+                        if p.get("error"):
+                            turn_aborted_at_end = True
+                            last_meaningful_kind = "aborted"
+                            last_task_complete_has_msg = False
+                        elif p.get("last_agent_message"):
+                            last_meaningful_kind = "assistant_message"
+                            last_was_assistant_text = True
+                            turn_aborted_at_end = False
+                            last_task_complete_has_msg = True
+                    elif pt == "agent_message":
+                        last_meaningful_kind = "assistant_message"
+                        last_was_assistant_text = True
+                        turn_aborted_at_end = False
                     elif pt in ("turn_aborted", "error", "stream_error", "task_failed"):
                         turn_aborted_at_end = True
                         last_meaningful_kind = "aborted"
@@ -720,10 +735,15 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         assistant_rounds = fallback_tool_rounds + (1 if last_was_assistant_text else 0)
         round_source = "response_item_fallback"
 
-    # 判断末尾是否“假闭合但回复中途结束”：停在 aborted / reasoning / tool_call / tool_output / user_message，没有完整的助手最终回复
+    # 判断末尾是否“假闭合但回复中途结束”：
+    # 1) 明确出现 turn_aborted / error / task_complete.error
+    # 2) 未收到任何收尾助手回复（无 agent_message / assistant message / task_complete.last_agent_message），且停在 reasoning / tool_call / tool_output / user_message
     incomplete_tail = bool(
         turn_aborted_at_end
-        or (last_meaningful_kind and last_meaningful_kind != "assistant_message")
+        or (
+            not last_task_complete_has_msg
+            and last_meaningful_kind in ("reasoning", "tool_call", "tool_output", "user_message", "aborted")
+        )
     )
 
     static_rec = {

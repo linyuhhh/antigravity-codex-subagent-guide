@@ -64,7 +64,36 @@
 
 ---
 
-## 四、标准 CLI 工作流（直接接入你的调度循环）
+## 四、Muse 等云端电脑随时可能重启怎么办？（持久化 + 灾后自愈）
+
+云端沙箱/云桌面重启时会直接强杀所有运行中的 `codex` 进程，且容器重启后 PID 会重新从 1 分配。必须严格按以下 4 步配置：
+
+1. **第一铁律：把 `CODEX_HOME` 放到持久化挂载盘（绝不能留在临时系统盘！）**
+   - 例如在 Muse 云端启动环境里显式设置：
+     ```bash
+     export CODEX_HOME="/workspace/.codex"   # 替换为你云端重启不丢文件的持久化目录
+     ```
+   - 这样重启后 `config.toml`、`sessions/**/rollout-*.jsonl` 和 `relay_guard/`（熔断器、黑名单）全部完整保留，才能原会话回补。
+2. **开机第一时间运行 `recover`（不要直接满并发开跑！）**
+   ```bash
+   python scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" --max-concurrency 20 recover --hours 24 --reboot-warmup-concurrency 5 --json
+   ```
+   - **自动消灭 PID 复用假死锁**：每个原子锁都绑定了内核级 `boot_id`（Linux `/proc/sys/kernel/random/boot_id` / Windows 启动时间）；一旦云端重启，`boot_id` 变化，`recover` 会瞬间清掉全部旧周期的僵尸锁，绝不误判 `[RUNNING]`。
+   - **冷启动限速防重启 429**：默认首批只放 `5` 路错峰（`2~4s` 抖动）救活旧会话，跑通后再恢复高并发。
+3. **按优先级救活被重启掐断的会话（加 `--after-reboot`）**
+   - `recover` 自动把待救队列排好序：**先补 `NEED_RESUME` → 再救思考阶段中断（`missing_tool_count == 0`）→ 最后试救工具调用瞬间中断（`missing_tool_count > 0`）**。
+   - 试救命令：
+     ```bash
+     python scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" resume <thread_id> \
+       --after-reboot --timeout 1800 --jitter 3.0 \
+       --prompt "云端环境刚刚重启恢复，请在同一会话继续完成未尽的修改、测试与验证，严禁读取或打印任何密钥或 config.toml。"
+     ```
+4. **断裂工具历史自动入黑名单，绝不死循环**
+   - 若某条会话不幸被重启掐死在“工具已发出、结果未回传”瞬间，试救一次后中转站返回 `No tool output found for function call` 等错误，脚本会自动将其记入 `relay_guard/unrecoverable.json`（退出码 `3`），后续 `plan`/`recover`/`scan --only-unqualified` 自动跳过，不再浪费额度死循环重试。
+
+---
+
+## 五、标准 CLI 工作流（直接接入你的调度循环）
 
 ```bash
 # 1. 每轮调度前先做并发槽位规划（自动检查 429/403 熔断、跳过 RUNNING、优先排回补）

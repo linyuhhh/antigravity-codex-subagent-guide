@@ -78,9 +78,12 @@ def make_0177_session(tid: str, cwd: str, user_turns: int, unique_rounds: int, d
     return recs
 
 
-def run_cli(codex_home: pathlib.Path, *cli_args: str) -> subprocess.CompletedProcess:
+def run_cli(codex_home: pathlib.Path, *cli_args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     cmd = [sys.executable, str(SCRIPT), "--codex-home", str(codex_home), *cli_args]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
 
 
 class TestCodexRelayGuard(unittest.TestCase):
@@ -367,6 +370,68 @@ print("slow ok")
         self.assertEqual(codes.count(0), 1, f"Expected 1 winner(0) and 3 blocked(6), got {codes}")
         self.assertEqual(codes.count(6), 3, f"Expected 1 winner(0) and 3 blocked(6), got {codes}")
         self.assertFalse(guard.lock_path(str(self.home), tid).exists())
+
+    def test_cloud_reboot_boot_id_recovery_and_unrecoverable_blacklist(self) -> None:
+        """模拟 Muse 云端电脑重启：PID 被复用 + 文件仅10秒前写入 -> boot_id 变化自动清锁并冷启动恢复 + 断裂历史自动进 UNRECOVERABLE 黑名单。"""
+        t_clean = "f1f1f1f1-1111-1111-1111-111111111111"
+        t_broken = "f2f2f2f2-2222-2222-2222-222222222222"
+
+        # 重启前仅 10 秒前写入，且两条都处于未闭合状态
+        write_jsonl(self.sessions / f"rollout-{t_clean}.jsonl", make_0180_session(t_clean, str(self.workdir), 2, 11, unclosed=True, missing_tool=False), age_sec=10)
+        write_jsonl(self.sessions / f"rollout-{t_broken}.jsonl", make_0180_session(t_broken, str(self.workdir), 2, 9, unclosed=True, missing_tool=True), age_sec=10)
+
+        # 故意把旧锁的 PID 写成当前存活的 os.getpid()，但 boot_id 为旧启动周期 -> 模拟最阴险的云端重启 PID 复用
+        for tid in (t_clean, t_broken):
+            lp = guard.lock_path(str(self.home), tid)
+            lp.write_text(
+                json.dumps({"thread_id": tid, "pid": os.getpid(), "boot_id": "cloud-boot-OLD-001", "started_at": time.time() - 20}),
+                encoding="utf-8",
+            )
+
+        # 云端重启后（新 boot_id）：执行 recover
+        r_rec = run_cli(
+            self.home,
+            "--max-concurrency", "20",
+            "recover", "--hours", "24", "--reboot-warmup-concurrency", "5", "--json",
+            extra_env={"CODEX_GUARD_BOOT_ID": "cloud-boot-NEW-002"},
+        )
+        self.assertEqual(r_rec.returncode, 0, r_rec.stdout + r_rec.stderr)
+        rec = json.loads(r_rec.stdout)
+        self.assertEqual(rec["purged_stale_locks"], 2)
+        self.assertEqual(rec["active_slots"], 0)
+        self.assertEqual(rec["effective_max_concurrency"], 5)
+        self.assertEqual([x["thread_id"] for x in rec["dispatch_resume_queue"]], [t_clean, t_broken])
+
+        # 模拟对 t_broken 试救时，中转站拒收断裂工具历史
+        py_broken = pathlib.Path(self._tmp.name) / "mock_codex_broken.py"
+        py_broken.write_text('import sys\nprint("HTTP 400: No tool output found for function call c_8", file=sys.stderr)\nsys.exit(1)\n', encoding="utf-8")
+        if os.name == "nt":
+            mock_broken = pathlib.Path(self._tmp.name) / "mock_codex_broken.cmd"
+            mock_broken.write_text(f'@echo off\r\n"{sys.executable}" "{py_broken}" %*\r\n', encoding="utf-8")
+        else:
+            mock_broken = pathlib.Path(self._tmp.name) / "mock_codex_broken.sh"
+            mock_broken.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_broken}" "$@"\n', encoding="utf-8")
+            mock_broken.chmod(0o755)
+
+        r_try = run_cli(
+            self.home,
+            "resume", t_broken,
+            "--after-reboot", "--codex-bin", str(mock_broken), "--jitter", "0", "--prompt", "try rescue",
+            extra_env={"CODEX_GUARD_BOOT_ID": "cloud-boot-NEW-002"},
+        )
+        self.assertEqual(r_try.returncode, 3, r_try.stdout + r_try.stderr)
+
+        # 再次 recover/plan 时，t_broken 已自动标为 UNRECOVERABLE 跳过，绝不死循环
+        r_rec2 = run_cli(
+            self.home,
+            "--max-concurrency", "20",
+            "recover", "--hours", "24", "--json",
+            extra_env={"CODEX_GUARD_BOOT_ID": "cloud-boot-NEW-002"},
+        )
+        self.assertEqual(r_rec2.returncode, 0)
+        rec2 = json.loads(r_rec2.stdout)
+        self.assertEqual(rec2["skipped_unrecoverable_count"], 1)
+        self.assertEqual([x["thread_id"] for x in rec2["dispatch_resume_queue"]], [t_clean])
 
 
 if __name__ == "__main__":

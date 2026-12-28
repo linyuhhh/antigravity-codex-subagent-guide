@@ -2,14 +2,15 @@
 """
 codex_relay_guard.py
 --------------------
-中转站 Codex CLI（兼容 0.177.4 ~ 0.180+）高并发调度守护脚本：
+中转站 Codex CLI（兼容 0.177.4 ~ 0.180+）高并发 & 云端可重启环境守护脚本：
   - 精确轮数统计（rollout-*.jsonl 三级兼容，与中转站 1:1 对齐）
-  - 20 并发“进行中”三重判定（原子锁 PID + 存活进程命令行 + 未名进程静默保护窗）
+  - 20 并发“进行中”三重判定 + 跨重启 boot_id 校验（彻底消灭云端重启 PID 复用误判）
   - 单 thread_id 操作系统级原子文件锁（杜绝多路并发抢跑同一个旧会话）
   - 共享总并发槽位规划（plan：进行中占用 + 回补优先 + 剩余开新，错峰抖动）
-  - 全局 429 / 403 / 401 熔断器（429 指数退避 + AIMD 自动降并发；403/401 全局硬停机）
+  - 云端重启灾后恢复（recover：清理旧 boot_id 僵尸锁，按易救优先级输出恢复队列）
+  - 全局 429 / 403 / 401 熔断器 + 断裂工具会话防死循环黑名单（UNRECOVERABLE）
 
-纯 Python 3 标准库实现，零第三方依赖，支持 Windows / macOS / Linux。
+纯 Python 3 标准库实现，零第三方依赖，支持 Windows / macOS / Linux（含云端容器）。
 """
 
 from __future__ import annotations
@@ -36,12 +37,76 @@ SECRET_PATTERNS = [
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----"),
 ]
 
-# 429 / 403 / 401 错误特征
+# 429 / 403 / 401 / 不可恢复的工具断裂历史 错误特征
 RE_429 = re.compile(r"(?:http\s*429|\b429\b|too many requests|rate[_ -]?limit)", re.IGNORECASE)
 RE_403_401 = re.compile(
     r"(?:http\s*40[13]|\b403\s*forbidden\b|\b401\s*unauthorized\b|永久停用|account.*disabled|invalid[_ ]api[_ ]key|authentication failed)",
     re.IGNORECASE,
 )
+RE_UNRECOVERABLE_HISTORY = re.compile(
+    r"(?:no tool output found for function call|missing tool[_ ]?output|unmatched tool call|tool_call_id.*not found|工具执行结果缺失)",
+    re.IGNORECASE,
+)
+
+_CACHED_BOOT_ID: str | None = None
+
+
+def get_boot_id() -> str:
+    """获取当前系统/云端容器开机唯一标识（每次重启 100% 变化，彻底防 PID 复用）。"""
+    global _CACHED_BOOT_ID
+    if _CACHED_BOOT_ID is not None:
+        return _CACHED_BOOT_ID
+
+    # 允许测试或云端编排器通过环境变量显式注入
+    env_boot = os.environ.get("CODEX_GUARD_BOOT_ID")
+    if env_boot:
+        _CACHED_BOOT_ID = env_boot.strip()
+        return _CACHED_BOOT_ID
+
+    # Linux / 云端容器：内核每次启动生成唯一 UUID
+    linux_boot = pathlib.Path("/proc/sys/kernel/random/boot_id")
+    if linux_boot.exists():
+        try:
+            val = linux_boot.read_text(encoding="utf-8").strip()
+            if val:
+                _CACHED_BOOT_ID = val
+                return _CACHED_BOOT_ID
+        except Exception:
+            pass
+
+    # Windows：读取系统上次启动时间（精确到秒）
+    if os.name == "nt":
+        try:
+            res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o')",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            val = (res.stdout or "").strip()
+            if val:
+                _CACHED_BOOT_ID = f"win:{val}"
+                return _CACHED_BOOT_ID
+        except Exception:
+            pass
+
+    # macOS 兜底：kern.boottime
+    try:
+        res = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=4)
+        val = (res.stdout or "").strip()
+        if val:
+            _CACHED_BOOT_ID = f"mac:{val}"
+            return _CACHED_BOOT_ID
+    except Exception:
+        pass
+
+    _CACHED_BOOT_ID = f"fallback:{os.uname().nodename if hasattr(os, 'uname') else 'host'}"
+    return _CACHED_BOOT_ID
 
 
 def resolve_codex_home(codex_home: str | None) -> pathlib.Path:
@@ -67,6 +132,10 @@ def breaker_path(codex_home: str | None) -> pathlib.Path:
     return resolve_guard_dir(codex_home) / "circuit_breaker.json"
 
 
+def unrecoverable_path(codex_home: str | None) -> pathlib.Path:
+    return resolve_guard_dir(codex_home) / "unrecoverable.json"
+
+
 def lock_path(codex_home: str | None, thread_id: str) -> pathlib.Path:
     safe = re.sub(r"[^a-zA-Z0-9._-]", "_", thread_id.strip())
     return resolve_guard_dir(codex_home) / f"lock_{safe}.json"
@@ -78,24 +147,42 @@ def detect_secret_hits(text: str) -> int:
     return sum(1 for pat in SECRET_PATTERNS if pat.search(text))
 
 
-def is_pid_alive(pid: int) -> bool:
+def get_pid_cmdline(pid: int) -> str | None:
+    """检查 PID 是否存活并返回其命令行（返回 None 表示进程已死）。"""
     if pid <= 0:
-        return False
+        return None
     try:
         if os.name == "nt":
             res = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction SilentlyContinue; if($p){{ $p.CommandLine }}",
+                ],
                 capture_output=True,
                 text=True,
                 timeout=4,
             )
-            return str(pid) in (res.stdout or "")
+            out = (res.stdout or "").strip()
+            if out:
+                return out
+            # 兜底 tasklist（防 CIM 权限限制看不到命令行但进程仍活着）
+            tl = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, timeout=4)
+            return "" if str(pid) in (tl.stdout or "") else None
+
+        # Linux / 容器优先读 /proc/<pid>/cmdline（毫秒级零子进程）
+        proc_cmd = pathlib.Path(f"/proc/{pid}/cmdline")
+        if proc_cmd.exists():
+            raw = proc_cmd.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+            return raw
         os.kill(pid, 0)
-        return True
+        res = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, timeout=4)
+        return (res.stdout or "").strip()
     except PermissionError:
-        return True
+        return ""
     except Exception:
-        return False
+        return None
 
 
 def get_active_codex_processes() -> list[dict[str, Any]]:
@@ -108,12 +195,7 @@ def get_active_codex_processes() -> list[dict[str, Any]]:
                 "Where-Object { $_.Name -match '^codex(\\.exe)?$' -or ($_.CommandLine -and $_.CommandLine -match 'codex(\\.exe)?\\s+exec') } | "
                 "Select-Object ProcessId, Name, CommandLine | ConvertTo-Json -Compress"
             )
-            res = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=8,
-            )
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=8)
             raw = (res.stdout or "").strip()
             if raw:
                 parsed = json.loads(raw)
@@ -126,13 +208,7 @@ def get_active_codex_processes() -> list[dict[str, Any]]:
                         continue
                     if "app-server" in cmd and "exec" not in cmd:
                         continue
-                    procs.append(
-                        {
-                            "pid": int(item.get("ProcessId") or 0),
-                            "name": str(item.get("Name") or ""),
-                            "cmdline": cmd,
-                        }
-                    )
+                    procs.append({"pid": int(item.get("ProcessId") or 0), "name": str(item.get("Name") or ""), "cmdline": cmd})
         else:
             res = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=6)
             for line in (res.stdout or "").splitlines():
@@ -152,7 +228,33 @@ def get_active_codex_processes() -> list[dict[str, Any]]:
     return procs
 
 
-# ---------------- 原子锁（防 20 并发重复认领同一 thread_id） ----------------
+# ---------------- 不可恢复断裂会话黑名单（防重启后死循环撞墙） ----------------
+
+def load_unrecoverable(codex_home: str | None) -> dict[str, Any]:
+    up = unrecoverable_path(codex_home)
+    if not up.exists():
+        return {}
+    try:
+        data = json.loads(up.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def mark_unrecoverable(codex_home: str | None, thread_id: str, reason: str) -> None:
+    data = load_unrecoverable(codex_home)
+    data[thread_id] = {
+        "reason": reason[:300],
+        "marked_at": time.time(),
+        "marked_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    up = unrecoverable_path(codex_home)
+    tmp = up.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(up)
+
+
+# ---------------- 原子锁（带 boot_id 防云端重启 PID 复用） ----------------
 
 def read_active_lock(codex_home: str | None, thread_id: str) -> dict[str, Any] | None:
     lp = lock_path(codex_home, thread_id)
@@ -160,14 +262,44 @@ def read_active_lock(codex_home: str | None, thread_id: str) -> dict[str, Any] |
         return None
     try:
         data = json.loads(lp.read_text(encoding="utf-8"))
+        cur_boot = get_boot_id()
+        lock_boot = str(data.get("boot_id") or "")
+        # 核心防云端重启：只要 boot_id 变了，旧锁 100% 是重启前残留的僵尸锁，立刻清理
+        if lock_boot and lock_boot != cur_boot:
+            lp.unlink(missing_ok=True)
+            return None
         pid = int(data.get("pid") or 0)
-        if is_pid_alive(pid):
-            return data
-        # 僵尸锁自动清理
-        lp.unlink(missing_ok=True)
-        return None
+        cmdline = get_pid_cmdline(pid)
+        if cmdline is None:
+            lp.unlink(missing_ok=True)
+            return None
+        # 若能读到命令行，额外校验它确实是 python/codex 守护进程而非重启后复用的无关系统进程
+        if cmdline and not any(k in cmdline.lower() for k in ("python", "codex", "pytest", "unittest")):
+            lp.unlink(missing_ok=True)
+            return None
+        return data
     except Exception:
         return None
+
+
+def purge_stale_locks(codex_home: str | None) -> int:
+    """扫描 relay_guard/ 下全部锁文件，自动清理跨重启(boot_id不同)或已死PID的僵尸锁。"""
+    gdir = resolve_guard_dir(codex_home)
+    removed = 0
+    for lp in gdir.glob("lock_*.json"):
+        try:
+            data = json.loads(lp.read_text(encoding="utf-8"))
+            tid = str(data.get("thread_id") or "")
+            if tid:
+                if read_active_lock(codex_home, tid) is None and not lp.exists():
+                    removed += 1
+            else:
+                lp.unlink(missing_ok=True)
+                removed += 1
+        except Exception:
+            lp.unlink(missing_ok=True)
+            removed += 1
+    return removed
 
 
 def acquire_thread_lock(codex_home: str | None, thread_id: str) -> tuple[bool, str]:
@@ -179,6 +311,7 @@ def acquire_thread_lock(codex_home: str | None, thread_id: str) -> tuple[bool, s
         {
             "thread_id": thread_id,
             "pid": os.getpid(),
+            "boot_id": get_boot_id(),
             "started_at": time.time(),
             "started_str": time.strftime("%Y-%m-%d %H:%M:%S"),
         },
@@ -201,7 +334,7 @@ def release_thread_lock(codex_home: str | None, thread_id: str) -> None:
     try:
         if lp.exists():
             data = json.loads(lp.read_text(encoding="utf-8"))
-            if int(data.get("pid") or 0) == os.getpid():
+            if int(data.get("pid") or 0) == os.getpid() and str(data.get("boot_id") or "") == get_boot_id():
                 lp.unlink(missing_ok=True)
     except Exception:
         pass
@@ -212,7 +345,7 @@ def release_thread_lock(codex_home: str | None, thread_id: str) -> None:
 def load_breaker(codex_home: str | None, base_max_concurrency: int = 20) -> dict[str, Any]:
     bp = breaker_path(codex_home)
     default = {
-        "state": "OPEN",  # OPEN(正常) | COOLDOWN_429(限流冷却) | HALT_403(致命硬停机)
+        "state": "OPEN",  # OPEN | COOLDOWN_429 | HALT_403
         "consecutive_429": 0,
         "cooldown_until": 0.0,
         "recommended_max_concurrency": base_max_concurrency,
@@ -227,7 +360,6 @@ def load_breaker(codex_home: str | None, base_max_concurrency: int = 20) -> dict
     except Exception:
         pass
 
-    # 若 429 冷却期已过，自动转为半开恢复（仍保持降速后的并发上限，等成功后再逐步恢复）
     if default["state"] == "COOLDOWN_429" and time.time() >= float(default.get("cooldown_until") or 0):
         default["state"] = "OPEN"
     return default
@@ -245,12 +377,11 @@ def save_breaker(codex_home: str | None, state: dict[str, Any]) -> None:
 def trip_429(codex_home: str | None, reason: str, base_max_concurrency: int = 20) -> dict[str, Any]:
     st = load_breaker(codex_home, base_max_concurrency)
     if st["state"] == "HALT_403":
-        return st  # 403 硬停机优先级最高，不被 429 覆盖
+        return st
     c = int(st.get("consecutive_429") or 0) + 1
-    # 指数退避：60s -> 120s -> 240s -> 480s -> 上限 600s + 随机抖动 5~15s
     backoff = min(600, 60 * (2 ** (c - 1))) + random.randint(5, 15)
     cur_cap = int(st.get("recommended_max_concurrency") or base_max_concurrency)
-    new_cap = max(2, cur_cap // 2)  # AIMD 乘性减半
+    new_cap = max(2, cur_cap // 2)
     st.update(
         {
             "state": "COOLDOWN_429",
@@ -284,7 +415,6 @@ def record_success(codex_home: str | None, base_max_concurrency: int = 20) -> di
     if st["state"] == "HALT_403":
         return st
     cur_cap = int(st.get("recommended_max_concurrency") or base_max_concurrency)
-    # AIMD 加性缓慢恢复（每成功 1 次 +1，最高恢复至目标并发上限）
     st.update(
         {
             "state": "OPEN",
@@ -311,6 +441,11 @@ def reset_breaker(codex_home: str | None, base_max_concurrency: int = 20) -> dic
 
 # ---------------- 会话解析与高并发进行中判定 ----------------
 
+def count_unnamed_exec_procs(active_procs: list[dict[str, Any]]) -> int:
+    uuid_pat = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+    return sum(1 for pr in active_procs if "exec" in pr.get("cmdline", "").lower() and not uuid_pat.search(pr.get("cmdline", "")))
+
+
 def is_session_running(
     codex_home: str | None,
     thread_id: str,
@@ -319,20 +454,15 @@ def is_session_running(
     active_procs: list[dict[str, Any]],
     unnamed_exec_count: int,
     active_grace_sec: int = 300,
+    after_reboot: bool = False,
 ) -> tuple[bool, str]:
-    """
-    20 并发三重精准判定：
-      1) 原子锁文件 lock_<thread_id>.json 存在且对应 PID 存活（100% 精准）；
-      2) 任意存活 codex 进程命令行包含此 thread_id（100% 精准）；
-      3) 仅对尚未在命令行中出现 thread_id 的“未名新建进程”，结合文件热写入窗口判断。
-    """
     now = time.time()
     age_sec = max(0.0, now - mtime)
 
     if thread_id:
         lk = read_active_lock(codex_home, thread_id)
         if lk:
-            return True, f"原子锁有效(PID={lk.get('pid')})"
+            return True, f"原子锁有效(PID={lk.get('pid')}, boot={lk.get('boot_id', '')[:12]})"
         tid_low = thread_id.lower()
         for pr in active_procs:
             if tid_low in pr.get("cmdline", "").lower():
@@ -341,20 +471,11 @@ def is_session_running(
     if unclosed:
         if unnamed_exec_count > 0 and age_sec <= active_grace_sec:
             return True, f"存在 {unnamed_exec_count} 个未名新建 codex exec 进程且文件 {int(age_sec)}s 前更新(<= {active_grace_sec}s)"
-        if age_sec <= 90:
+        # 在明确刚经历云端重启(recover 模式)且本机无活跃 codex 进程时，不因 90s 热写入误判为 RUNNING
+        if not after_reboot and age_sec <= 90:
             return True, f"文件仅在 {int(age_sec)}s 前刚写入且回合未闭合(90s 热写入保护)"
 
     return False, ""
-
-
-def count_unnamed_exec_procs(active_procs: list[dict[str, Any]]) -> int:
-    uuid_pat = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
-    n = 0
-    for pr in active_procs:
-        cmd = pr.get("cmdline", "").lower()
-        if "exec" in cmd and not uuid_pat.search(cmd):
-            n += 1
-    return n
 
 
 def inspect_rollout(
@@ -365,12 +486,16 @@ def inspect_rollout(
     max_assistant_rounds: int = 100,
     active_procs: list[dict[str, Any]] | None = None,
     unnamed_exec_count: int | None = None,
+    unrecoverable_map: dict[str, Any] | None = None,
     active_grace_sec: int = 300,
+    after_reboot: bool = False,
 ) -> dict[str, Any]:
     if active_procs is None:
         active_procs = get_active_codex_processes()
     if unnamed_exec_count is None:
         unnamed_exec_count = count_unnamed_exec_procs(active_procs)
+    if unrecoverable_map is None:
+        unrecoverable_map = load_unrecoverable(codex_home)
 
     thread_id = ""
     cwd = ""
@@ -494,12 +619,16 @@ def inspect_rollout(
         active_procs=active_procs,
         unnamed_exec_count=unnamed_exec_count,
         active_grace_sec=active_grace_sec,
+        after_reboot=after_reboot,
     )
     interrupted = unclosed and not running
+    unrec_info = unrecoverable_map.get(thread_id)
 
     reasons: list[str] = []
     if running:
         reasons.append(f"会话正在运行中({running_reason})")
+    elif unrec_info:
+        reasons.append(f"已标记不可恢复({unrec_info.get('reason', '')})")
     else:
         if secret_hit_lines > 0:
             reasons.append(f"疑似命中密钥/凭据({secret_hit_lines}行)")
@@ -520,6 +649,10 @@ def inspect_rollout(
         status = "RUNNING"
         resumable = False
         advice = "该会话正在执行中！占 1 个并发槽位，严禁重入 resume 或强杀进程。"
+    elif unrec_info:
+        status = "UNRECOVERABLE"
+        resumable = False
+        advice = "此前续跑已被中转站拒收不闭合工具历史，自动跳过避免死循环浪费额度。"
     elif secret_hit_lines > 0:
         status = "SECRET_TAINTED"
         resumable = False
@@ -532,8 +665,8 @@ def inspect_rollout(
         status = "INTERRUPTED_RESUMABLE"
         resumable = bool(thread_id)
         advice = (
-            f"进程已退出但未完整收尾(缺工具={len(missing_tools)})：可原地 resume 试救一次；"
-            "若中转站拒收不闭合历史则跳过，并调大超时防再次强杀。"
+            f"进程已退出/重启导致未闭合(缺工具={len(missing_tools)})：可原地 resume 试救一次；"
+            "若中转站拒收不闭合工具历史会自动加入 UNRECOVERABLE 跳过。"
         )
     else:
         status = "NEED_RESUME"
@@ -585,7 +718,7 @@ def find_by_thread_id(sessions_dir: pathlib.Path, thread_id: str) -> pathlib.Pat
         direct.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return direct[0]
     for p in find_rollouts(sessions_dir, hours=72):
-        info = inspect_rollout(p, active_procs=[], unnamed_exec_count=0)
+        info = inspect_rollout(p, active_procs=[], unnamed_exec_count=0, unrecoverable_map={})
         if info.get("thread_id", "").lower() == needle:
             return p
     return None
@@ -597,6 +730,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     sessions_dir = resolve_sessions_dir(args.codex_home)
     active_procs = get_active_codex_processes()
     unnamed_cnt = count_unnamed_exec_procs(active_procs)
+    unrec_map = load_unrecoverable(args.codex_home)
     files = find_rollouts(sessions_dir, args.hours)
     records = [
         inspect_rollout(
@@ -606,12 +740,13 @@ def cmd_scan(args: argparse.Namespace) -> int:
             min_assistant_rounds=args.min_assistant_rounds,
             active_procs=active_procs,
             unnamed_exec_count=unnamed_cnt,
+            unrecoverable_map=unrec_map,
             active_grace_sec=args.active_grace_sec,
         )
         for p in files
     ]
     if args.only_unqualified:
-        records = [r for r in records if not r.get("qualified")]
+        records = [r for r in records if not r.get("qualified") and r.get("status") != "UNRECOVERABLE"]
     if args.skip_running:
         records = [r for r in records if not r.get("running")]
 
@@ -619,6 +754,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         print(
             json.dumps(
                 {
+                    "boot_id": get_boot_id(),
                     "sessions_dir": str(sessions_dir),
                     "active_codex_process_count": len(active_procs),
                     "unnamed_exec_count": unnamed_cnt,
@@ -632,8 +768,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
         return 0
 
     print(
-        f"扫描目录: {sessions_dir} (近 {args.hours:g} 小时, 共 {len(records)} 条, "
-        f"存活 codex 进程: {len(active_procs)})"
+        f"扫描目录: {sessions_dir} (boot={get_boot_id()[:16]}, 近 {args.hours:g} 小时, "
+        f"共 {len(records)} 条, 存活 codex 进程: {len(active_procs)})"
     )
     for r in records:
         print(
@@ -647,12 +783,12 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_plan(args: argparse.Namespace) -> int:
-    """高并发调度规划：在 max-concurrency 总上限下，结合熔断器、正在运行占用，优先安排回补，再算可新开槽位。"""
+def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, purged_locks: int = 0) -> tuple[dict[str, Any], int]:
     sessions_dir = resolve_sessions_dir(args.codex_home)
     brk = load_breaker(args.codex_home, args.max_concurrency)
     active_procs = get_active_codex_processes()
     unnamed_cnt = count_unnamed_exec_procs(active_procs)
+    unrec_map = load_unrecoverable(args.codex_home)
     files = find_rollouts(sessions_dir, args.hours)
     records = [
         inspect_rollout(
@@ -662,7 +798,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
             min_assistant_rounds=args.min_assistant_rounds,
             active_procs=active_procs,
             unnamed_exec_count=unnamed_cnt,
+            unrecoverable_map=unrec_map,
             active_grace_sec=args.active_grace_sec,
+            after_reboot=after_reboot,
         )
         for p in files
     ]
@@ -670,8 +808,10 @@ def cmd_plan(args: argparse.Namespace) -> int:
     running_list = [r for r in records if r["status"] == "RUNNING"]
     active_slots = max(len(running_list), len(active_procs))
     effective_cap = min(args.max_concurrency, int(brk.get("recommended_max_concurrency") or args.max_concurrency))
+    if after_reboot:
+        # 云端重启刚恢复时采用保守冷启动并发（默认最多先放 5 路错峰探路，避免瞬间齐发 20 路撞 429）
+        effective_cap = min(effective_cap, args.reboot_warmup_concurrency)
 
-    # 回补优先级：先补无缺失工具的 NEED_RESUME（越接近 15 轮越先救），再试救 INTERRUPTED_RESUMABLE
     need_resume = sorted(
         [r for r in records if r["status"] == "NEED_RESUME"],
         key=lambda r: (-r["assistant_rounds"], r["mtime"]),
@@ -698,13 +838,16 @@ def cmd_plan(args: argparse.Namespace) -> int:
         new_session_slots = max(0, free_slots - len(dispatch_resumes))
         exit_code = 0
 
-    result = {
+    payload = {
+        "boot_id": get_boot_id(),
+        "after_reboot_mode": after_reboot,
+        "purged_stale_locks": purged_locks,
         "breaker": brk,
         "requested_max_concurrency": args.max_concurrency,
         "effective_max_concurrency": effective_cap,
         "active_slots": active_slots,
         "free_slots": free_slots,
-        "stagger_delay_sec": [1.5, 3.0],
+        "stagger_delay_sec": [2.0, 4.0] if after_reboot else [1.5, 3.0],
         "running_threads": [r["thread_id"] for r in running_list],
         "dispatch_resume_queue": [
             {
@@ -718,30 +861,58 @@ def cmd_plan(args: argparse.Namespace) -> int:
             for r in dispatch_resumes
         ],
         "deferred_resume_count": max(0, len(candidates) - len(dispatch_resumes)),
+        "skipped_unrecoverable_count": sum(1 for r in records if r["status"] == "UNRECOVERABLE"),
         "allow_new_session_slots": new_session_slots,
     }
+    return payload, exit_code
 
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    payload, exit_code = _build_plan_payload(args, after_reboot=False, purged_locks=0)
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
+        brk = payload["breaker"]
         print(
-            f"熔断器={brk['state']} | 并发上限={effective_cap}/{args.max_concurrency} | "
-            f"进行中占槽={active_slots} | 可用空槽={free_slots}"
+            f"熔断器={brk['state']} | 并发上限={payload['effective_max_concurrency']}/{payload['requested_max_concurrency']} | "
+            f"进行中占槽={payload['active_slots']} | 可用空槽={payload['free_slots']}"
         )
         if brk["state"] == "HALT_403":
             print(f"!!! 全局 403/401 硬停机：禁止一切新开与回补！原因: {brk.get('last_reason')}")
-            print("    处理完账号/Key 问题后执行: python codex_relay_guard.py breaker --reset")
         elif brk["state"] == "COOLDOWN_429":
             wait_left = max(0, int(float(brk.get("cooldown_until") or 0) - time.time()))
-            print(f"!!! 429 限流冷却中（剩余 {wait_left}s，并发已自动降为 {effective_cap}），暂停派发，正在跑的任务勿强杀。")
+            print(f"!!! 429 限流冷却中（剩余 {wait_left}s，并发已降至 {payload['effective_max_concurrency']}）。")
         else:
-            print(f"优先回补数={len(dispatch_resumes)}（排队延后 {result['deferred_resume_count']}） | 剩余可新开会话槽位={new_session_slots}")
-            print("提示：并发拉起多个任务时，每个间隔随机错峰 1.5~3.0 秒以防触发 429。")
-            for item in dispatch_resumes:
+            print(
+                f"优先回补数={len(payload['dispatch_resume_queue'])}（排队延后 {payload['deferred_resume_count']}，"
+                f"跳过不可恢复 {payload['skipped_unrecoverable_count']}） | 剩余可新开槽位={payload['allow_new_session_slots']}"
+            )
+            for item in payload["dispatch_resume_queue"]:
                 print(
                     f"  -> [优先回补] {item['thread_id']} ({item['status']}, "
-                    f"用户={item['user_turns']} 助手={item['assistant_rounds']}, cwd={item['cwd']})"
+                    f"用户={item['user_turns']} 助手={item['assistant_rounds']}, 缺工具={item['missing_tool_count']}, cwd={item['cwd']})"
                 )
+    return exit_code
+
+
+def cmd_recover(args: argparse.Namespace) -> int:
+    """云端电脑重启后的专用一键灾后恢复规划：自动清旧 boot_id 僵尸锁 + 忽略重启前 90s 假热写入 + 限速错峰救活。"""
+    purged = purge_stale_locks(args.codex_home)
+    payload, exit_code = _build_plan_payload(args, after_reboot=True, purged_locks=purged)
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"[云端重启恢复] 当前 boot_id={payload['boot_id']} | 已清理僵尸锁={purged} 个")
+        print(
+            f"冷启动并发上限={payload['effective_max_concurrency']}（错峰 {payload['stagger_delay_sec'][0]}~{payload['stagger_delay_sec'][1]}s） | "
+            f"待优先救活={len(payload['dispatch_resume_queue'])} | 延后={payload['deferred_resume_count']} | "
+            f"已跳过不可恢复={payload['skipped_unrecoverable_count']}"
+        )
+        for item in payload["dispatch_resume_queue"]:
+            print(
+                f"  -> [重启救活] {item['thread_id']} ({item['status']}, "
+                f"用户={item['user_turns']} 助手={item['assistant_rounds']}, 缺工具={item['missing_tool_count']})"
+            )
     return exit_code
 
 
@@ -776,7 +947,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 0
     if r["status"] == "RUNNING":
         return 6
-    if r["status"] == "SECRET_TAINTED":
+    if r["status"] in ("SECRET_TAINTED", "UNRECOVERABLE"):
         return 3
     return 2
 
@@ -799,7 +970,6 @@ def cmd_breaker(args: argparse.Namespace) -> int:
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
-    # 1. 先检查全局 429 / 403 熔断器
     brk = load_breaker(args.codex_home, args.max_concurrency)
     if brk["state"] == "HALT_403":
         print(f"ABORT [HALT_403]: 全局 403/401 硬停机生效中，禁止续跑！原因: {brk.get('last_reason')}", file=sys.stderr)
@@ -809,7 +979,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
         print(f"ABORT [COOLDOWN_429]: 全局限流冷却中（剩余 {wait_left}s），请稍后再试。", file=sys.stderr)
         return 7
 
-    # 2. 检查原 thread_id 必须存在（杜绝回补变新开）
     sessions_dir = resolve_sessions_dir(args.codex_home)
     path = find_by_thread_id(sessions_dir, args.thread_id)
     if not path:
@@ -822,12 +991,13 @@ def cmd_resume(args: argparse.Namespace) -> int:
         min_user_turns=args.min_user_turns,
         min_assistant_rounds=args.min_assistant_rounds,
         active_grace_sec=args.active_grace_sec,
+        after_reboot=args.after_reboot,
     )
     if before["status"] == "RUNNING":
         print(f"ABORT [RUNNING]: thread_id={args.thread_id} 正在运行中（{before['running_reason']}），拒绝并发 resume！", file=sys.stderr)
         return 6
-    if before["status"] == "SECRET_TAINTED":
-        print(f"ERROR [SECRET_TAINTED]: thread_id={args.thread_id} 命中疑似密钥泄露，禁止续跑。", file=sys.stderr)
+    if before["status"] in ("SECRET_TAINTED", "UNRECOVERABLE"):
+        print(f"ERROR [{before['status']}]: thread_id={args.thread_id} 不可续跑（{'; '.join(before['reasons'])}）。", file=sys.stderr)
         return 3
 
     codex_bin = args.codex_bin or shutil.which("codex")
@@ -835,7 +1005,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
         print("ERROR: 未找到 codex 可执行文件，请通过 --codex-bin 指定路径。", file=sys.stderr)
         return 5
 
-    # 3. 原子抢锁（防 20 并发同时认领同一 thread_id）
     locked, lock_err = acquire_thread_lock(args.codex_home, before["thread_id"])
     if not locked:
         print(f"ABORT [RUNNING]: thread_id={before['thread_id']} {lock_err}，跳过。", file=sys.stderr)
@@ -843,8 +1012,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
     try:
         if args.jitter > 0:
-            delay = random.uniform(0.0, args.jitter)
-            time.sleep(delay)
+            time.sleep(random.uniform(0.0, args.jitter))
 
         cwd = args.cwd or before.get("cwd") or os.getcwd()
         cmd = [codex_bin, "exec", "-C", cwd, "--skip-git-repo-check"]
@@ -863,10 +1031,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         try:
             proc = subprocess.run(cmd, env=env, timeout=args.timeout, capture_output=True, text=True)
         except subprocess.TimeoutExpired:
-            print(
-                f"\n[TIMEOUT] thread={before['thread_id']} 超过 {args.timeout}s 超时退出，请检查日志后决定是否再次 resume。",
-                file=sys.stderr,
-            )
+            print(f"\n[TIMEOUT] thread={before['thread_id']} 超过 {args.timeout}s 超时退出。", file=sys.stderr)
             return 2
 
         combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
@@ -875,24 +1040,26 @@ def cmd_resume(args: argparse.Namespace) -> int:
         if proc.stderr:
             sys.stderr.write(proc.stderr[-2000:])
 
-        # 4. 自动嗅探 403 / 401 / 429 并联动全局熔断器
         if proc.returncode != 0:
             if RE_403_401.search(combined):
                 st = trip_403(args.codex_home, f"thread={before['thread_id']} 触发 403/401")
-                print(f"\n[HALT_403] 检测到 403/401！已触发全局硬停机，请停止一切派发并人工排查账号/Key。状态={st}", file=sys.stderr)
+                print(f"\n[HALT_403] 检测到 403/401！已触发全局硬停机。状态={st}", file=sys.stderr)
                 return 8
             if RE_429.search(combined):
                 st = trip_429(args.codex_home, f"thread={before['thread_id']} 触发 429", args.max_concurrency)
                 print(
-                    f"\n[COOLDOWN_429] 检测到 429 限流！已全局冷却至 {st.get('cooldown_until_str')}，"
+                    f"\n[COOLDOWN_429] 检测到 429 限流！冷却至 {st.get('cooldown_until_str')}，"
                     f"建议并发自动降至 {st.get('recommended_max_concurrency')}。",
                     file=sys.stderr,
                 )
                 return 7
+            if RE_UNRECOVERABLE_HISTORY.search(combined):
+                mark_unrecoverable(args.codex_home, before["thread_id"], "中转站拒收不闭合工具调用历史")
+                print(f"\n[UNRECOVERABLE] thread={before['thread_id']} 工具历史断裂不可续跑，已加入黑名单跳过。", file=sys.stderr)
+                return 3
         else:
             record_success(args.codex_home, args.max_concurrency)
     finally:
-        # 必须在复核 after 状态前先释放自身原子锁，避免把自己误判为 RUNNING
         release_thread_lock(args.codex_home, before["thread_id"])
 
     after = inspect_rollout(
@@ -911,8 +1078,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="中转站 Codex CLI (0.177.4+) 高并发巡检、原子锁、熔断与回补脚本")
-    p.add_argument("--codex-home", default=None, help="指定 CODEX_HOME 目录（默认读取环境变量或 ~/.codex）")
+    p = argparse.ArgumentParser(description="中转站 Codex CLI (0.177.4+) 高并发 & 云端重启自愈守护脚本")
+    p.add_argument("--codex-home", default=None, help="指定持久化 CODEX_HOME 目录（云端强烈建议放持久化挂载卷）")
     p.add_argument("--min-user-turns", type=int, default=2, help="最低用户有效轮数（默认 2）")
     p.add_argument("--min-assistant-rounds", type=int, default=15, help="最低助手回复轮数（默认 15）")
     p.add_argument("--max-concurrency", type=int, default=20, help="总并发槽位上限（默认 20，回补与新开共享）")
@@ -932,25 +1099,32 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--json", action="store_true", help="输出结构化 JSON")
     pp.set_defaults(func=cmd_plan)
 
-    pc = sub.add_parser("check", help="检查单个 thread_id（0=合格 2=需回补 3=染毒 4=未找到 6=运行中）")
+    prec = sub.add_parser("recover", help="云端电脑重启后一键灾后恢复：清理旧 boot_id 僵尸锁并输出保守冷启动救活队列")
+    prec.add_argument("--hours", type=float, default=24.0, help="扫描待救活会话的小时窗口（默认 24）")
+    prec.add_argument("--reboot-warmup-concurrency", type=int, default=5, help="重启后首批冷启动并发上限（默认 5，防重启瞬间 20 路齐发撞 429）")
+    prec.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    prec.set_defaults(func=cmd_recover)
+
+    pc = sub.add_parser("check", help="检查单个 thread_id（0=合格 2=需回补 3=染毒/不可恢复 4=未找到 6=运行中）")
     pc.add_argument("thread_id", help="目标 Codex 会话的 thread_id")
     pc.add_argument("--json", action="store_true", help="输出结构化 JSON")
     pc.set_defaults(func=cmd_check)
 
     pb = sub.add_parser("breaker", help="查看、触发或重置全局 429/403 熔断器")
     pb.add_argument("--reset", action="store_true", help="人工处理完毕后重置熔断器并恢复并发上限")
-    pb.add_argument("--trip-429", action="store_true", help="外部检测到 429 时手动触发全局限流冷却与降速")
-    pb.add_argument("--trip-403", action="store_true", help="外部检测到 403/401 时手动触发全局硬停机")
+    pb.add_argument("--trip-429", action="store_true", help="外部检测到 429 时触发全局限流冷却与降速")
+    pb.add_argument("--trip-403", action="store_true", help="外部检测到 403/401 时触发全局硬停机")
     pb.add_argument("--reason", default="", help="触发原因说明")
     pb.set_defaults(func=cmd_breaker)
 
-    pr = sub.add_parser("resume", help="原子锁 + 熔断校验 + 0.177.4 兼容原地回补（杜绝误新开与并发撞流）")
+    pr = sub.add_parser("resume", help="原子锁 + 熔断校验 + 0.177.4 兼容原地回补")
     pr.add_argument("thread_id", help="必须存在的旧会话 thread_id")
     pr.add_argument("--prompt", required=True, help="续跑的真实工程/测试/验收提示词")
     pr.add_argument("--cwd", default=None, help="工作目录（默认自动沿用原会话 cwd）")
     pr.add_argument("--codex-bin", default=None, help="codex 可执行文件路径（默认从 PATH 查找）")
     pr.add_argument("--timeout", type=int, default=1800, help="单次执行总超时秒数（默认 1800s）")
-    pr.add_argument("--jitter", type=float, default=2.5, help="启动前随机错峰抖动上限秒数（默认 2.5s，防 429 突发）")
+    pr.add_argument("--jitter", type=float, default=2.5, help="启动前随机错峰抖动上限秒数（默认 2.5s）")
+    pr.add_argument("--after-reboot", action="store_true", help="云端刚重启时使用，忽略旧机 90s 假热写入保护")
     pr.add_argument("--no-full-access", action="store_true", help="不附加 --dangerously-bypass-approvals-and-sandbox")
     pr.set_defaults(func=cmd_resume)
 

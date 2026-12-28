@@ -105,6 +105,9 @@ experimental_bearer_token = "sk-YOUR_RELAY_API_KEY"
 # 1. 高并发槽位规划（自动检查 429/403 熔断、扣除 RUNNING 占槽、优先排回补，剩余给新开）
 python scripts/codex_relay_guard.py --max-concurrency 20 plan --hours 24 --json
 
+# 1b. 云端电脑(如 Muse 沙箱)重启后第一时间执行：清理旧 boot_id 僵尸锁并冷启动错峰救活
+python scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" --max-concurrency 20 recover --hours 24 --reboot-warmup-concurrency 5 --json
+
 # 2. 扫描最近 24 小时所有未满 15 轮、用户不足 2 轮、被掐断或疑似泄露密钥的旧会话（自动跳过进行中）
 python scripts/codex_relay_guard.py scan --hours 24 --only-unqualified --skip-running --json
 
@@ -117,7 +120,7 @@ python scripts/codex_relay_guard.py --max-concurrency 20 resume <thread_id> --ti
 # 5. 403/401 人工换 Key 排查完毕后解除全局硬停机
 python scripts/codex_relay_guard.py --max-concurrency 20 breaker --reset
 
-# 6. 运行本地 6 项全场景自动化自测（零外部网络、零额度消耗）
+# 6. 运行本地 7 项全场景自动化自测（零外部网络、零额度消耗，含云端重启 PID 复用模拟）
 python -m unittest -v tests/test_codex_relay_guard.py
 ```
 

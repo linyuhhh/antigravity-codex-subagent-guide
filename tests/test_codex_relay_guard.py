@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""
+tests/test_codex_relay_guard.py
+全场景自动化测试：验证 codex_relay_guard.py 在 0.177.4/0.180+、20并发、RUNNING保护、
+原子抢锁、防误新开、429 退避降速、403 全局硬熔断及密钥预警下的全部行为。
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPT = REPO_ROOT / "scripts" / "codex_relay_guard.py"
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import codex_relay_guard as guard  # noqa: E402
+
+
+def write_jsonl(path: pathlib.Path, records: list[dict], age_sec: float = 600.0) -> pathlib.Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps(r, ensure_ascii=False) for r in records]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ts = time.time() - age_sec
+    os.utime(path, (ts, ts))
+    return path
+
+
+def make_0180_session(
+    tid: str,
+    cwd: str,
+    user_turns: int,
+    assistant_rounds: int,
+    unclosed: bool = False,
+    missing_tool: bool = False,
+    secret_text: str = "",
+) -> list[dict]:
+    recs: list[dict] = [{"type": "session_meta", "payload": {"id": tid, "cwd": cwd}}]
+    for i in range(user_turns):
+        recs.append({"type": "turn_context", "payload": {"turn": i}})
+        recs.append({"type": "event_msg", "payload": {"type": "task_started"}})
+        if i < user_turns - 1 or not unclosed:
+            recs.append({"type": "event_msg", "payload": {"type": "task_complete"}})
+    for r in range(assistant_rounds):
+        recs.append({"type": "token_usage_record", "payload": {"total_tokens": (r + 1) * 100}})
+        recs.append({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": f"c_{r}"}})
+        if not (missing_tool and r == assistant_rounds - 1):
+            recs.append({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": f"c_{r}"}})
+    if secret_text:
+        recs.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": secret_text}})
+    return recs
+
+
+def make_0177_session(tid: str, cwd: str, user_turns: int, unique_rounds: int, duplicate_heartbeats: int = 3) -> list[dict]:
+    """模拟 Codex CLI 0.177.4：无顶层 token_usage_record 和 turn_context，仅有 event_msg:user_message + 带心跳重复的 token_count。"""
+    recs: list[dict] = [{"type": "session_meta", "payload": {"id": tid, "cwd": cwd}}]
+    for _ in range(user_turns):
+        recs.append({"type": "event_msg", "payload": {"type": "user_message"}})
+        recs.append({"type": "event_msg", "payload": {"type": "task_started"}})
+        recs.append({"type": "event_msg", "payload": {"type": "task_complete"}})
+    for r in range(1, unique_rounds + 1):
+        for _ in range(duplicate_heartbeats):
+            recs.append(
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {"total_token_usage": {"total_tokens": r * 500}},
+                    },
+                }
+            )
+    return recs
+
+
+def run_cli(codex_home: pathlib.Path, *cli_args: str) -> subprocess.CompletedProcess:
+    cmd = [sys.executable, str(SCRIPT), "--codex-home", str(codex_home), *cli_args]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+
+
+class TestCodexRelayGuard(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = pathlib.Path(self._tmp.name) / "codex_home"
+        self.sessions = self.home / "sessions" / "2026" / "12" / "28"
+        self.sessions.mkdir(parents=True, exist_ok=True)
+        self.workdir = pathlib.Path(self._tmp.name) / "workspace"
+        self.workdir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _create_mock_codex(self, mode: str, args_dump_file: pathlib.Path, target_rollout: pathlib.Path | None = None) -> pathlib.Path:
+        """构造跨平台可执行 mock codex，用于真实跑通 resume 子进程流程。"""
+        py_impl = pathlib.Path(self._tmp.name) / f"mock_codex_{mode}.py"
+        py_impl.write_text(
+            f"""import json, pathlib, sys
+pathlib.Path({str(args_dump_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+mode = {mode!r}
+if mode == "ok":
+    p = pathlib.Path({str(target_rollout)!r})
+    extra = [
+        {{"type": "turn_context", "payload": {{"turn": 99}}}},
+        {{"type": "event_msg", "payload": {{"type": "task_started"}}}},
+    ] + [{{"type": "token_usage_record", "payload": {{"total_tokens": 9000 + i}}}} for i in range(8)] + [
+        {{"type": "event_msg", "payload": {{"type": "task_complete"}}}},
+    ]
+    with p.open("a", encoding="utf-8") as f:
+        for r in extra:
+            f.write(json.dumps(r) + "\\n")
+    print("mock resume ok")
+    sys.exit(0)
+elif mode == "429":
+    print("HTTP 429 Too Many Requests: rate_limit exceeded", file=sys.stderr)
+    sys.exit(1)
+elif mode == "403":
+    print("HTTP 403 Forbidden: 账号已永久停用 API 调用", file=sys.stderr)
+    sys.exit(1)
+""",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            shim = pathlib.Path(self._tmp.name) / f"mock_codex_{mode}.cmd"
+            shim.write_text(f'@echo off\r\n"{sys.executable}" "{py_impl}" %*\r\n', encoding="utf-8")
+            return shim
+        shim = pathlib.Path(self._tmp.name) / f"mock_codex_{mode}.sh"
+        shim.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_impl}" "$@"\n', encoding="utf-8")
+        shim.chmod(0o755)
+        return shim
+
+    def test_0177_and_0180_round_counting(self) -> None:
+        t180 = "11111111-1111-1111-1111-111111111111"
+        t177_ok = "22222222-2222-2222-2222-222222222222"
+        t177_short = "33333333-3333-3333-3333-333333333333"
+
+        write_jsonl(self.sessions / f"rollout-{t180}.jsonl", make_0180_session(t180, str(self.workdir), 2, 16))
+        write_jsonl(self.sessions / f"rollout-{t177_ok}.jsonl", make_0177_session(t177_ok, str(self.workdir), 2, 15, duplicate_heartbeats=4))
+        write_jsonl(self.sessions / f"rollout-{t177_short}.jsonl", make_0177_session(t177_short, str(self.workdir), 3, 9, duplicate_heartbeats=4))
+
+        r1 = run_cli(self.home, "check", t180, "--json")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        d1 = json.loads(r1.stdout)
+        self.assertEqual((d1["user_turns"], d1["assistant_rounds"], d1["round_source"]), (2, 16, "token_usage_record"))
+
+        r2 = run_cli(self.home, "check", t177_ok, "--json")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        d2 = json.loads(r2.stdout)
+        self.assertEqual((d2["user_turns"], d2["assistant_rounds"], d2["round_source"]), (2, 15, "event_msg:token_count"))
+
+        r3 = run_cli(self.home, "check", t177_short, "--json")
+        self.assertEqual(r3.returncode, 2)
+        d3 = json.loads(r3.stdout)
+        self.assertEqual((d3["status"], d3["assistant_rounds"]), ("NEED_RESUME", 9))
+
+    def test_interrupted_missing_tools_and_secret_taint(self) -> None:
+        t_intr = "44444444-4444-4444-4444-444444444444"
+        t_miss = "55555555-5555-5555-5555-555555555555"
+        t_sec = "66666666-6666-6666-6666-666666666666"
+        fake_secret = "sk-testfakekey1234567890abcdefghij"
+
+        write_jsonl(self.sessions / f"rollout-{t_intr}.jsonl", make_0180_session(t_intr, str(self.workdir), 2, 11, unclosed=True), age_sec=900)
+        write_jsonl(self.sessions / f"rollout-{t_miss}.jsonl", make_0180_session(t_miss, str(self.workdir), 2, 12, unclosed=True, missing_tool=True), age_sec=900)
+        write_jsonl(self.sessions / f"rollout-{t_sec}.jsonl", make_0180_session(t_sec, str(self.workdir), 2, 18, secret_text=f"token={fake_secret}"), age_sec=900)
+
+        r_intr = run_cli(self.home, "check", t_intr, "--json")
+        self.assertEqual(r_intr.returncode, 2)
+        d_intr = json.loads(r_intr.stdout)
+        self.assertEqual(d_intr["status"], "INTERRUPTED_RESUMABLE")
+        self.assertTrue(d_intr["interrupted"])
+        self.assertEqual(d_intr["missing_tool_count"], 0)
+
+        r_miss = run_cli(self.home, "check", t_miss, "--json")
+        self.assertEqual(r_miss.returncode, 2)
+        d_miss = json.loads(r_miss.stdout)
+        self.assertEqual(d_miss["status"], "INTERRUPTED_RESUMABLE")
+        self.assertEqual(d_miss["missing_tool_count"], 1)
+
+        r_sec = run_cli(self.home, "check", t_sec, "--json")
+        self.assertEqual(r_sec.returncode, 3)
+        d_sec = json.loads(r_sec.stdout)
+        self.assertEqual(d_sec["status"], "SECRET_TAINTED")
+        self.assertNotIn(fake_secret, r_sec.stdout + r_sec.stderr)
+
+        # resume 必须拒绝染毒会话
+        r_res = run_cli(self.home, "resume", t_sec, "--prompt", "test")
+        self.assertEqual(r_res.returncode, 3)
+
+    def test_running_protection_and_20_way_atomic_lock_race(self) -> None:
+        t_run = "77777777-7777-7777-7777-777777777777"
+        write_jsonl(self.sessions / f"rollout-{t_run}.jsonl", make_0180_session(t_run, str(self.workdir), 1, 6, unclosed=True), age_sec=600)
+
+        # 1) 20 路并发争抢同一个 thread_id 的原子锁，只能有严格 1 路成功
+        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+            futs = [ex.submit(guard.acquire_thread_lock, str(self.home), t_run) for _ in range(20)]
+            results = [f.result() for f in futs]
+        winners = [ok for ok, _ in results if ok]
+        self.assertEqual(len(winners), 1, f"Expected exactly 1 lock winner, got {len(winners)}")
+
+        # 2) 锁存活期间 check 与 resume 必须返回退出码 6 (RUNNING)
+        r_chk = run_cli(self.home, "check", t_run, "--json")
+        self.assertEqual(r_chk.returncode, 6)
+        self.assertEqual(json.loads(r_chk.stdout)["status"], "RUNNING")
+
+        r_res = run_cli(self.home, "resume", t_run, "--prompt", "should abort")
+        self.assertEqual(r_res.returncode, 6)
+
+        # 3) 释放锁并模拟僵尸锁（已死 PID 99999999），验证自动清理恢复可回补
+        guard.release_thread_lock(str(self.home), t_run)
+        lp = guard.lock_path(str(self.home), t_run)
+        lp.write_text(json.dumps({"thread_id": t_run, "pid": 99999999, "started_at": time.time() - 999}), encoding="utf-8")
+
+        r_chk2 = run_cli(self.home, "check", t_run, "--json")
+        self.assertEqual(r_chk2.returncode, 2)
+        self.assertEqual(json.loads(r_chk2.stdout)["status"], "INTERRUPTED_RESUMABLE")
+        self.assertFalse(lp.exists())
+
+    def test_20_concurrency_plan_slots_and_priority(self) -> None:
+        # 构造：4个RUNNING(活锁) + 3个NEED_RESUME(分别12/8/4轮) + 2个INTERRUPTED + 1个SECRET_TAINTED + 2个OK
+        for i in range(4):
+            tid = f"aaaa000{i}-0000-0000-0000-000000000000"
+            write_jsonl(self.sessions / f"rollout-{tid}.jsonl", make_0180_session(tid, str(self.workdir), 1, 5, unclosed=True), age_sec=600)
+            ok, _ = guard.acquire_thread_lock(str(self.home), tid)
+            self.assertTrue(ok)
+
+        for idx, rnd in enumerate([4, 12, 8]):
+            tid = f"bbbb000{idx}-0000-0000-0000-000000000000"
+            write_jsonl(self.sessions / f"rollout-{tid}.jsonl", make_0180_session(tid, str(self.workdir), 2, rnd), age_sec=600)
+
+        t_intr0 = "cccc0000-0000-0000-0000-000000000000"
+        t_intr1 = "cccc0001-0000-0000-0000-000000000000"
+        write_jsonl(self.sessions / f"rollout-{t_intr0}.jsonl", make_0180_session(t_intr0, str(self.workdir), 2, 10, unclosed=True, missing_tool=False), age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{t_intr1}.jsonl", make_0180_session(t_intr1, str(self.workdir), 2, 11, unclosed=True, missing_tool=True), age_sec=600)
+
+        t_sec = "dddd0000-0000-0000-0000-000000000000"
+        write_jsonl(self.sessions / f"rollout-{t_sec}.jsonl", make_0180_session(t_sec, str(self.workdir), 2, 6, secret_text="ghp_1234567890abcdefghij123456"), age_sec=600)
+
+        t_ok = "eeee0000-0000-0000-0000-000000000000"
+        write_jsonl(self.sessions / f"rollout-{t_ok}.jsonl", make_0180_session(t_ok, str(self.workdir), 2, 20), age_sec=600)
+
+        res = run_cli(self.home, "--max-concurrency", "20", "plan", "--hours", "24", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        plan = json.loads(res.stdout)
+
+        self.assertEqual(plan["active_slots"], 4)
+        self.assertEqual(plan["free_slots"], 16)
+        q = plan["dispatch_resume_queue"]
+        self.assertEqual(len(q), 5)
+        # 顺序：先 NEED_RESUME 按轮数倒序(12 -> 8 -> 4)，再 INTERRUPTED 无缺工具 -> 有缺工具
+        self.assertEqual([x["thread_id"] for x in q], [
+            "bbbb0001-0000-0000-0000-000000000000",
+            "bbbb0002-0000-0000-0000-000000000000",
+            "bbbb0000-0000-0000-0000-000000000000",
+            t_intr0,
+            t_intr1,
+        ])
+        self.assertEqual(plan["allow_new_session_slots"], 11)
+        self.assertEqual(plan["active_slots"] + len(q) + plan["allow_new_session_slots"], 20)
+
+    def test_resume_0177_arg_order_prevent_new_and_429_403_breaker(self) -> None:
+        # 1) 不存在的 thread_id 必须返回 4 拒绝执行（防误新开）
+        r_missing = run_cli(self.home, "resume", "99999999-9999-9999-9999-999999999999", "--prompt", "no new")
+        self.assertEqual(r_missing.returncode, 4)
+
+        tid = "88888888-8888-8888-8888-888888888888"
+        rollout = write_jsonl(self.sessions / f"rollout-{tid}.jsonl", make_0180_session(tid, str(self.workdir), 1, 9), age_sec=600)
+        args_dump = pathlib.Path(self._tmp.name) / "captured_args.json"
+
+        # 2) mock 429：触发全局冷却 + AIMD 并发 20 -> 10，后续 plan 被 7 拦截
+        mock_429 = self._create_mock_codex("429", args_dump)
+        r_429 = run_cli(self.home, "--max-concurrency", "20", "resume", tid, "--codex-bin", str(mock_429), "--jitter", "0", "--prompt", "try 429")
+        self.assertEqual(r_429.returncode, 7, r_429.stdout + r_429.stderr)
+        captured = json.loads(args_dump.read_text(encoding="utf-8"))
+        # 严格校验 0.177.4 参数顺序：exec -> -C -> cwd -> --skip-git-repo-check -> --dangerously... -> resume -> tid -> prompt
+        self.assertEqual(captured[:5], ["exec", "-C", str(self.workdir), "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"])
+        self.assertEqual(captured[5:7], ["resume", tid])
+
+        r_plan_429 = run_cli(self.home, "--max-concurrency", "20", "plan", "--json")
+        self.assertEqual(r_plan_429.returncode, 7)
+        p429 = json.loads(r_plan_429.stdout)
+        self.assertEqual(p429["breaker"]["state"], "COOLDOWN_429")
+        self.assertEqual(p429["effective_max_concurrency"], 10)
+        self.assertEqual(p429["free_slots"], 0)
+        self.assertEqual(p429["allow_new_session_slots"], 0)
+
+        # 3) 模拟冷却期到期后成功恢复 1 次：resume 跑完自动复核变 OK(0)，且 AIMD 缓慢 10 -> 11
+        st = guard.load_breaker(str(self.home), 20)
+        st["cooldown_until"] = time.time() - 5
+        guard.save_breaker(str(self.home), st)
+
+        mock_ok = self._create_mock_codex("ok", args_dump, target_rollout=rollout)
+        r_ok = run_cli(self.home, "--max-concurrency", "20", "resume", tid, "--codex-bin", str(mock_ok), "--jitter", "0", "--prompt", "finish tests")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertFalse(guard.lock_path(str(self.home), tid).exists())
+        st_after_ok = guard.load_breaker(str(self.home), 20)
+        self.assertEqual(st_after_ok["state"], "OPEN")
+        self.assertEqual(st_after_ok["recommended_max_concurrency"], 11)
+
+        # 4) mock 403：立刻触发全局硬停机 HALT_403(8)，plan 与后续 resume 全部拒绝，直到人工 --reset
+        tid2 = "abababab-abab-abab-abab-abababababab"
+        write_jsonl(self.sessions / f"rollout-{tid2}.jsonl", make_0180_session(tid2, str(self.workdir), 1, 7), age_sec=600)
+        mock_403 = self._create_mock_codex("403", args_dump)
+        r_403 = run_cli(self.home, "--max-concurrency", "20", "resume", tid2, "--codex-bin", str(mock_403), "--jitter", "0", "--prompt", "hit 403")
+        self.assertEqual(r_403.returncode, 8)
+
+        r_plan_403 = run_cli(self.home, "--max-concurrency", "20", "plan", "--json")
+        self.assertEqual(r_plan_403.returncode, 8)
+        self.assertEqual(json.loads(r_plan_403.stdout)["breaker"]["state"], "HALT_403")
+
+        r_blocked = run_cli(self.home, "resume", tid2, "--prompt", "blocked")
+        self.assertEqual(r_blocked.returncode, 8)
+
+        # 5) 人工 reset 后恢复 OPEN(0) 且并发回到 20
+        r_rst = run_cli(self.home, "--max-concurrency", "20", "breaker", "--reset")
+        self.assertEqual(r_rst.returncode, 0)
+        self.assertEqual(json.loads(r_rst.stdout)["recommended_max_concurrency"], 20)
+
+    def test_multiprocess_concurrent_resume_mutual_exclusion(self) -> None:
+        """真实多进程并发：4 个外部进程同时对同一 thread_id 执行 resume，严格仅 1 个执行成功(0)，其余 3 个被 RUNNING 硬拦截(6)。"""
+        tid = "cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd"
+        rollout = write_jsonl(self.sessions / f"rollout-{tid}.jsonl", make_0180_session(tid, str(self.workdir), 1, 10), age_sec=600)
+        py_slow = pathlib.Path(self._tmp.name) / "mock_codex_slow.py"
+        py_slow.write_text(
+            f"""import json, pathlib, sys, time
+time.sleep(1.5)
+p = pathlib.Path({str(rollout)!r})
+extra = [
+    {{"type": "turn_context", "payload": {{"turn": 2}}}},
+    {{"type": "event_msg", "payload": {{"type": "task_started"}}}},
+] + [{{"type": "token_usage_record", "payload": {{"total_tokens": 5000 + i}}}} for i in range(6)] + [
+    {{"type": "event_msg", "payload": {{"type": "task_complete"}}}},
+]
+with p.open("a", encoding="utf-8") as f:
+    for r in extra:
+        f.write(json.dumps(r) + "\\n")
+print("slow ok")
+""",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            mock_slow = pathlib.Path(self._tmp.name) / "mock_codex_slow.cmd"
+            mock_slow.write_text(f'@echo off\r\n"{sys.executable}" "{py_slow}" %*\r\n', encoding="utf-8")
+        else:
+            mock_slow = pathlib.Path(self._tmp.name) / "mock_codex_slow.sh"
+            mock_slow.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_slow}" "$@"\n', encoding="utf-8")
+            mock_slow.chmod(0o755)
+
+        def invoke_resume() -> int:
+            r = run_cli(
+                self.home,
+                "--max-concurrency", "20",
+                "resume", tid,
+                "--codex-bin", str(mock_slow),
+                "--jitter", "0",
+                "--prompt", "concurrent test",
+            )
+            return r.returncode
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(invoke_resume) for _ in range(4)]
+            codes = sorted(f.result() for f in futs)
+
+        self.assertEqual(codes.count(0), 1, f"Expected 1 winner(0) and 3 blocked(6), got {codes}")
+        self.assertEqual(codes.count(6), 3, f"Expected 1 winner(0) and 3 blocked(6), got {codes}")
+        self.assertFalse(guard.lock_path(str(self.home), tid).exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

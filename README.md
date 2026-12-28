@@ -97,19 +97,28 @@ experimental_bearer_token = "sk-YOUR_RELAY_API_KEY"
 
 ---
 
-## 独立会话巡检与安全回补脚本（兼容 Codex CLI 0.177.4 ~ 0.180+）
+## 独立会话巡检、20 并发调度与安全回补脚本（兼容 Codex CLI 0.177.4 ~ 0.180+）
 
-如果你在多台设备或其他 AI / Runner 中调用本地 Codex CLI，可直接搭配本仓库自带的零依赖脚本 [scripts/codex_relay_guard.py](scripts/codex_relay_guard.py) 与完整手册 [docs/RELAY_AGENT_GUIDE.md](docs/RELAY_AGENT_GUIDE.md)：
+如果你在多台设备或其他 AI / Runner 中以高并发（如 20 并发）调用本地 Codex CLI，可直接搭配本仓库自带的零依赖脚本 [scripts/codex_relay_guard.py](scripts/codex_relay_guard.py)、完整手册 [docs/RELAY_AGENT_GUIDE.md](docs/RELAY_AGENT_GUIDE.md) 及测试套件 [tests/test_codex_relay_guard.py](tests/test_codex_relay_guard.py)：
 
 ```bash
-# 1. 扫描最近 24 小时所有未满 15 轮、用户不足 2 轮、被掐断或疑似泄露密钥的旧会话
-python scripts/codex_relay_guard.py scan --hours 24 --only-unqualified
+# 1. 高并发槽位规划（自动检查 429/403 熔断、扣除 RUNNING 占槽、优先排回补，剩余给新开）
+python scripts/codex_relay_guard.py --max-concurrency 20 plan --hours 24 --json
 
-# 2. 验收指定 thread_id（退出码 0=合格, 2=需原地resume, 3=疑似密钥污染, 4=未找到）
+# 2. 扫描最近 24 小时所有未满 15 轮、用户不足 2 轮、被掐断或疑似泄露密钥的旧会话（自动跳过进行中）
+python scripts/codex_relay_guard.py scan --hours 24 --only-unqualified --skip-running --json
+
+# 3. 验收指定 thread_id（0=合格, 2=需原地resume, 3=密钥染毒, 4=未找到, 6=运行中, 7=429冷却, 8=403硬停机）
 python scripts/codex_relay_guard.py check <thread_id> --json
 
-# 3. 强校验 thread_id 存在后原地续跑（杜绝误新开会话，默认 1800s 长超时防掐断）
-python scripts/codex_relay_guard.py resume <thread_id> --timeout 1800 --prompt "继续完成真实的测试与验证任务"
+# 4. 原子锁 + 熔断校验 + 0.177.4 兼容原地续跑（杜绝误新开与并发撞流，内置 1800s 长超时与错峰抖动）
+python scripts/codex_relay_guard.py --max-concurrency 20 resume <thread_id> --timeout 1800 --jitter 2.5 --prompt "继续完成真实的测试与验证任务"
+
+# 5. 403/401 人工换 Key 排查完毕后解除全局硬停机
+python scripts/codex_relay_guard.py --max-concurrency 20 breaker --reset
+
+# 6. 运行本地 6 项全场景自动化自测（零外部网络、零额度消耗）
+python -m unittest -v tests/test_codex_relay_guard.py
 ```
 
 ---
@@ -120,9 +129,11 @@ python scripts/codex_relay_guard.py resume <thread_id> --timeout 1800 --prompt "
 .
 ├── README.md                              # 完整实战教程与架构说明
 ├── docs/
-│   └── RELAY_AGENT_GUIDE.md               # 给外部 AI / Runner 的中转站规则与回补手册
+│   └── RELAY_AGENT_GUIDE.md               # 给外部 AI / Runner 的 20 并发规则、熔断与回补手册
 ├── scripts/
-│   └── codex_relay_guard.py               # 零依赖巡检/精准计数/防新开 resume 守护脚本
+│   └── codex_relay_guard.py               # 零依赖巡检/精准计数/原子锁/429&403熔断/防新开守护脚本
+├── tests/
+│   └── test_codex_relay_guard.py          # 6 项全场景自动化单元测试（含 20 路抢锁与多进程互锁）
 ├── templates/
 │   └── codex-config.example.toml          # 脱敏版 Codex 中转站配置模板
 ├── rules/

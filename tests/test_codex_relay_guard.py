@@ -800,6 +800,29 @@ print("slow ok")
         self.assertEqual([x["thread_id"] for x in p["dispatch_resume_queue"]], [t_429_short, t_intr_4, t_intr_53])
         self.assertEqual(p["breakdown_by_status"]["OK"], 2)
 
+        # 5) --only-under-target 硬开关：彻底排除 53 轮会话，只派发 <15 轮单
+        r_plan_under = run_cli(self.home, "--max-concurrency", "6", "plan", "--hours", "0", "--only-under-target", "--json")
+        self.assertEqual(r_plan_under.returncode, 0)
+        pu = json.loads(r_plan_under.stdout)
+        self.assertEqual([x["thread_id"] for x in pu["dispatch_resume_queue"]], [t_429_short, t_intr_4])
+
+        # 6) 连续 2 次无进展失败自动熔断拉黑 UNRECOVERABLE（防通宵常驻巡检死循环）
+        py_fail = pathlib.Path(self._tmp.name) / "mock_codex_noprog.py"
+        py_fail.write_text('import sys\nprint("opaque error", file=sys.stderr)\nsys.exit(1)\n', encoding="utf-8")
+        if os.name == "nt":
+            mock_fail = pathlib.Path(self._tmp.name) / "mock_codex_noprog.cmd"
+            mock_fail.write_text(f'@echo off\r\n"{sys.executable}" "{py_fail}" %*\r\n', encoding="utf-8")
+        else:
+            mock_fail = pathlib.Path(self._tmp.name) / "mock_codex_noprog.sh"
+            mock_fail.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_fail}" "$@"\n', encoding="utf-8")
+            mock_fail.chmod(0o755)
+
+        r_try1 = run_cli(self.home, "resume", t_intr_4, "--codex-bin", str(mock_fail), "--jitter", "0", "--prompt", "retry1")
+        self.assertEqual(r_try1.returncode, 2)
+        r_try2 = run_cli(self.home, "resume", t_intr_4, "--codex-bin", str(mock_fail), "--jitter", "0", "--prompt", "retry2")
+        self.assertEqual(r_try2.returncode, 3)
+        self.assertEqual(json.loads(run_cli(self.home, "check", t_intr_4, "--json").stdout)["status"], "UNRECOVERABLE")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -235,6 +235,43 @@ def unrecoverable_path(codex_home: str | None) -> pathlib.Path:
     return resolve_guard_dir(codex_home) / "unrecoverable.json"
 
 
+def retry_counts_path(codex_home: str | None) -> pathlib.Path:
+    return resolve_guard_dir(codex_home) / "retry_counts.json"
+
+
+def bump_thread_retry(codex_home: str | None, thread_id: str) -> int:
+    rp = retry_counts_path(codex_home)
+    data: dict[str, Any] = {}
+    if rp.exists():
+        try:
+            loaded = json.loads(rp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            pass
+    cnt = int(data.get(thread_id) or 0) + 1
+    data[thread_id] = cnt
+    tmp = rp.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(rp)
+    return cnt
+
+
+def clear_thread_retry(codex_home: str | None, thread_id: str) -> None:
+    rp = retry_counts_path(codex_home)
+    if not rp.exists():
+        return
+    try:
+        data = json.loads(rp.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and thread_id in data:
+            data.pop(thread_id, None)
+            tmp = rp.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(rp)
+    except Exception:
+        pass
+
+
 def scan_cache_path(codex_home: str | None) -> pathlib.Path:
     return resolve_guard_dir(codex_home) / "scan_cache.json"
 
@@ -1387,6 +1424,10 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
     )
     candidates = need_resume + interrupted
     under_target_candidates = sum(1 for r in candidates if r["assistant_rounds"] < args.min_assistant_rounds)
+    if getattr(args, "only_under_target", False):
+        dispatch_pool = [r for r in candidates if r["assistant_rounds"] < args.min_assistant_rounds]
+    else:
+        dispatch_pool = candidates
 
     if brk["state"] == "HALT_403":
         free_slots = 0
@@ -1400,7 +1441,7 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         exit_code = 7
     else:
         free_slots = max(0, effective_cap - active_slots)
-        dispatch_resumes = candidates[:free_slots]
+        dispatch_resumes = dispatch_pool[:free_slots]
         new_session_slots = max(0, free_slots - len(dispatch_resumes))
         exit_code = 0
 
@@ -1439,7 +1480,7 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
             }
             for r in dispatch_resumes
         ],
-        "deferred_resume_count": max(0, len(candidates) - len(dispatch_resumes)),
+        "deferred_resume_count": max(0, len(dispatch_pool) - len(dispatch_resumes)),
         "skipped_unrecoverable_count": breakdown.get("UNRECOVERABLE", 0),
         "skipped_zero_round_count": breakdown.get("ZERO_ROUND_SKIP", 0),
         "skipped_subagent_count": breakdown.get("SUBAGENT_SKIP", 0),
@@ -1690,8 +1731,23 @@ def cmd_resume(args: argparse.Namespace) -> int:
         f"用户={after['user_turns']}轮 助手={after['assistant_rounds']}轮 "
         f"运行中={after['running']} 中断={after['interrupted']} 缺工具={after['missing_tool_count']}"
     )
-    # 严禁粉饰失败：只要 codex 进程非零退出，绝不返回 0 (OK)
+    # 严禁粉饰失败：只要 codex 进程非零退出，绝不返回 0 (OK)；若连续多次无进展失败则自动拉黑防通宵死循环
+    if after["status"] == "OK" or after["assistant_rounds"] > before["assistant_rounds"]:
+        clear_thread_retry(args.codex_home, before["thread_id"])
     if proc.returncode != 0:
+        if after["assistant_rounds"] <= before["assistant_rounds"] and args.max_retries_per_thread > 0:
+            fails = bump_thread_retry(args.codex_home, before["thread_id"])
+            if fails >= args.max_retries_per_thread:
+                mark_unrecoverable(
+                    args.codex_home,
+                    before["thread_id"],
+                    f"连续 {fails} 次回补无进展失败(exit={proc.returncode})，自动熔断跳过防死循环",
+                )
+                print(
+                    f"\n[UNRECOVERABLE] thread={before['thread_id']} 连续 {fails} 次回补无进展，已自动拉黑跳过。",
+                    file=sys.stderr,
+                )
+                return 3
         return 2
     return 0 if after["status"] == "OK" else 2
 
@@ -1716,12 +1772,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     pp = sub.add_parser("plan", help="计算当前并发槽位：优先回补队列 + 剩余可新开槽位 + 熔断状态")
     pp.add_argument("--hours", type=float, default=24.0, help="扫描待回补会话的小时窗口（默认 24）")
+    pp.add_argument("--only-under-target", action="store_true", help="硬过滤：dispatch_resume_queue 仅输出未满目标轮数(<15)的会话，彻底避免通宵巡检重补高轮数会话")
     pp.add_argument("--json", action="store_true", help="输出结构化 JSON")
     pp.set_defaults(func=cmd_plan)
 
     prec = sub.add_parser("recover", help="云端电脑重启后一键灾后恢复：清理旧 boot_id 僵尸锁并输出保守冷启动救活队列")
     prec.add_argument("--hours", type=float, default=24.0, help="扫描待救活会话的小时窗口（默认 24）")
     prec.add_argument("--reboot-warmup-concurrency", type=int, default=5, help="重启后首批冷启动并发上限（默认 5，防重启瞬间 20 路齐发撞 429）")
+    prec.add_argument("--only-under-target", action="store_true", help="硬过滤：仅派发未满目标轮数(<15)的会话")
     prec.add_argument("--json", action="store_true", help="输出结构化 JSON")
     prec.set_defaults(func=cmd_recover)
 
@@ -1745,6 +1803,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--timeout", type=int, default=1800, help="单次执行总超时秒数（默认 1800s）")
     pr.add_argument("--jitter", type=float, default=2.5, help="启动前随机错峰抖动上限秒数（默认 2.5s）")
     pr.add_argument("--after-reboot", action="store_true", help="云端刚重启时使用，忽略旧机 90s 假热写入保护")
+    pr.add_argument("--max-retries-per-thread", type=int, default=2, help="同一会话连续无进展失败多少次后自动拉黑 UNRECOVERABLE（默认 2，防通宵巡检死循环）")
     pr.add_argument("--force", action="store_true", help="强制续跑已达标(OK)会话（默认拦截防重复回补已合格会话）")
     pr.add_argument("--no-full-access", action="store_true", help="不附加 --dangerously-bypass-approvals-and-sandbox")
     pr.set_defaults(func=cmd_resume)

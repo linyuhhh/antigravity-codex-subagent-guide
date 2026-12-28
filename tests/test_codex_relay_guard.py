@@ -466,6 +466,41 @@ print("slow ok")
         q_ids = [x["thread_id"] for x in json.loads(r_plan.stdout)["dispatch_resume_queue"]]
         self.assertEqual(q_ids, [t_now], f"Expired copied rollout should be skipped, got {q_ids}")
 
+    def test_incremental_cache_speed_and_invalidation(self) -> None:
+        """300 个含超大 world_state 行的会话文件：首次冷扫快、二次命中增量缓存极快，且文件追加后精准失效重算。"""
+        big_ws = {"type": "world_state", "payload": {"blob": "x" * 20000}}
+        target_tid = "b0000000-0000-0000-0000-000000000000"
+        target_path = None
+        for i in range(300):
+            tid = f"b{i:07d}-0000-0000-0000-000000000000"
+            rnd = 8 if i == 0 else 18
+            recs = make_0180_session(tid, str(self.workdir), 2, rnd)
+            recs.insert(1, big_ws)
+            p = write_jsonl(self.sessions / f"rollout-{tid}.jsonl", recs, age_sec=600)
+            if i == 0:
+                target_path = p
+
+        t0 = time.perf_counter()
+        r1 = run_cli(self.home, "--max-concurrency", "6", "plan", "--hours", "24", "--json")
+        cold_s = time.perf_counter() - t0
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertEqual([x["thread_id"] for x in json.loads(r1.stdout)["dispatch_resume_queue"]], [target_tid])
+
+        t1 = time.perf_counter()
+        r2 = run_cli(self.home, "--max-concurrency", "6", "plan", "--hours", "24", "--json")
+        warm_s = time.perf_counter() - t1
+        self.assertEqual(r2.returncode, 0)
+        self.assertLess(warm_s, 1.5, f"Warm cached 300-file plan too slow: {warm_s:.3f}s (cold={cold_s:.3f}s)")
+
+        # 往 target_path 追加 8 轮使其达标(16 轮)，验证缓存自动失效并移出回补队列
+        assert target_path is not None
+        with target_path.open("a", encoding="utf-8") as f:
+            for k in range(8):
+                f.write(json.dumps({"type": "token_usage_record", "payload": {"total_tokens": 9000 + k}}) + "\n")
+        r3 = run_cli(self.home, "--max-concurrency", "6", "plan", "--hours", "24", "--json")
+        self.assertEqual(r3.returncode, 0)
+        self.assertEqual(json.loads(r3.stdout)["dispatch_resume_queue"], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

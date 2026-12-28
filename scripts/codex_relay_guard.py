@@ -28,6 +28,38 @@ import time
 from typing import Any
 
 # 疑似密钥/凭据/示例凭据特征（中转站不区分真假示例，仅本地预警，绝不打印匹配原文）
+# 先用极快字面量锚点预筛，再对命中的行跑无回溯正则，避免在几百 KB 超长单行 JSON 上拖慢几十倍
+SECRET_FAST_ANCHORS = (
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "AKIA",
+    "AIza",
+    "eyJ",
+    "PRIVATE KEY-----",
+    "experimental_bearer_token",
+    "bearer ",
+    "Bearer ",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "glpat-",
+    "npm_",
+    "://",
+    "api_key",
+    "api-key",
+    "access_token",
+    "client_secret",
+    "auth_token",
+    "db_pass",
+)
+
 SECRET_PATTERNS = [
     re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
@@ -35,13 +67,15 @@ SECRET_PATTERNS = [
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-    re.compile(r"Bearer\s+[A-Za-z0-9._-]{20,}", re.IGNORECASE),
-    re.compile(r"experimental_bearer_token\s*=\s*['\"][^'\"]{10,}['\"]"),
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-    re.compile(r"(?:postgres|postgresql|mysql|mongodb|redis|amqp)://[^/\s:@]+:[^/\s@]{4,}@", re.IGNORECASE),
-    re.compile(r"(?:api[_-]?key|access[_-]?token|client[_-]?secret|auth[_-]?token|db[_-]?pass(?:word)?)\s*[:=]\s*['\"][A-Za-z0-9._/+=-]{14,}['\"]", re.IGNORECASE),
+    re.compile(r"\bBearer[ \t]+[A-Za-z0-9._-]{20,}", re.IGNORECASE),
+    re.compile(r"experimental_bearer_token[ \t]*=[ \t]*['\"][^'\"]{10,}['\"]"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]{0,24}PRIVATE KEY-----"),
+    re.compile(r"\b(?:postgres|postgresql|mysql|mongodb|redis|amqp)://[A-Za-z0-9._%+-]{1,64}:[^\s@'\"\\]{4,128}@", re.IGNORECASE),
+    re.compile(r"\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|auth[_-]?token|db[_-]?pass(?:word)?)[ \t]*[:=][ \t]*['\"][A-Za-z0-9._/+=-]{14,128}['\"]", re.IGNORECASE),
     re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,})\b"),
 ]
+
+CACHE_SCHEMA_VERSION = 2
 
 # 429 / 403 / 401 / 不可恢复的工具断裂历史 错误特征
 RE_429 = re.compile(r"(?:http\s*429|\b429\b|too many requests|rate[_ -]?limit)", re.IGNORECASE)
@@ -142,6 +176,10 @@ def unrecoverable_path(codex_home: str | None) -> pathlib.Path:
     return resolve_guard_dir(codex_home) / "unrecoverable.json"
 
 
+def scan_cache_path(codex_home: str | None) -> pathlib.Path:
+    return resolve_guard_dir(codex_home) / "scan_cache.json"
+
+
 def lock_path(codex_home: str | None, thread_id: str) -> pathlib.Path:
     safe = re.sub(r"[^a-zA-Z0-9._-]", "_", thread_id.strip())
     return resolve_guard_dir(codex_home) / f"lock_{safe}.json"
@@ -150,7 +188,39 @@ def lock_path(codex_home: str | None, thread_id: str) -> pathlib.Path:
 def detect_secret_hits(text: str) -> int:
     if not text:
         return 0
+    low = text.lower()
+    # 快速字面量预筛：绝大多数行直接 O(1) 跳过，零正则开销
+    if not any(a in text or a in low for a in SECRET_FAST_ANCHORS):
+        return 0
     return sum(1 for pat in SECRET_PATTERNS if pat.search(text))
+
+
+def load_scan_cache(codex_home: str | None) -> dict[str, Any]:
+    cp = scan_cache_path(codex_home)
+    if not cp.exists():
+        return {"v": CACHE_SCHEMA_VERSION, "entries": {}}
+    try:
+        data = json.loads(cp.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("v") == CACHE_SCHEMA_VERSION and isinstance(data.get("entries"), dict):
+            return data
+    except Exception:
+        pass
+    return {"v": CACHE_SCHEMA_VERSION, "entries": {}}
+
+
+def save_scan_cache(codex_home: str | None, cache: dict[str, Any]) -> None:
+    try:
+        entries = cache.get("entries")
+        if isinstance(entries, dict) and len(entries) > 4000:
+            # 防止缓存无限膨胀，仅保留最近 3000 条
+            trimmed = dict(sorted(entries.items(), key=lambda kv: kv[1].get("mtime", 0), reverse=True)[:3000])
+            cache["entries"] = trimmed
+        cp = scan_cache_path(codex_home)
+        tmp = cp.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(cp)
+    except Exception:
+        pass
 
 
 def get_pid_cmdline(pid: int) -> str | None:
@@ -486,24 +556,23 @@ def is_session_running(
     return False, ""
 
 
-def inspect_rollout(
-    path: pathlib.Path,
-    codex_home: str | None = None,
-    min_user_turns: int = 2,
-    min_assistant_rounds: int = 15,
-    max_assistant_rounds: int = 100,
-    active_procs: list[dict[str, Any]] | None = None,
-    unnamed_exec_count: int | None = None,
-    unrecoverable_map: dict[str, Any] | None = None,
-    active_grace_sec: int = 300,
-    after_reboot: bool = False,
-) -> dict[str, Any]:
-    if active_procs is None:
-        active_procs = get_active_codex_processes()
-    if unnamed_exec_count is None:
-        unnamed_exec_count = count_unnamed_exec_procs(active_procs)
-    if unrecoverable_map is None:
-        unrecoverable_map = load_unrecoverable(codex_home)
+def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, bool]:
+    """解析 rollout-*.jsonl 的静态内容并按 (size, mtime_ns) 走增量缓存，避免 900+ 文件每次重复全量扫描。"""
+    try:
+        st = path.stat()
+    except OSError as exc:
+        return {"error": str(exc)}, False
+
+    key = str(path)
+    entries = scan_cache.get("entries") if isinstance(scan_cache, dict) else None
+    if isinstance(entries, dict):
+        cached = entries.get(key)
+        if (
+            isinstance(cached, dict)
+            and cached.get("size") == st.st_size
+            and cached.get("mtime_ns") == st.st_mtime_ns
+        ):
+            return cached, False
 
     thread_id = ""
     cwd = ""
@@ -523,77 +592,77 @@ def inspect_rollout(
     secret_hit_lines = 0
 
     try:
-        raw_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except OSError as exc:
-        return {
-            "file": str(path),
-            "error": str(exc),
-            "status": "READ_ERROR",
-            "qualified": False,
-            "resumable": False,
-            "running": False,
-        }
+        with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if not line or line == "\n":
+                    continue
+                # 极速跳过无关超大行（如 world_state 等），不做 json.loads 与正则
+                if (
+                    '"response_item"' not in line
+                    and '"event_msg"' not in line
+                    and '"session_meta"' not in line
+                    and '"turn_context"' not in line
+                    and '"token_usage_record"' not in line
+                ):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
 
-    for line in raw_lines:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
+                t = obj.get("type", "")
+                p = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                pt = p.get("type", "")
+                last_event_type = f"{t}:{pt}" if pt else t
 
-        t = obj.get("type", "")
-        p = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
-        pt = p.get("type", "")
-        last_event_type = f"{t}:{pt}" if pt else t
+                if t in ("response_item", "event_msg") and detect_secret_hits(line) > 0:
+                    secret_hit_lines += 1
 
-        # 全文扫描每一条上下文（用户消息/工具写代码参数/工具输出/回复）：中转站扫描整条历史，不区分示例真假
-        if t in ("response_item", "event_msg") and detect_secret_hits(line) > 0:
-            secret_hit_lines += 1
-
-        if t == "session_meta":
-            thread_id = p.get("id", thread_id)
-            cwd = p.get("cwd", cwd)
-        elif t == "turn_context":
-            turn_context_count += 1
-            in_tool_burst = False
-        elif t == "token_usage_record":
-            top_token_usage_count += 1
-        elif t == "event_msg":
-            if pt == "task_started":
-                task_started += 1
-                in_tool_burst = False
-            elif pt == "task_complete":
-                task_complete += 1
-                in_tool_burst = False
-            elif pt == "user_message":
-                user_msg_event_count += 1
-            elif pt == "token_count":
-                info = p.get("info") if isinstance(p.get("info"), dict) else {}
-                total_usage = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
-                tt = total_usage.get("total_tokens")
-                if isinstance(tt, int):
-                    if tt != last_total_tokens:
-                        event_token_count_unique += 1
-                        last_total_tokens = tt
-                else:
-                    event_token_count_unique += 1
-        elif t == "response_item":
-            cid = p.get("call_id")
-            if pt in ("function_call", "custom_tool_call") and cid:
-                call_ids.add(str(cid))
-                if not in_tool_burst:
-                    fallback_tool_rounds += 1
-                    in_tool_burst = True
-                last_was_assistant_text = False
-            elif pt in ("function_call_output", "custom_tool_call_output") and cid:
-                output_ids.add(str(cid))
-                in_tool_burst = False
-            elif pt == "message":
-                if p.get("role") == "assistant":
-                    last_was_assistant_text = True
-                elif p.get("role") == "user":
+                if t == "session_meta":
+                    thread_id = p.get("id", thread_id)
+                    cwd = p.get("cwd", cwd)
+                elif t == "turn_context":
+                    turn_context_count += 1
                     in_tool_burst = False
+                elif t == "token_usage_record":
+                    top_token_usage_count += 1
+                elif t == "event_msg":
+                    if pt == "task_started":
+                        task_started += 1
+                        in_tool_burst = False
+                    elif pt == "task_complete":
+                        task_complete += 1
+                        in_tool_burst = False
+                    elif pt == "user_message":
+                        user_msg_event_count += 1
+                    elif pt == "token_count":
+                        info = p.get("info") if isinstance(p.get("info"), dict) else {}
+                        total_usage = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
+                        tt = total_usage.get("total_tokens")
+                        if isinstance(tt, int):
+                            if tt != last_total_tokens:
+                                event_token_count_unique += 1
+                                last_total_tokens = tt
+                        else:
+                            event_token_count_unique += 1
+                elif t == "response_item":
+                    cid = p.get("call_id")
+                    if pt in ("function_call", "custom_tool_call") and cid:
+                        call_ids.add(str(cid))
+                        if not in_tool_burst:
+                            fallback_tool_rounds += 1
+                            in_tool_burst = True
+                        last_was_assistant_text = False
+                    elif pt in ("function_call_output", "custom_tool_call_output") and cid:
+                        output_ids.add(str(cid))
+                        in_tool_burst = False
+                    elif pt == "message":
+                        if p.get("role") == "assistant":
+                            last_was_assistant_text = True
+                        elif p.get("role") == "user":
+                            in_tool_burst = False
+    except OSError as exc:
+        return {"error": str(exc)}, False
 
     if not thread_id:
         m = re.search(
@@ -615,9 +684,73 @@ def inspect_rollout(
         assistant_rounds = fallback_tool_rounds + (1 if last_was_assistant_text else 0)
         round_source = "response_item_fallback"
 
-    missing_tools = sorted(call_ids - output_ids)
+    static_rec = {
+        "size": st.st_size,
+        "mtime": st.st_mtime,
+        "mtime_ns": st.st_mtime_ns,
+        "thread_id": thread_id,
+        "cwd": cwd,
+        "user_turns": user_turns,
+        "assistant_rounds": assistant_rounds,
+        "round_source": round_source,
+        "task_started": task_started,
+        "task_complete": task_complete,
+        "missing_tool_count": len(call_ids - output_ids),
+        "secret_hit_lines": secret_hit_lines,
+        "last_event": last_event_type,
+    }
+    if isinstance(entries, dict):
+        entries[key] = static_rec
+    return static_rec, True
+
+
+def inspect_rollout(
+    path: pathlib.Path,
+    codex_home: str | None = None,
+    min_user_turns: int = 2,
+    min_assistant_rounds: int = 15,
+    max_assistant_rounds: int = 100,
+    active_procs: list[dict[str, Any]] | None = None,
+    unnamed_exec_count: int | None = None,
+    unrecoverable_map: dict[str, Any] | None = None,
+    active_grace_sec: int = 300,
+    after_reboot: bool = False,
+    scan_cache: dict[str, Any] | None = None,
+    cache_dirty_out: list[bool] | None = None,
+) -> dict[str, Any]:
+    if active_procs is None:
+        active_procs = get_active_codex_processes()
+    if unnamed_exec_count is None:
+        unnamed_exec_count = count_unnamed_exec_procs(active_procs)
+    if unrecoverable_map is None:
+        unrecoverable_map = load_unrecoverable(codex_home)
+
+    static_rec, dirty = _parse_rollout_static(path, scan_cache=scan_cache)
+    if dirty and cache_dirty_out is not None:
+        cache_dirty_out[0] = True
+    if not static_rec or "error" in static_rec:
+        return {
+            "file": str(path),
+            "error": static_rec.get("error", "read error") if static_rec else "read error",
+            "status": "READ_ERROR",
+            "qualified": False,
+            "resumable": False,
+            "running": False,
+        }
+
+    thread_id = static_rec["thread_id"]
+    cwd = static_rec["cwd"]
+    user_turns = int(static_rec["user_turns"])
+    assistant_rounds = int(static_rec["assistant_rounds"])
+    round_source = static_rec["round_source"]
+    task_started = int(static_rec["task_started"])
+    task_complete = int(static_rec["task_complete"])
+    missing_tool_count = int(static_rec["missing_tool_count"])
+    secret_hit_lines = int(static_rec["secret_hit_lines"])
+    last_event_type = static_rec["last_event"]
+    mtime = float(static_rec["mtime"])
+
     unclosed = (task_started > task_complete) or (task_started > 0 and task_complete == 0)
-    mtime = path.stat().st_mtime
     mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
 
     running, running_reason = is_session_running(
@@ -643,8 +776,8 @@ def inspect_rollout(
             reasons.append(f"疑似命中密钥/凭据({secret_hit_lines}行)")
         if interrupted:
             reasons.append(f"会话中途被掐断(started={task_started},complete={task_complete})")
-        if missing_tools:
-            reasons.append(f"工具执行结果缺失({len(missing_tools)}个)")
+        if missing_tool_count > 0:
+            reasons.append(f"工具执行结果缺失({missing_tool_count}个)")
         if user_turns < min_user_turns:
             reasons.append(f"用户有效轮数不足({user_turns}<{min_user_turns})")
         if assistant_rounds < min_assistant_rounds:
@@ -670,11 +803,11 @@ def inspect_rollout(
         status = "OK"
         resumable = False
         advice = "已达标合格，建议封存；新独立需求请开新会话。"
-    elif interrupted or missing_tools:
+    elif interrupted or missing_tool_count > 0:
         status = "INTERRUPTED_RESUMABLE"
         resumable = bool(thread_id)
         advice = (
-            f"进程已退出/重启导致未闭合(缺工具={len(missing_tools)})：可原地 resume 试救一次；"
+            f"进程已退出/重启导致未闭合(缺工具={missing_tool_count})：可原地 resume 试救一次；"
             "若中转站拒收不闭合工具历史会自动加入 UNRECOVERABLE 跳过。"
         )
     else:
@@ -698,7 +831,7 @@ def inspect_rollout(
         "running": running,
         "running_reason": running_reason,
         "interrupted": interrupted,
-        "missing_tool_count": len(missing_tools),
+        "missing_tool_count": missing_tool_count,
         "secret_hit_lines": secret_hit_lines,
         "last_event": last_event_type,
         "status": status,
@@ -768,6 +901,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     active_procs = get_active_codex_processes()
     unnamed_cnt = count_unnamed_exec_procs(active_procs)
     unrec_map = load_unrecoverable(args.codex_home)
+    scan_cache = load_scan_cache(args.codex_home)
+    cache_dirty = [False]
     files = find_rollouts(sessions_dir, args.hours)
     records = [
         inspect_rollout(
@@ -779,9 +914,13 @@ def cmd_scan(args: argparse.Namespace) -> int:
             unnamed_exec_count=unnamed_cnt,
             unrecoverable_map=unrec_map,
             active_grace_sec=args.active_grace_sec,
+            scan_cache=scan_cache,
+            cache_dirty_out=cache_dirty,
         )
         for p in files
     ]
+    if cache_dirty[0]:
+        save_scan_cache(args.codex_home, scan_cache)
     if args.only_unqualified:
         records = [r for r in records if not r.get("qualified") and r.get("status") != "UNRECOVERABLE"]
     if args.skip_running:
@@ -826,6 +965,8 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
     active_procs = get_active_codex_processes()
     unnamed_cnt = count_unnamed_exec_procs(active_procs)
     unrec_map = load_unrecoverable(args.codex_home)
+    scan_cache = load_scan_cache(args.codex_home)
+    cache_dirty = [False]
     files = find_rollouts(sessions_dir, args.hours)
     records = [
         inspect_rollout(
@@ -838,9 +979,13 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
             unrecoverable_map=unrec_map,
             active_grace_sec=args.active_grace_sec,
             after_reboot=after_reboot,
+            scan_cache=scan_cache,
+            cache_dirty_out=cache_dirty,
         )
         for p in files
     ]
+    if cache_dirty[0]:
+        save_scan_cache(args.codex_home, scan_cache)
 
     running_list = [r for r in records if r["status"] == "RUNNING"]
     active_slots = max(len(running_list), len(active_procs))

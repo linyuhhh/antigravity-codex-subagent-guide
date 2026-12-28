@@ -81,6 +81,8 @@ def make_0177_session(tid: str, cwd: str, user_turns: int, unique_rounds: int, d
 def run_cli(codex_home: pathlib.Path, *cli_args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     cmd = [sys.executable, str(SCRIPT), "--codex-home", str(codex_home), *cli_args]
     env = os.environ.copy()
+    # 隔离宿主机当前真实在跑的 codex 进程，避免生产任务干扰隔离单元测试断言
+    env["CODEX_GUARD_IGNORE_HOST_PROCS"] = "1"
     if extra_env:
         env.update(extra_env)
     return subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)

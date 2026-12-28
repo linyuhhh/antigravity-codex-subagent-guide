@@ -193,6 +193,8 @@ def get_pid_cmdline(pid: int) -> str | None:
 
 def get_active_codex_processes() -> list[dict[str, Any]]:
     """跨平台只读检测当前存活的 codex exec/resume 进程及其命令行。"""
+    if os.environ.get("CODEX_GUARD_IGNORE_HOST_PROCS") == "1":
+        return []
     procs: list[dict[str, Any]] = []
     try:
         if os.name == "nt":

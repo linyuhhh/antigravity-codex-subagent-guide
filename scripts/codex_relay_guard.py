@@ -75,7 +75,7 @@ SECRET_PATTERNS = [
     re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,})\b"),
 ]
 
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 
 # 429 / 403 / 401 / 不可恢复的工具断裂历史 错误特征
 RE_429 = re.compile(r"(?:http\s*429|\b429\b|too many requests|rate[_ -]?limit)", re.IGNORECASE)
@@ -584,6 +584,8 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     fallback_tool_rounds = 0
     in_tool_burst = False
     last_was_assistant_text = False
+    last_meaningful_kind = ""  # assistant_message | reasoning | tool_call | tool_output | user_message | aborted
+    turn_aborted_at_end = False
     task_started = 0
     task_complete = 0
     call_ids: set[str] = set()
@@ -630,11 +632,17 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                     if pt == "task_started":
                         task_started += 1
                         in_tool_burst = False
+                        turn_aborted_at_end = False
                     elif pt == "task_complete":
                         task_complete += 1
                         in_tool_burst = False
+                    elif pt in ("turn_aborted", "error", "stream_error", "task_failed"):
+                        turn_aborted_at_end = True
+                        last_meaningful_kind = "aborted"
                     elif pt == "user_message":
                         user_msg_event_count += 1
+                        last_meaningful_kind = "user_message"
+                        turn_aborted_at_end = False
                     elif pt == "token_count":
                         info = p.get("info") if isinstance(p.get("info"), dict) else {}
                         total_usage = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
@@ -653,14 +661,23 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                             fallback_tool_rounds += 1
                             in_tool_burst = True
                         last_was_assistant_text = False
+                        last_meaningful_kind = "tool_call"
+                        turn_aborted_at_end = False
                     elif pt in ("function_call_output", "custom_tool_call_output") and cid:
                         output_ids.add(str(cid))
                         in_tool_burst = False
+                        last_meaningful_kind = "tool_output"
+                    elif pt == "reasoning":
+                        last_meaningful_kind = "reasoning"
                     elif pt == "message":
                         if p.get("role") == "assistant":
                             last_was_assistant_text = True
+                            last_meaningful_kind = "assistant_message"
+                            turn_aborted_at_end = False
                         elif p.get("role") == "user":
                             in_tool_burst = False
+                            last_meaningful_kind = "user_message"
+                            turn_aborted_at_end = False
     except OSError as exc:
         return {"error": str(exc)}, False
 
@@ -684,6 +701,12 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         assistant_rounds = fallback_tool_rounds + (1 if last_was_assistant_text else 0)
         round_source = "response_item_fallback"
 
+    # 判断末尾是否“假闭合但回复中途结束”：停在 aborted / reasoning / tool_call / tool_output / user_message，没有完整的助手最终回复
+    incomplete_tail = bool(
+        turn_aborted_at_end
+        or (last_meaningful_kind and last_meaningful_kind != "assistant_message")
+    )
+
     static_rec = {
         "size": st.st_size,
         "mtime": st.st_mtime,
@@ -698,6 +721,8 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         "missing_tool_count": len(call_ids - output_ids),
         "secret_hit_lines": secret_hit_lines,
         "last_event": last_event_type,
+        "last_meaningful_kind": last_meaningful_kind,
+        "incomplete_tail": incomplete_tail,
     }
     if isinstance(entries, dict):
         entries[key] = static_rec
@@ -748,6 +773,8 @@ def inspect_rollout(
     missing_tool_count = int(static_rec["missing_tool_count"])
     secret_hit_lines = int(static_rec["secret_hit_lines"])
     last_event_type = static_rec["last_event"]
+    last_meaningful_kind = str(static_rec.get("last_meaningful_kind") or "")
+    incomplete_tail = bool(static_rec.get("incomplete_tail", False))
     mtime = float(static_rec["mtime"])
 
     unclosed = (task_started > task_complete) or (task_started > 0 and task_complete == 0)
@@ -763,7 +790,7 @@ def inspect_rollout(
         active_grace_sec=active_grace_sec,
         after_reboot=after_reboot,
     )
-    interrupted = unclosed and not running
+    interrupted = (unclosed or incomplete_tail) and not running
     unrec_info = unrecoverable_map.get(thread_id)
 
     reasons: list[str] = []
@@ -774,8 +801,10 @@ def inspect_rollout(
     else:
         if secret_hit_lines > 0:
             reasons.append(f"疑似命中密钥/凭据({secret_hit_lines}行)")
-        if interrupted:
+        if unclosed:
             reasons.append(f"会话中途被掐断(started={task_started},complete={task_complete})")
+        elif incomplete_tail:
+            reasons.append(f"末尾助手回复未完整结束(停在 {last_meaningful_kind})")
         if missing_tool_count > 0:
             reasons.append(f"工具执行结果缺失({missing_tool_count}个)")
         if user_turns < min_user_turns:
@@ -1020,10 +1049,17 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         new_session_slots = max(0, free_slots - len(dispatch_resumes))
         exit_code = 0
 
+    breakdown: dict[str, int] = {}
+    for r in records:
+        st_name = str(r.get("status") or "UNKNOWN")
+        breakdown[st_name] = breakdown.get(st_name, 0) + 1
+
     payload = {
         "boot_id": get_boot_id(),
         "after_reboot_mode": after_reboot,
         "purged_stale_locks": purged_locks,
+        "scanned_total_sessions": len(records),
+        "breakdown_by_status": breakdown,
         "breaker": brk,
         "requested_max_concurrency": args.max_concurrency,
         "effective_max_concurrency": effective_cap,
@@ -1031,6 +1067,8 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         "free_slots": free_slots,
         "stagger_delay_sec": [2.0, 4.0] if after_reboot else [1.5, 3.0],
         "running_threads": [r["thread_id"] for r in running_list],
+        "total_resumable_candidates": len(candidates),
+        "dispatch_batch_size": len(dispatch_resumes),
         "dispatch_resume_queue": [
             {
                 "thread_id": r["thread_id"],
@@ -1043,7 +1081,7 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
             for r in dispatch_resumes
         ],
         "deferred_resume_count": max(0, len(candidates) - len(dispatch_resumes)),
-        "skipped_unrecoverable_count": sum(1 for r in records if r["status"] == "UNRECOVERABLE"),
+        "skipped_unrecoverable_count": breakdown.get("UNRECOVERABLE", 0),
         "allow_new_session_slots": new_session_slots,
     }
     return payload, exit_code
@@ -1066,8 +1104,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
             print(f"!!! 429 限流冷却中（剩余 {wait_left}s，并发已降至 {payload['effective_max_concurrency']}）。")
         else:
             print(
-                f"优先回补数={len(payload['dispatch_resume_queue'])}（排队延后 {payload['deferred_resume_count']}，"
-                f"跳过不可恢复 {payload['skipped_unrecoverable_count']}） | 剩余可新开槽位={payload['allow_new_session_slots']}"
+                f"全部待回补总数={payload['total_resumable_candidates']}（本轮并发派发 {payload['dispatch_batch_size']}，"
+                f"队列延后 {payload['deferred_resume_count']}，跳过不可恢复 {payload['skipped_unrecoverable_count']}） | "
+                f"状态分布={payload['breakdown_by_status']} | 剩余可新开槽位={payload['allow_new_session_slots']}"
             )
             for item in payload["dispatch_resume_queue"]:
                 print(

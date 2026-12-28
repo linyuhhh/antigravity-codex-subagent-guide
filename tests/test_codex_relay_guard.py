@@ -52,6 +52,8 @@ def make_0180_session(
         recs.append({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": f"c_{r}"}})
         if not (missing_tool and r == assistant_rounds - 1):
             recs.append({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": f"c_{r}"}})
+    if not unclosed and not missing_tool:
+        recs.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "done"}})
     if secret_text:
         recs.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": secret_text}})
     return recs
@@ -64,6 +66,7 @@ def make_0177_session(tid: str, cwd: str, user_turns: int, unique_rounds: int, d
         recs.append({"type": "event_msg", "payload": {"type": "user_message"}})
         recs.append({"type": "event_msg", "payload": {"type": "task_started"}})
         recs.append({"type": "event_msg", "payload": {"type": "task_complete"}})
+    recs.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "ok"}})
     for r in range(1, unique_rounds + 1):
         for _ in range(duplicate_heartbeats):
             recs.append(
@@ -113,6 +116,7 @@ if mode == "ok":
         {{"type": "turn_context", "payload": {{"turn": 99}}}},
         {{"type": "event_msg", "payload": {{"type": "task_started"}}}},
     ] + [{{"type": "token_usage_record", "payload": {{"total_tokens": 9000 + i}}}} for i in range(8)] + [
+        {{"type": "response_item", "payload": {{"type": "message", "role": "assistant", "content": "resume done"}}}},
         {{"type": "event_msg", "payload": {{"type": "task_complete"}}}},
     ]
     with p.open("a", encoding="utf-8") as f:
@@ -178,6 +182,7 @@ elif mode == "403":
         arg_recs = make_0180_session(t_arg_sec, str(self.workdir), 2, 10)
         arg_recs.append({"type": "response_item", "payload": {"type": "function_call", "call_id": "c_jwt", "arguments": json.dumps({"example": fake_jwt})}})
         arg_recs.append({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c_jwt", "output": "ok"}})
+        arg_recs.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "done"}})
         write_jsonl(self.sessions / f"rollout-{t_arg_sec}.jsonl", arg_recs, age_sec=900)
 
         r_intr = run_cli(self.home, "check", t_intr, "--json")
@@ -352,6 +357,7 @@ extra = [
     {{"type": "turn_context", "payload": {{"turn": 2}}}},
     {{"type": "event_msg", "payload": {{"type": "task_started"}}}},
 ] + [{{"type": "token_usage_record", "payload": {{"total_tokens": 5000 + i}}}} for i in range(6)] + [
+    {{"type": "response_item", "payload": {{"type": "message", "role": "assistant", "content": "slow done"}}}},
     {{"type": "event_msg", "payload": {{"type": "task_complete"}}}},
 ]
 with p.open("a", encoding="utf-8") as f:
@@ -497,9 +503,41 @@ print("slow ok")
         with target_path.open("a", encoding="utf-8") as f:
             for k in range(8):
                 f.write(json.dumps({"type": "token_usage_record", "payload": {"total_tokens": 9000 + k}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "finished"}}) + "\n")
         r3 = run_cli(self.home, "--max-concurrency", "6", "plan", "--hours", "24", "--json")
         self.assertEqual(r3.returncode, 0)
         self.assertEqual(json.loads(r3.stdout)["dispatch_resume_queue"], [])
+
+    def test_incomplete_tail_detection_and_all_history_plan(self) -> None:
+        """验证：已满20轮且有task_complete，但最后停在 reasoning/tool_output/turn_aborted(无收尾assistant回复)的假闭合会话必须标为 INTERRUPTED_RESUMABLE；且 --hours 0 能全量捞出历史并准确报出 total_resumable_candidates。"""
+        t_cut = "e1e1e1e1-1111-1111-1111-111111111111"
+        t_old_short = "e2e2e2e2-2222-2222-2222-222222222222"
+
+        # 构造一条 20 轮、task_started==task_complete，但末尾停在 reasoning 的“回复中途结束”假闭合会话
+        cut_recs = make_0180_session(t_cut, str(self.workdir), 2, 20)
+        cut_recs.append({"type": "response_item", "payload": {"type": "reasoning", "summary": "halfway thinking..."}})
+        cut_recs.append({"type": "event_msg", "payload": {"type": "task_complete"}})
+        write_jsonl(self.sessions / f"rollout-{t_cut}.jsonl", cut_recs, age_sec=600)
+
+        # 构造一条 3 天前未满 15 轮的历史会话
+        old_name = time.strftime("rollout-%Y-%m-%dT%H-%M-%S", time.localtime(time.time() - 3 * 86400)) + f"-{t_old_short}.jsonl"
+        write_jsonl(self.sessions / old_name, make_0180_session(t_old_short, str(self.workdir), 2, 10), age_sec=3 * 86400)
+
+        r_chk = run_cli(self.home, "check", t_cut, "--json")
+        self.assertEqual(r_chk.returncode, 2, r_chk.stdout + r_chk.stderr)
+        d_chk = json.loads(r_chk.stdout)
+        self.assertEqual(d_chk["status"], "INTERRUPTED_RESUMABLE")
+        self.assertTrue(d_chk["interrupted"])
+
+        # --hours 0 全量扫描应同时捞出 t_cut 和 3 天前的 t_old_short，且 max-concurrency=1 时明确给出 total=2, batch=1, deferred=1
+        r_plan = run_cli(self.home, "--max-concurrency", "1", "plan", "--hours", "0", "--json")
+        self.assertEqual(r_plan.returncode, 0)
+        p = json.loads(r_plan.stdout)
+        self.assertEqual(p["total_resumable_candidates"], 2)
+        self.assertEqual(p["dispatch_batch_size"], 1)
+        self.assertEqual(p["deferred_resume_count"], 1)
+        self.assertEqual(p["breakdown_by_status"]["NEED_RESUME"], 1)
+        self.assertEqual(p["breakdown_by_status"]["INTERRUPTED_RESUMABLE"], 1)
 
 
 if __name__ == "__main__":

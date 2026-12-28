@@ -97,11 +97,32 @@ experimental_bearer_token = "sk-YOUR_RELAY_API_KEY"
 
 ---
 
+## 独立会话巡检与安全回补脚本（兼容 Codex CLI 0.177.4 ~ 0.180+）
+
+如果你在多台设备或其他 AI / Runner 中调用本地 Codex CLI，可直接搭配本仓库自带的零依赖脚本 [scripts/codex_relay_guard.py](scripts/codex_relay_guard.py) 与完整手册 [docs/RELAY_AGENT_GUIDE.md](docs/RELAY_AGENT_GUIDE.md)：
+
+```bash
+# 1. 扫描最近 24 小时所有未满 15 轮、用户不足 2 轮、被掐断或疑似泄露密钥的旧会话
+python scripts/codex_relay_guard.py scan --hours 24 --only-unqualified
+
+# 2. 验收指定 thread_id（退出码 0=合格, 2=需原地resume, 3=疑似密钥污染, 4=未找到）
+python scripts/codex_relay_guard.py check <thread_id> --json
+
+# 3. 强校验 thread_id 存在后原地续跑（杜绝误新开会话，默认 1800s 长超时防掐断）
+python scripts/codex_relay_guard.py resume <thread_id> --timeout 1800 --prompt "继续完成真实的测试与验证任务"
+```
+
+---
+
 ## 仓库目录结构
 
 ```text
 .
 ├── README.md                              # 完整实战教程与架构说明
+├── docs/
+│   └── RELAY_AGENT_GUIDE.md               # 给外部 AI / Runner 的中转站规则与回补手册
+├── scripts/
+│   └── codex_relay_guard.py               # 零依赖巡检/精准计数/防新开 resume 守护脚本
 ├── templates/
 │   └── codex-config.example.toml          # 脱敏版 Codex 中转站配置模板
 ├── rules/

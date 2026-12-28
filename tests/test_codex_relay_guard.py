@@ -569,7 +569,7 @@ print("slow ok")
         self.assertEqual(r_miss.returncode, 9, r_miss.stdout + r_miss.stderr)
         self.assertIn("MY_RELAY_TEST_ENV_KEY", r_miss.stderr)
 
-        # 2) 补齐环境变量后，若 codex 非零退出(exit=1)，即使会话原本已有 18 轮，resume 也绝不返回 0(OK)
+        # 2) 已达标(OK)会话默认被 resume 硬门禁拦截直接跳过(返回 0 且绝不启动 codex)；仅加 --force 时才允许强行续跑，且若 codex exit=1 绝不误报 0(OK)
         tid_ok = "fafafafa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
         write_jsonl(self.sessions / f"rollout-{tid_ok}.jsonl", make_0180_session(tid_ok, str(self.workdir), 2, 18), age_sec=600)
         py_fail = pathlib.Path(self._tmp.name) / "mock_codex_fail1.py"
@@ -582,8 +582,15 @@ print("slow ok")
             mock_fail.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_fail}" "$@"\n', encoding="utf-8")
             mock_fail.chmod(0o755)
 
-        r_fail = run_cli(
+        r_skip_ok = run_cli(
             self.home, "resume", tid_ok, "--codex-bin", str(mock_fail), "--jitter", "0", "--prompt", "hi",
+            extra_env={"MY_RELAY_TEST_ENV_KEY": "placeholder_non_secret"},
+        )
+        self.assertEqual(r_skip_ok.returncode, 0, r_skip_ok.stdout + r_skip_ok.stderr)
+        self.assertIn("SKIP [OK]", r_skip_ok.stdout)
+
+        r_fail = run_cli(
+            self.home, "resume", tid_ok, "--force", "--codex-bin", str(mock_fail), "--jitter", "0", "--prompt", "hi",
             extra_env={"MY_RELAY_TEST_ENV_KEY": "placeholder_non_secret"},
         )
         self.assertEqual(r_fail.returncode, 2, r_fail.stdout + r_fail.stderr)
@@ -747,6 +754,51 @@ print("slow ok")
         self.assertEqual(p["breakdown_by_status"]["OK"], 3)
         self.assertEqual(p["breakdown_by_status"]["SECRET_TAINTED"], 5)
         self.assertEqual(p["breakdown_by_status"]["ZERO_ROUND_SKIP"], 1)
+
+    def test_no_redundant_resume_on_single_turn_15plus_and_429_exempt(self) -> None:
+        """杜绝重复回补已合格会话：
+        1) 单轮 codex exec(turn_context=1) 已满 18 轮且干净闭合 -> 站方已计用户2轮合格 => 默认 OK，绝不进回补队列；
+        2) 已满 20 轮且末轮中途撞 429(response_too_many_failed_attempts) 无缺工具 -> 按站方 429 宽免判 OK，绝不重补；
+        3) 未满 15 轮(8轮)且末轮中途撞 429 -> 仍为 INTERRUPTED_RESUMABLE，照常回补。
+        """
+        t_single_ok = "30303030-1111-1111-1111-111111111111"
+        write_jsonl(self.sessions / f"rollout-2026-12-28T14-00-00-{t_single_ok}.jsonl", make_0180_session(t_single_ok, str(self.workdir), 1, 18), age_sec=600)
+
+        t_429_mid_ok = "30303030-2222-2222-2222-222222222222"
+        r429_ok = make_0180_session(t_429_mid_ok, str(self.workdir), 1, 16)
+        r429_ok.append({"type": "turn_context", "payload": {"turn": 1}})
+        r429_ok.append({"type": "event_msg", "payload": {"type": "task_started"}})
+        r429_ok.append({"type": "token_usage_record", "payload": {"total_tokens": 9999}})
+        r429_ok.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"codex_error_info": "response_too_many_failed_attempts", "message": "exceeded retry limit, last status: 429 Too Many Requests"}}})
+        write_jsonl(self.sessions / f"rollout-2026-12-28T14-10-00-{t_429_mid_ok}.jsonl", r429_ok, age_sec=600)
+
+        t_429_short = "30303030-3333-3333-3333-333333333333"
+        r429_short = make_0180_session(t_429_short, str(self.workdir), 1, 7)
+        r429_short.append({"type": "turn_context", "payload": {"turn": 1}})
+        r429_short.append({"type": "event_msg", "payload": {"type": "task_started"}})
+        r429_short.append({"type": "token_usage_record", "payload": {"total_tokens": 8888}})
+        r429_short.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"codex_error_info": "response_too_many_failed_attempts", "message": "exceeded retry limit, last status: 429 Too Many Requests"}}})
+        write_jsonl(self.sessions / f"rollout-2026-12-28T14-20-00-{t_429_short}.jsonl", r429_short, age_sec=600)
+
+        # 4) 排序校验：4 轮中断单必须排在 53 轮中断单前面，杜绝高轮数老单霸占队头饿死低轮数未通过单
+        t_intr_4 = "30303030-4444-4444-4444-444444444444"
+        t_intr_53 = "30303030-5555-5555-5555-555555555555"
+        write_jsonl(self.sessions / f"rollout-2026-12-28T14-25-00-{t_intr_4}.jsonl", make_0180_session(t_intr_4, str(self.workdir), 1, 4, unclosed=True), age_sec=600)
+        write_jsonl(self.sessions / f"rollout-2026-12-28T14-30-00-{t_intr_53}.jsonl", make_0180_session(t_intr_53, str(self.workdir), 5, 53, unclosed=True), age_sec=600)
+
+        self.assertEqual(run_cli(self.home, "check", t_single_ok, "--json").returncode, 0)
+        self.assertEqual(run_cli(self.home, "check", t_429_mid_ok, "--json").returncode, 0)
+        self.assertEqual(run_cli(self.home, "check", t_429_short, "--json").returncode, 2)
+
+        r_plan = run_cli(self.home, "--max-concurrency", "6", "plan", "--hours", "0", "--json")
+        self.assertEqual(r_plan.returncode, 0)
+        p = json.loads(r_plan.stdout)
+        self.assertEqual(p["total_resumable_candidates"], 3)
+        self.assertEqual(p["under_target_candidates"], 2)
+        self.assertEqual(p["over_target_interrupted_candidates"], 1)
+        # 队列顺序必须是：8轮(<15) -> 4轮(<15) -> 53轮(>=15)
+        self.assertEqual([x["thread_id"] for x in p["dispatch_resume_queue"]], [t_429_short, t_intr_4, t_intr_53])
+        self.assertEqual(p["breakdown_by_status"]["OK"], 2)
 
 
 if __name__ == "__main__":

@@ -111,7 +111,7 @@ SECRET_PATTERNS = [
 
 
 # 429 / 403 / 401 / 不可恢复的工具断裂历史 错误特征
-RE_429 = re.compile(r"(?:http\s*429|\b429\b|too many requests|rate[_ -]?limit)", re.IGNORECASE)
+RE_429 = re.compile(r"(?:http\s*429|\b429\b|too many requests|rate[_ -]?limit|response_too_many_failed_attempts)", re.IGNORECASE)
 RE_403_401 = re.compile(
     r"(?:http\s*40[13]|\b403\s*forbidden\b|\b401\s*unauthorized\b|永久停用|account.*disabled|invalid[_ ]api[_ ]key|authentication failed)",
     re.IGNORECASE,
@@ -128,7 +128,7 @@ RE_RELAY_SECRET_ERROR = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 7
+CACHE_SCHEMA_VERSION = 8
 
 
 def find_missing_config_env_keys(codex_home: str | None, env: dict[str, str]) -> list[str]:
@@ -358,19 +358,26 @@ def get_active_codex_processes() -> list[dict[str, Any]]:
                         continue
                     procs.append({"pid": int(item.get("ProcessId") or 0), "name": str(item.get("Name") or ""), "cmdline": cmd})
         else:
-            res = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=6)
+            res = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True, timeout=6)
+            raw_matches: list[dict[str, Any]] = []
             for line in (res.stdout or "").splitlines():
                 line = line.strip()
                 if not line:
                     continue
-                parts = line.split(None, 1)
-                if len(parts) < 2:
+                parts = line.split(None, 2)
+                if len(parts) < 3:
                     continue
-                pid_s, cmd = parts
+                pid_s, ppid_s, cmd = parts
                 if "codex_relay_guard.py" in cmd:
                     continue
                 if re.search(r"(^|[/\\])codex(\s|$)", cmd) and ("app-server" not in cmd or "exec" in cmd):
-                    procs.append({"pid": int(pid_s), "name": "codex", "cmdline": cmd})
+                    raw_matches.append({"pid": int(pid_s), "ppid": int(ppid_s), "name": "codex", "cmdline": cmd})
+            # 过滤 npm/node 包装层与底层 Rust codex 二进制产生的父子双进程重复计数
+            matched_pids = {m["pid"] for m in raw_matches}
+            for m in raw_matches:
+                if m["ppid"] in matched_pids:
+                    continue
+                procs.append({"pid": m["pid"], "name": m["name"], "cmdline": m["cmdline"]})
     except Exception:
         pass
     return procs
@@ -865,6 +872,8 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         and last_task_error_msg
         and (RE_429.search(last_task_error_msg) or RE_MISSING_ENV.search(last_task_error_msg))
     )
+    # 若末轮报错为 429 限流/重试耗尽，记录标记；在 inspect_rollout 中若已满 15 轮且无工具缺失，按站方 429 宽免直接封存为 OK 绝不重补
+    ended_on_429 = bool(turn_aborted_at_end and last_task_error_msg and RE_429.search(last_task_error_msg))
 
     # 精准判定末尾断流：
     # 已明确归类为空429/缺env试探、100次上限、压缩墙或站方密钥拒收的，不再误走末尾断流分支
@@ -903,6 +912,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         "relay_secret_rejected": relay_secret_rejected,
         "capped_100": capped_100,
         "context_wall_hit": context_wall_hit,
+        "ended_on_429": ended_on_429,
         "last_task_error_msg": last_task_error_msg,
         "last_event": last_event_type,
         "last_meaningful_kind": last_meaningful_kind,
@@ -916,7 +926,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
 def inspect_rollout(
     path: pathlib.Path,
     codex_home: str | None = None,
-    min_user_turns: int = 2,
+    min_user_turns: int = 1,
     min_assistant_rounds: int = 15,
     max_assistant_rounds: int = 100,
     active_procs: list[dict[str, Any]] | None = None,
@@ -963,6 +973,7 @@ def inspect_rollout(
     relay_secret_rejected = bool(static_rec.get("relay_secret_rejected", False))
     capped_100 = bool(static_rec.get("capped_100", False))
     context_wall_hit = bool(static_rec.get("context_wall_hit", False))
+    ended_on_429 = bool(static_rec.get("ended_on_429", False))
     last_task_error_msg = str(static_rec.get("last_task_error_msg") or "")
     last_event_type = static_rec["last_event"]
     last_meaningful_kind = str(static_rec.get("last_meaningful_kind") or "")
@@ -971,6 +982,16 @@ def inspect_rollout(
 
     # 只看最后一个回合是否仍处于打开未闭合状态，不被早期 turn_aborted 的 started>complete 历史差值误伤
     unclosed = in_open_turn
+    # 已满 15 轮且无缺工具，仅末轮撞 429 限流/重试耗尽 -> 按站方 429 宽免封存为 OK，严禁反复重补已合格会话
+    exempt_429_qualified = bool(
+        ended_on_429
+        and not unclosed
+        and missing_tool_count == 0
+        and user_turns >= min_user_turns
+        and min_assistant_rounds <= assistant_rounds <= max_assistant_rounds
+    )
+    if exempt_429_qualified:
+        incomplete_tail = False
     mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
 
     running, running_reason = is_session_running(
@@ -1219,7 +1240,7 @@ def find_by_thread_id(sessions_dir: pathlib.Path, thread_id: str) -> pathlib.Pat
 def inspect_thread_paths(
     paths: list[pathlib.Path],
     codex_home: str | None = None,
-    min_user_turns: int = 2,
+    min_user_turns: int = 1,
     min_assistant_rounds: int = 15,
     active_grace_sec: int = 300,
     after_reboot: bool = False,
@@ -1355,11 +1376,17 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         [r for r in records if r["status"] == "NEED_RESUME"],
         key=lambda r: (-r["assistant_rounds"], r["mtime"]),
     )
+    # 中断队列排序：严格优先救未满 15 轮的必败单(如 4 轮中途结束)，绝不让 50+ 轮高轮数单霸占队头饿死低轮数未通过单
     interrupted = sorted(
         [r for r in records if r["status"] == "INTERRUPTED_RESUMABLE"],
-        key=lambda r: (r["missing_tool_count"], -r["assistant_rounds"]),
+        key=lambda r: (
+            0 if r["assistant_rounds"] < args.min_assistant_rounds else 1,
+            r["missing_tool_count"],
+            -r["assistant_rounds"] if r["assistant_rounds"] < args.min_assistant_rounds else r["assistant_rounds"],
+        ),
     )
     candidates = need_resume + interrupted
+    under_target_candidates = sum(1 for r in candidates if r["assistant_rounds"] < args.min_assistant_rounds)
 
     if brk["state"] == "HALT_403":
         free_slots = 0
@@ -1398,6 +1425,8 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         "stagger_delay_sec": [2.0, 4.0] if after_reboot else [1.5, 3.0],
         "running_threads": [r["thread_id"] for r in running_list],
         "total_resumable_candidates": len(candidates),
+        "under_target_candidates": under_target_candidates,
+        "over_target_interrupted_candidates": len(candidates) - under_target_candidates,
         "dispatch_batch_size": len(dispatch_resumes),
         "dispatch_resume_queue": [
             {
@@ -1551,6 +1580,12 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if before["status"] == "RUNNING":
         print(f"ABORT [RUNNING]: thread_id={args.thread_id} 正在运行中（{before['running_reason']}），拒绝并发 resume！", file=sys.stderr)
         return 6
+    if before["status"] == "OK" and not args.force:
+        print(
+            f"SKIP [OK]: thread_id={before['thread_id']} 已达标合格"
+            f"(用户={before['user_turns']}轮 助手={before['assistant_rounds']}轮)，已封存拒绝重复回补（如需强制续跑请加 --force）。"
+        )
+        return 0
     if before["status"] in ("SECRET_TAINTED", "UNRECOVERABLE", "SUBAGENT_SKIP", "ZERO_ROUND_SKIP"):
         print(f"ERROR [{before['status']}]: thread_id={args.thread_id} 不可续跑（{'; '.join(before['reasons'])}）。", file=sys.stderr)
         return 3
@@ -1664,7 +1699,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="中转站 Codex CLI (0.177.4+) 高并发 & 云端重启自愈守护脚本")
     p.add_argument("--codex-home", default=None, help="指定持久化 CODEX_HOME 目录（云端强烈建议放持久化挂载卷）")
-    p.add_argument("--min-user-turns", type=int, default=2, help="最低用户有效轮数（默认 2）")
+    p.add_argument("--min-user-turns", type=int, default=1, help="最低 Codex 有效回合数（默认 1，因 Codex 首轮自带环境上下文+任务指令，在中转站已计为用户 2 轮）")
     p.add_argument("--min-assistant-rounds", type=int, default=15, help="最低助手回复轮数（默认 15）")
     p.add_argument("--max-concurrency", type=int, default=20, help="总并发槽位上限（默认 20，回补与新开共享）")
     p.add_argument("--active-grace-sec", type=int, default=300, help="未名新建进程静默保护秒数（默认 300s）")
@@ -1710,6 +1745,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--timeout", type=int, default=1800, help="单次执行总超时秒数（默认 1800s）")
     pr.add_argument("--jitter", type=float, default=2.5, help="启动前随机错峰抖动上限秒数（默认 2.5s）")
     pr.add_argument("--after-reboot", action="store_true", help="云端刚重启时使用，忽略旧机 90s 假热写入保护")
+    pr.add_argument("--force", action="store_true", help="强制续跑已达标(OK)会话（默认拦截防重复回补已合格会话）")
     pr.add_argument("--no-full-access", action="store_true", help="不附加 --dangerously-bypass-approvals-and-sandbox")
     pr.set_defaults(func=cmd_resume)
 

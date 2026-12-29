@@ -482,19 +482,36 @@ def read_active_lock(codex_home: str | None, thread_id: str) -> dict[str, Any] |
         return None
 
 
-def count_active_resume_locks(codex_home: str | None) -> int:
-    """统计当前存活的本机回补原子锁数量（即正在由 guard 管理的并行回补路数）。"""
+def active_resume_threads(codex_home: str | None) -> set[str]:
+    """Include reservations whose Codex process has not started yet."""
     gdir = resolve_guard_dir(codex_home)
-    active = 0
+    active = set()
     for lp in gdir.glob("lock_*.json"):
         try:
             data = json.loads(lp.read_text(encoding="utf-8"))
             tid = str(data.get("thread_id") or "")
             if tid and read_active_lock(codex_home, tid) is not None:
-                active += 1
+                active.add(tid.lower())
         except Exception:
             pass
     return active
+
+
+def count_active_resume_locks(codex_home: str | None) -> int:
+    return len(active_resume_threads(codex_home))
+
+
+def occupied_slots(procs: list[dict[str, Any]], reserved: set[str]) -> int:
+    """Count one live child per matching reservation and every other process."""
+    waiting = set(reserved)
+    for proc in procs:
+        # Only the ID immediately after resume identifies its child. IDs in task
+        # descriptions must never reduce the slot count.
+        match = re.search(r"""(?:^|\s)["']?resume["']?\s+["']?([0-9a-f-]{36})(?=["'\s]|$)""",
+                          proc.get("cmdline", ""), re.I)
+        if match:
+            waiting.discard(match.group(1).lower())
+    return len(procs) + len(waiting)
 
 
 def purge_stale_locks(codex_home: str | None) -> int:
@@ -627,7 +644,7 @@ def trip_403(codex_home: str | None, reason: str) -> dict[str, Any]:
 
 def record_success(codex_home: str | None, base_max_concurrency: int = 20) -> dict[str, Any]:
     st = load_breaker(codex_home, base_max_concurrency)
-    if st["state"] == "HALT_403":
+    if st["state"] in ("HALT_403", "COOLDOWN_429"):
         return st
     cur_cap = int(st.get("recommended_max_concurrency") or base_max_concurrency)
     st.update(
@@ -1652,6 +1669,20 @@ def cmd_record_review(args: argparse.Namespace) -> int:
         return 6
     try:
         path = review_path(home, tid)
+        if args.unfinished:
+            if path.with_suffix("." + rec["review_revision"] + ".used").exists():
+                print("SKIP [already_attempted]: 该快照已尝试，本次没有重新授权。", file=sys.stderr)
+                return 10
+            try:
+                current = []
+                for p in find_all_by_thread_id(resolve_sessions_dir(home), tid):
+                    st = p.stat()
+                    current.append({"file": str(p), "file_size": st.st_size, "mtime_ns": st.st_mtime_ns})
+            except OSError:
+                return 6
+            if revision_for(current) != rec["review_revision"]:
+                print("SKIP: 复核期间记录已变化，需要重新核对。", file=sys.stderr)
+                return 6
         now, _ = _read_review(path, tid, rec["review_revision"])
         if now != rec["site_verdict"]:
             return 10
@@ -1764,8 +1795,9 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         verdict = rec["site_verdict"]
         verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
     running_list = [r for r in records if r["status"] == "RUNNING"]
-    active_resume_slots = count_active_resume_locks(args.codex_home)
-    active_slots = max(len(running_list), len(active_procs), active_resume_slots)
+    reserved = active_resume_threads(args.codex_home)
+    active_resume_slots = len(reserved)
+    active_slots = max(len(running_list), occupied_slots(active_procs, reserved))
     effective_cap = min(args.max_concurrency, int(brk.get("recommended_max_concurrency") or args.max_concurrency))
     if after_reboot:
         # 云端重启刚恢复时采用保守冷启动并发（默认最多先放 5 路错峰探路，避免瞬间齐发 20 路撞 429）
@@ -2134,9 +2166,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
         if args.verified_only:
             allowed = min(args.max_concurrency, int(load_breaker(args.codex_home, args.max_concurrency)
                           .get("recommended_max_concurrency") or args.max_concurrency))
-            reservations = count_active_resume_locks(args.codex_home)
-            if (len(live_procs) >= allowed or reservations > allowed
-                    or (args.max_resume_slots > 0 and reservations > args.max_resume_slots)):
+            reserved = active_resume_threads(args.codex_home)
+            if (tid not in reserved or occupied_slots(live_procs, reserved) > allowed
+                    or (args.max_resume_slots > 0 and len(reserved) > args.max_resume_slots)):
                 print("SKIP: 启动时已无并发余量。", file=sys.stderr)
                 return 6
         if any(tid in proc.get("cmdline", "").lower() for proc in live_procs):

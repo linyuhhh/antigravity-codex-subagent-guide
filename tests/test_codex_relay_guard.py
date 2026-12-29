@@ -1197,9 +1197,30 @@ print("slow ok")
         self.assertTrue(dump.exists())
         dump.unlink()
         self.assertEqual(run_cli(self.home, *resume).returncode, 10)
+        reissue = run_cli(self.home, *record)
+        self.assertEqual(reissue.returncode, 10, reissue.stderr)
+        self.assertIn("already_attempted", reissue.stderr)
         guard.review_path(str(self.home), tid).write_text("not-json", encoding="utf8")
         self.assertEqual(run_cli(self.home, *resume).returncode, 10)
         self.assertFalse(dump.exists())
+
+    def test_live_workers_and_reserved_slots_overlap_only_on_resume(self) -> None:
+        first = "98000000-0000-4000-8000-111111111111"
+        second = "99000000-0000-4000-8000-111111111111"
+        live = [{"cmdline": f"codex exec normal task {i} about {first}"} for i in range(19)]
+        self.assertEqual(guard.occupied_slots(live, {first, second}), 21)
+        self.assertEqual(guard.occupied_slots(live, {first}), 20)
+        child = {"cmdline": f'codex exec resume "{first}" continue'}
+        self.assertEqual(guard.occupied_slots(live + [child], {first}), 20)
+        self.assertEqual(guard.occupied_slots(live + [child], {first, second}), 21)
+        self.assertEqual(guard.occupied_slots(live + [child, child], {first}), 21)
+
+    def test_success_of_existing_worker_cannot_cancel_active_backoff(self) -> None:
+        before = guard.trip_429(str(self.home), "rate limit", 20)
+        after = guard.record_success(str(self.home), 20)
+        self.assertEqual(after["state"], "COOLDOWN_429")
+        self.assertEqual(before["cooldown_until"], after["cooldown_until"])
+        self.assertEqual(after["recommended_max_concurrency"], 10)
 
     def test_review_expiry_and_prelaunch_capacity(self) -> None:
         tid = "96000000-0000-4000-8000-111111111111"

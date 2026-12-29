@@ -1486,24 +1486,43 @@ def release_thread_lock(codex_home: str | None, thread_id: str) -> None:
 
 def load_breaker(codex_home: str | None, base_max_concurrency: int = 20) -> dict[str, Any]:
     bp = breaker_path(codex_home)
-    default = {
+    default: dict[str, Any] = {
         "state": "OPEN",  # OPEN | COOLDOWN_429 | HALT_403
         "consecutive_429": 0,
         "cooldown_until": 0.0,
         "recommended_max_concurrency": base_max_concurrency,
+        "throttled_by_429": False,
         "last_reason": "",
         "updated_at": 0.0,
     }
     if not bp.exists():
         return default
+    raw_data: dict[str, Any] = {}
     try:
-        data = json.loads(bp.read_text(encoding="utf-8"))
-        default.update(data)
+        loaded = json.loads(bp.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw_data = loaded
+            default.update(raw_data)
     except Exception:
         pass
 
     if default["state"] == "COOLDOWN_429" and time.time() >= float(default.get("cooldown_until") or 0):
         default["state"] = "OPEN"
+
+    if "throttled_by_429" not in raw_data:
+        last_reason = str(default.get("last_reason") or "")
+        default["throttled_by_429"] = bool(
+            default["state"] == "COOLDOWN_429"
+            or int(default.get("consecutive_429") or 0) > 0
+            or ("429" in last_reason and last_reason != "manual_reset")
+        )
+
+    if default["state"] == "HALT_403":
+        default["recommended_max_concurrency"] = 0
+    elif not default["throttled_by_429"]:
+        default["recommended_max_concurrency"] = base_max_concurrency
+    elif int(default.get("recommended_max_concurrency") or 0) <= 0:
+        default["recommended_max_concurrency"] = max(1, base_max_concurrency // 2)
     return default
 
 
@@ -1511,9 +1530,7 @@ def save_breaker(codex_home: str | None, state: dict[str, Any]) -> None:
     bp = breaker_path(codex_home)
     state["updated_at"] = time.time()
     state["updated_str"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    tmp = bp.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(bp)
+    _atomic_write_json_safe(bp, state)
 
 
 def trip_429(
@@ -1535,12 +1552,15 @@ def trip_429(
         backoff = min(600, 60 * (2 ** (c - 1))) + random.randint(5, 15)
     cur_cap = int(st.get("recommended_max_concurrency") or base_max_concurrency)
     new_cap = max(1, cur_cap // 2)
+    ceiling = max(base_max_concurrency, int(st.get("throttle_ceiling") or base_max_concurrency))
     st.update(
         {
             "state": "COOLDOWN_429",
             "consecutive_429": c,
             "cooldown_until": time.time() + backoff,
             "cooldown_until_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() + backoff)),
+            "throttled_by_429": True,
+            "throttle_ceiling": ceiling,
             "recommended_max_concurrency": new_cap,
             "last_429_subtype": resolved_subtype,
             "last_reason": reason[:300],
@@ -1556,6 +1576,7 @@ def trip_403(codex_home: str | None, reason: str) -> dict[str, Any]:
         {
             "state": "HALT_403",
             "cooldown_until": 0.0,
+            "throttled_by_429": False,
             "recommended_max_concurrency": 0,
             "last_reason": reason[:300],
         }
@@ -1568,16 +1589,40 @@ def record_success(codex_home: str | None, base_max_concurrency: int = 20) -> di
     st = load_breaker(codex_home, base_max_concurrency)
     if st["state"] in ("HALT_403", "COOLDOWN_429"):
         return st
-    cur_cap = int(st.get("recommended_max_concurrency") or base_max_concurrency)
+    if not st.get("throttled_by_429"):
+        # 未触发 429 降速时，成功回调绝不允许把上限锁死到旧的较小并发值
+        st.update(
+            {
+                "state": "OPEN",
+                "consecutive_429": 0,
+                "cooldown_until": 0.0,
+                "throttled_by_429": False,
+                "recommended_max_concurrency": 0,
+            }
+        )
+        st.pop("throttle_ceiling", None)
+        save_breaker(codex_home, st)
+        st["recommended_max_concurrency"] = base_max_concurrency
+        return st
+
+    cur_cap = max(1, int(st.get("recommended_max_concurrency") or 1))
+    ceiling = max(base_max_concurrency, int(st.get("throttle_ceiling") or base_max_concurrency))
+    # 成功回调只允许稳步回升，绝不因早期 2 并发 worker 晚结束而把当前并发上限反向拖低
+    new_cap = min(ceiling, cur_cap + 1)
+    recovered_full = new_cap >= ceiling
     st.update(
         {
             "state": "OPEN",
             "consecutive_429": 0,
             "cooldown_until": 0.0,
-            "recommended_max_concurrency": min(base_max_concurrency, cur_cap + 1),
+            "throttled_by_429": not recovered_full,
+            "recommended_max_concurrency": 0 if recovered_full else new_cap,
         }
     )
+    if recovered_full:
+        st.pop("throttle_ceiling", None)
     save_breaker(codex_home, st)
+    st["recommended_max_concurrency"] = base_max_concurrency if recovered_full else new_cap
     return st
 
 
@@ -1586,10 +1631,12 @@ def reset_breaker(codex_home: str | None, base_max_concurrency: int = 20) -> dic
         "state": "OPEN",
         "consecutive_429": 0,
         "cooldown_until": 0.0,
-        "recommended_max_concurrency": base_max_concurrency,
+        "throttled_by_429": False,
+        "recommended_max_concurrency": 0,
         "last_reason": "manual_reset",
     }
     save_breaker(codex_home, st)
+    st["recommended_max_concurrency"] = base_max_concurrency
     return st
 
 

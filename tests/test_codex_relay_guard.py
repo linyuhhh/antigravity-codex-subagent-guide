@@ -1825,6 +1825,25 @@ print("ok")
         self.assertEqual(p_all["breakdown_by_status"], {"OK": 1, "NEED_RESUME": 3})
         self.assertEqual({x["thread_id"] for x in p_all["dispatch_resume_queue"]}, {tid_fresh_19, tid_old_19, tid_old_13})
 
+    def test_record_success_from_lower_concurrency_worker_never_drags_down_higher_cap(self) -> None:
+        """实测回归：无 429 时，早期以 --max-concurrency 2 启动的旧任务结束调用 record_success(2)，绝不可把新设的 22 并发上限拖低到 2；即使 429 降速到 11 期间，旧 2 并发任务成功也只能回升(11->12)绝不降回 2。"""
+        # 1) 无 429：2 并发成功后切到 22 并发，应立即满额放行 22
+        guard.record_success(str(self.home), 2)
+        self.assertEqual(guard.load_breaker(str(self.home), 22)["recommended_max_concurrency"], 22)
+
+        # 2) 22 并发运行期间，一个旧的 2 并发任务晚结束 -> 上限仍保持 22
+        guard.record_success(str(self.home), 2)
+        self.assertEqual(guard.load_breaker(str(self.home), 22)["recommended_max_concurrency"], 22)
+
+        # 3) 22 并发触发真 429 降至 11；冷却结束后一个旧 2 并发任务成功 -> 只升不降(11 -> 12)
+        st = guard.trip_429(str(self.home), "rate limit", 22)
+        self.assertEqual(st["recommended_max_concurrency"], 11)
+        st["cooldown_until"] = time.time() - 5
+        guard.save_breaker(str(self.home), st)
+        after = guard.record_success(str(self.home), 2)
+        self.assertEqual(after["recommended_max_concurrency"], 12)
+        self.assertEqual(guard.load_breaker(str(self.home), 22)["recommended_max_concurrency"], 12)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

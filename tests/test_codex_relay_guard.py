@@ -904,6 +904,66 @@ print("slow ok")
         self.assertEqual(r_cap.returncode, 0, r_cap.stdout + r_cap.stderr)
         self.assertEqual(json.loads(run_cli(self.home, "check", t_cap_rt, "--json").stdout)["status"], "UNRECOVERABLE")
 
+    def test_buffer_does_not_reopen_closed_sessions(self) -> None:
+        ids = [f"60606060-1111-1111-1111-{i:012d}" for i in range(6)]
+        for i, (rounds, interrupted) in enumerate([(15, False)] * 4 + [(14, True), (21, True)]):
+            write_jsonl(self.sessions / f"rollout-2026-12-28T12-00-00-{ids[i]}.jsonl",
+                        make_0180_session(ids[i], str(self.workdir), 2, rounds, unclosed=interrupted))
+        opts = ("--min-assistant-rounds", "16", "--max-concurrency", "20")
+        for action in ("plan", "recover"):
+            result = run_cli(self.home, *opts, action, "--hours", "0", "--only-under-target",
+                             "--max-resume-slots", "4", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            p = json.loads(result.stdout)
+            self.assertEqual((p["requested_min_assistant_rounds"], p["effective_min_assistant_rounds"]), (16, 15))
+            self.assertEqual((p["buffer_only_count"], p["under_target_candidates"]), (4, 1))
+            self.assertEqual(p["breakdown_by_status"], {"OK": 4, "INTERRUPTED_RESUMABLE": 2})
+            self.assertEqual([x["thread_id"] for x in p["dispatch_resume_queue"]], [ids[4]])
+            self.assertEqual([x["thread_id"] for x in p["review_queue"]], [ids[5]])
+            self.assertEqual(p["over_target_interrupted_candidates"], 1)
+        check = run_cli(self.home, *opts, "check", ids[0], "--json")
+        self.assertEqual(json.loads(check.stdout)["status"], "OK")
+        dump = self.workdir / "args.json"
+        mock = self._create_mock_codex("ok", dump)
+        result = run_cli(self.home, *opts, "resume", ids[0], "--codex-bin", str(mock),
+                         "--prompt", "stale queue", "--jitter", "0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(dump.exists())
+
+    def test_interruption_filters_audit_and_stale_resume(self) -> None:
+        ids = [f"60606060-2222-2222-2222-{i:012d}" for i in range(6)]
+        for i, rounds in enumerate((9, 12, 13, 8, 15, 11)):
+            rec = make_0180_session(ids[i], str(self.workdir), 2, rounds,
+                                    unclosed=i in (1, 2, 3, 4), missing_tool=i == 3)
+            if i == 2:
+                rec.extend([{"type": "token_usage_record", "payload": {}}] * 3)
+            if i == 5:
+                rec.extend([{"type": "event_msg", "payload": {"type": "task_started"}},
+                            {"type": "token_usage_record", "payload": {}},
+                            {"type": "event_msg", "payload": {"type": "task_complete", "error": "HTTP 429 Too Many Requests"}}])
+            write_jsonl(self.sessions / f"rollout-2026-12-28T11-00-00-{ids[i]}.jsonl", rec)
+        flags = ("--only-under-target", "--interrupted-only")
+        def plan(*more):
+            res = run_cli(self.home, "plan", "--hours", "0", *flags, *more, "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return json.loads(res.stdout)
+        p = plan()
+        self.assertEqual([x["thread_id"] for x in p["dispatch_resume_queue"]], [ids[1]])
+        self.assertEqual(p["review_counts"], {"no_interruption": 1, "estimates_disagree": 1,
+                         "missing_tool_output": 1, "at_or_above_floor": 1, "check_rate_limit": 1})
+        audit = plan("--audit-only")
+        self.assertEqual(audit["dispatch_resume_queue"], [])
+        self.assertEqual(len(audit["review_queue"]), 6)
+        self.assertEqual(audit["allow_new_session_slots"], audit["free_slots"])
+        self.assertEqual(audit["deferred_resume_count"], 0)
+        dump = self.workdir / "args.json"
+        mock = self._create_mock_codex("ok", dump)
+        for i in (0, 2, 3, 4, 5):
+            result = run_cli(self.home, "resume", ids[i], *flags, "--codex-bin", str(mock),
+                             "--prompt", "stale queue", "--jitter", "0")
+            self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertFalse(dump.exists())
+
     def test_conservative_tool_burst_round_counting_matches_pirten(self) -> None:
         """实测回归：tur=15~17 但有效工具调用轮 bursts=12~13 时，站方实际判 12~13 轮未通过；脚本必须按 min(api_rounds, tool_bursts) 判 NEED_RESUME 不再漏补。"""
         t_12 = "50505050-1111-1111-1111-111111111111"

@@ -2,6 +2,14 @@
 
 > 在 **Google Antigravity** 中通过 `agy-powertools` 稳定调用 **本地 Codex CLI（走第三方/中转站 Responses API）** 作为自主编程子代理：完整配置、零轮询自动唤醒、防中转站判定不合格铁律，以及 Powertools 面板精准轮数统计与窄侧栏优化补丁。
 
+## Muse 自动巡检
+
+**[更新与执行命令、复核原因和返回码](docs/RELAY_AGENT_GUIDE.md#muse-巡检与中断恢复)**
+
+已完成的 15 轮会话不再因额外目标 16 而自动入队。自动任务在 `plan`、`recover` 和 `resume` 都使用 `--only-under-target --interrupted-only`。首次检查再给 `plan` 加 `--audit-only`，保留正在运行的任务。只处理有真实待办的同一线程。下文的通用示例不含这些自动巡检过滤。
+
+本地轮数估计不等同于站方判卷。站方页面分别展示用户轮数、助手轮数、结论和原因。仅凭本地文件时间和轮数不能准确匹配一条站方记录。
+
 ## 为什么做这套方案？
 
 在日常工程开发中，将 **Antigravity 主代理**（擅长多模态看图/视频、桌面 GUI 操控、全局统筹与验收）与 **本地 Codex CLI 子代理**（擅长深度代码重构、C++/着色器/脚本编写、编译与回归测试）分工协作，效率可以成倍提升。
@@ -80,7 +88,7 @@ experimental_bearer_token = ""  # 在本地填入你的中转站 API Key
 |---|---|---|
 | **助手回复轮数不足** | 新开 1–3 轮探活会话，或把中等任务拆成多个短会话 | 查连通只看本地配置与 `external_list_workers`；将诊断、改码、编译、测试合并在同一会话，确保真实助手轮数落在 **15–100 轮** |
 | **有效提问轮数不足** | 单轮派发完直接结束会话 | 同一会话按真实研发闭环至少进行 **2 轮有效交互**（第 1 轮实现部署，主代理审查后同 `sessionId` 发第 2 轮真实验收/复核） |
-| **步数虚高导致误判** | 把 Powertools 的 `steps.length` 当成中转站助手轮数 | 按「含 `toolCalls` 的 step 数 + 每轮末尾纯文本总结」核对真实助手轮数（见下方补丁） |
+| **步数虚高导致误判** | 把 Powertools 的 `steps.length` 当成中转站助手轮数 | 按「含 `toolCalls` 的 step 数 + 每轮末尾纯文本总结」估算面板轮数，最终以站方明细为准 |
 | **工具结果缺失 / 回复中途结束** | 后台流式执行时手动点“停止”或强制中断 | `wakeArmed: true` 后立刻结束回合等自动唤醒，绝不中途打断流 |
 | **缺少系统指令 / 未提供工具** | 调用无工具的 `external_ask` 或纯问答请求 | 一律使用 `external_worker_run` 走完整本地 Codex CLI |
 | **触及 100 次上限 / 上下文墙** | 让 Codex 全盘扫盘或在内部再派子代理 | 提示词给精准文件与编译器路径，禁止全盘递归扫描与内部派生子代理；**已达标会话即封存，新独立需求开新会话** |
@@ -90,7 +98,7 @@ experimental_bearer_token = ""  # 在本地填入你的中转站 API Key
 ## Powertools 面板增强补丁（可选）
 
 如果你也希望在 Antigravity 的 Powertools 子代理面板中：
-1. **底部状态栏实时显示精准的 `用户X · 助手Y轮`**（与中转站真实口径对齐，满 `用户 ≥2 轮 && 助手 ≥15 轮` 自动变绿）；
+1. **底部状态栏实时显示精准的 `用户X · 助手Y轮`**（本地估计，满 `用户 ≥2 轮 && 助手 ≥15 轮` 自动变绿）；
 2. **停靠侧栏模式（宽度 `≤720px`）下也能一键展开右侧紧凑小侧边栏**切换多个子代理，而无需切到完整视图；
 
 详细改动代码与定位说明见：[patches/powertools-ui-enhancements.md](patches/powertools-ui-enhancements.md)。
@@ -111,7 +119,7 @@ python scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" --max-concurrency
 # 2. 扫描最近 24 小时所有未满 15 轮、用户不足 2 轮、被掐断或疑似泄露密钥的旧会话（自动跳过进行中）
 python scripts/codex_relay_guard.py scan --hours 24 --only-unqualified --skip-running --json
 
-# 3. 验收指定 thread_id（0=合格, 2=需原地resume, 3=密钥染毒, 4=未找到, 6=运行中, 7=429冷却, 8=403硬停机）
+# 3. 验收指定 thread_id（0=本地通过, 2=需检查, 3=不可续跑, 4=未找到, 6=运行中）
 python scripts/codex_relay_guard.py check <thread_id> --json
 
 # 4. 原子锁 + 熔断校验 + 0.177.4 兼容原地续跑（杜绝误新开与并发撞流，内置 1800s 长超时与错峰抖动）
@@ -120,7 +128,7 @@ python scripts/codex_relay_guard.py --max-concurrency 20 resume <thread_id> --ti
 # 5. 403/401 人工换 Key 排查完毕后解除全局硬停机
 python scripts/codex_relay_guard.py --max-concurrency 20 breaker --reset
 
-# 6. 运行本地 7 项全场景自动化自测（零外部网络、零额度消耗，含云端重启 PID 复用模拟）
+# 6. 运行本地自动化自测（零外部网络、零额度消耗，含云端重启 PID 复用模拟）
 python -m unittest -v tests/test_codex_relay_guard.py
 ```
 
@@ -136,7 +144,7 @@ python -m unittest -v tests/test_codex_relay_guard.py
 ├── scripts/
 │   └── codex_relay_guard.py               # 零依赖巡检/精准计数/原子锁/429&403熔断/防新开守护脚本
 ├── tests/
-│   └── test_codex_relay_guard.py          # 6 项全场景自动化单元测试（含 20 路抢锁与多进程互锁）
+│   └── test_codex_relay_guard.py          # 自动化单元测试（含 20 路抢锁与多进程互锁）
 ├── templates/
 │   └── codex-config.example.toml          # 脱敏版 Codex 中转站配置模板
 ├── rules/

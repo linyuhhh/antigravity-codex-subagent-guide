@@ -1,8 +1,56 @@
 # 给外部 AI / Runner 的中转站 Codex 高并发调用与回补操作手册（兼容 Codex CLI 0.177.4 ~ 0.180+）
 
-> 将本手册与 `scripts/codex_relay_guard.py` 一起交给你的 AI / Runner，可完整覆盖 **1–20 并发** 下的六大核心风控：精确 ≥15 轮判定、进行中会话隔离、回补抢槽与原子锁、被掐断会话恢复、**429 全局限流降速**、**403/401 全局硬熔断**，以及防密钥泄露。
+> 将本手册与 `scripts/codex_relay_guard.py` 一起交给你的 AI / Runner，可完整覆盖 **1–20 并发** 下的六大核心风控：本地轮数估计、进行中会话隔离、回补抢槽与原子锁、被掐断会话恢复、**429 全局限流降速**、**403/401 全局硬熔断**，以及防密钥泄露。
 
 ---
+
+## Muse 巡检与中断恢复
+
+已启动的任务继续运行。更新调度器时只替换原有巡检命令，保留原有的 8 分钟周期和工作目录，禁止再建一个并行的定时器。丢弃旧的待启动队列。脚本不会自行安装定时器，也不会在 `plan` 或 `recover` 时启动 Codex。
+
+### 首次更新和核对
+
+在仓库根目录执行。必须使用原本持久化的 `CODEX_HOME`。在其他目录运行可能得到空报告。以下命令只检查队列，未运行任何回补。
+
+```bash
+git pull --ff-only origin main &&
+git rev-parse --short HEAD &&
+python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?需指向原有的持久化目录}" --min-assistant-rounds 15 --max-concurrency 20 plan --hours 24 --only-under-target --interrupted-only --max-resume-slots 4 --audit-only --json
+```
+
+### 每 8 分钟规划一次
+
+```bash
+python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?需指向原有的持久化目录}" --min-assistant-rounds 15 --max-concurrency 20 plan --hours 24 --only-under-target --interrupted-only --max-resume-slots 4 --json
+```
+
+- 仅从**本次** `dispatch_resume_queue` 提取候选。总并发 20，回补最多 4 路，扣除已占用的槽位。调度器应串行执行各次规划，避免两个调度器同时占用同一批空槽。遇到退出码 7 或 8 时暂停新派发，不停止运行中的进程。
+- 每项先核对同一 `thread_id` 是否仍有未完成且可安全继续的任务。已合格、不计入、豁免、待判、操作结果不明或无法可靠匹配的记录都不自动运行。没有真实待办就结束。不得用时间戳或相近轮数猜测身份。不要从浏览器提取登录信息。
+- 仅对核实后的原任务使用以下命令。`THREAD_ID` 来自本轮队列，`REMAINING_TASK` 只描述未完成事项和验收条件。凭据由原安全运行环境注入，不放进指令、日志或仓库。不要使用 `--force`，不要重新开会话。每项完成后按同一目录执行 `check`。仅输出必要的汇总信息，不共享原始日志。
+
+```bash
+python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --min-assistant-rounds 15 --max-concurrency 20 resume "${THREAD_ID:?}" --only-under-target --interrupted-only --timeout 1800 --jitter 2.5 --prompt "仅继续原任务中尚未完成的工作，先检查已有结果，避免重复执行。禁止 spawn_agent，禁止读取或输出凭据和认证头。待办为 ${REMAINING_TASK:?}"
+python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --min-assistant-rounds 15 check "${THREAD_ID:?}" --json
+```
+
+重启后的第一次规划可把 `plan` 换为 `recover`，保留上述两个过滤选项，冷启动首批最多 5 路且仍受回补配额限制。`resume` 依旧需要两个过滤选项。退出码 6 表示任务在运行或记录刚发生变化，10 表示需要复核，两种情况都不立即重试。
+
+### 报告怎么读
+
+| 字段或原因 | 实际用途 |
+|---|---|
+| `requested_min_assistant_rounds` 与 `effective_min_assistant_rounds` | 请求目标与生效下限。旧命令设置 16 时，已完整结束且满足其他本地条件的 15 轮记录不会仅为多一轮重跑。 |
+| `buffer_only_count` | 本地已通过但低于额外目标的记录数，保留观察。 |
+| `under_target_candidates` | 有效下限以下的本地候选数，尚未应用全部保护和配额。不能据此启动任务。 |
+| `review_queue` 与 `review_counts` | 被规则隔离的记录及原因统计。复核区与槽位不足暂缓的队列独立。 |
+| `at_or_above_floor` | 已达下限但有其他异常，例如末轮中断。核对原任务与站方判卷，禁止按轮数批量重跑。 |
+| `no_interruption` | 没有检测到中断。完整短任务无需凑轮数。 |
+| `estimates_disagree` | 本地助手轮数估计低于下限，但 API 估计已达下限。先核对站方。 |
+| `missing_tool_output` / `check_rate_limit` | 工具结果不明或检测到末轮限流。先确认外部操作是否已发生、限流原因和站方结算。 |
+| `audit_only` | 此次为只检查模式，派发队列为空。`--max-resume-slots 0` 表示不额外限额，不能用于暂停。 |
+| `eligible_resume_count` / `dispatch_batch_size` | 过滤后候选数量与分配配额后本批可执行数量。 |
+
+脚本只分析本地记录，未连接 Pirten 的账号后台。`OK` 仅代表本地检查通过。真实判卷以[质量明细](https://free.pirten.com/quality)为准。[站方模板](https://free.pirten.com/handoff)要求真实编程任务，助手回复与工具调用合计至少 15 轮。客户端上下文消息与本地用户提交次数无法直接换算。HTTP 429 也不能单独证明已获豁免。
 
 ## 一、中转站核心红线（必须严格遵守）
 
@@ -23,7 +71,7 @@
 ## 二、高并发（例如 20 并发）下的调度、回补与“进行中会话”铁律
 
 ### 1. 回补怎么处理？（共享总槽位 + 回补优先 + 原子锁 + 错峰）
-- **回补与新开共享总上限（20 槽）**：严禁在已经跑满 20 个新会话的同时再额外拉起回补导致冲破 20 并发。每次调度前先跑 `plan --max-concurrency 20 --json`：
+- **回补与新开共享总上限（20 槽）**：严禁在已经跑满 20 个新会话的同时再额外拉起回补导致冲破 20 并发。每次调度前先跑 `--max-concurrency 20 plan --json`：
   - `free_slots = effective_max_concurrency - active_slots`；
   - 空出的槽位**优先分配给待回补旧会话**（且越接近 15 轮的越优先救活），剩余空槽才用来开新会话。
 - **单 `thread_id` 操作系统级原子锁**：`codex_relay_guard.py resume` 会先在 `CODEX_HOME/relay_guard/lock_<thread_id>.json` 原子建锁（`O_CREAT | O_EXCL`）写入 PID，彻底杜绝 20 路并发里两个 worker 同时 `resume` 同一个旧会话；僵尸锁自动清理。
@@ -60,7 +108,7 @@
   2. 立刻告警人工介入检查中转站后台与 API Key；
   3. 问题解决并换好配置后，必须由人工/确认指令显式执行：
      ```bash
-     python scripts/codex_relay_guard.py breaker --reset --max-concurrency 20
+     python scripts/codex_relay_guard.py --max-concurrency 20 breaker --reset
      ```
      才会解除硬停机恢复调度。
 
@@ -95,7 +143,7 @@
 
 ---
 
-## 五、标准 CLI 工作流（直接接入你的调度循环）
+## 五、通用 CLI 示例（手动排查，未加 Muse 的自动派发过滤）
 
 ```bash
 # 1. 每轮调度前先做并发槽位规划（自动检查 429/403 熔断、跳过 RUNNING、优先排回补）
@@ -106,7 +154,7 @@ python scripts/codex_relay_guard.py --max-concurrency 20 resume <thread_id> \
   --timeout 1800 --jitter 2.5 \
   --prompt "继续完成真实的测试、边界检查与验收，严禁读取或打印任何密钥、.env 或 config.toml。"
 
-# 3. 单会话跑完后精确验收（退出码: 0=合格, 2=需回补, 3=密钥染毒, 4=未找到, 6=运行中, 7=429冷却, 8=403硬停机）
+# 3. 单会话跑完后本地检查（退出码: 0=本地通过, 2=需检查, 3=不可续跑, 4=未找到, 6=运行中）
 python scripts/codex_relay_guard.py check <thread_id> --json
 
 # 4. 外部自写 worker 若收到 429 / 403，立刻同步写入全局熔断器
@@ -114,7 +162,7 @@ python scripts/codex_relay_guard.py breaker --trip-429 --reason "worker-5 hit 42
 python scripts/codex_relay_guard.py breaker --trip-403 --reason "worker-2 hit 403 account disabled"
 
 # 5. 403 人工排查换 Key 后手动解除硬停机
-python scripts/codex_relay_guard.py breaker --reset --max-concurrency 20
+python scripts/codex_relay_guard.py --max-concurrency 20 breaker --reset
 ```
 
 ---

@@ -3,7 +3,7 @@
 codex_relay_guard.py
 --------------------
 中转站 Codex CLI（兼容 0.177.4 ~ 0.180+）高并发 & 云端可重启环境守护脚本：
-  - 精确轮数统计（rollout-*.jsonl 三级兼容，与中转站 1:1 对齐）
+  - 本地轮数估计（rollout-*.jsonl 三级兼容，不能替代服务端判卷）
   - 20 并发“进行中”三重判定 + 跨重启 boot_id 校验（彻底消灭云端重启 PID 复用误判）
   - 单 thread_id 操作系统级原子文件锁（杜绝多路并发抢跑同一个旧会话）
   - 共享总并发槽位规划（plan：进行中占用 + 回补优先 + 剩余开新，错峰抖动）
@@ -129,6 +129,12 @@ RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
 CACHE_SCHEMA_VERSION = 10
+# 高于站方建议下限的目标只用于报告，不可把已完成的会话重新变为待回补。
+ASSISTANT_FLOOR = 15
+
+
+def effective_min_rounds(requested: int) -> int:
+    return min(requested, ASSISTANT_FLOOR)
 
 
 def find_missing_config_env_keys(codex_home: str | None, env: dict[str, str]) -> list[str]:
@@ -1046,6 +1052,8 @@ def inspect_rollout(
     # 只看最后一个回合是否仍处于打开未闭合状态，不被早期 turn_aborted 的 started>complete 历史差值误伤
     unclosed = in_open_turn
     # 已满 15 轮且无缺工具，仅末轮撞 429 限流/重试耗尽 -> 按站方 429 宽免封存为 OK，严禁反复重补已合格会话
+    requested_min_rounds = min_assistant_rounds
+    min_assistant_rounds = effective_min_rounds(requested_min_rounds)
     exempt_429_qualified = bool(
         ended_on_429
         and not unclosed
@@ -1132,7 +1140,7 @@ def inspect_rollout(
     elif len(reasons) == 0:
         status = "OK"
         resumable = False
-        advice = "已达标合格，建议封存；新独立需求请开新会话。"
+        advice = "本地检查通过，不自动续跑。实际判卷以站方为准。"
     elif interrupted or missing_tool_count > 0:
         status = "INTERRUPTED_RESUMABLE"
         resumable = bool(thread_id)
@@ -1143,8 +1151,7 @@ def inspect_rollout(
     else:
         status = "NEED_RESUME"
         resumable = bool(thread_id)
-        gap = max(0, min_assistant_rounds - assistant_rounds)
-        advice = f"冷静期未满标：优先占用空闲并发槽位原地 resume 补足 >= {max(gap + 2, 2)} 轮真实测试/验证。"
+        advice = "本地估计未达下限。先核对站方结果及未完成工作，已完工的会话不要为凑轮数续跑。"
 
     return {
         "file": str(path),
@@ -1160,6 +1167,9 @@ def inspect_rollout(
         "assistant_rounds": assistant_rounds,
         "api_rounds": api_rounds,
         "tool_burst_rounds": tool_burst_rounds,
+        "ended_on_429": ended_on_429,
+        "requested_min_assistant_rounds": requested_min_rounds,
+        "effective_min_assistant_rounds": min_assistant_rounds,
         "round_source": round_source,
         "task_started": task_started,
         "task_complete": task_complete,
@@ -1400,6 +1410,27 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
+    """Apply the same queue filters at planning time and immediately before resume."""
+    if not record.get("resumable") or not record.get("thread_id"):
+        return "not_resumable"
+    rounds = record["assistant_rounds"]
+    floor = effective_min_rounds(args.min_assistant_rounds)
+    if args.only_under_target and rounds >= floor:
+        return "at_or_above_floor"
+    if args.interrupted_only:
+        if record.get("ended_on_429"):
+            return "check_rate_limit"
+        if record["missing_tool_count"]:
+            return "missing_tool_output"
+        if record["status"] != "INTERRUPTED_RESUMABLE":
+            return "no_interruption"
+    if args.only_under_target and record["api_rounds"] >= floor:
+        # 两种本地估计分居下限两侧，不能由工具批次数单方面决定自动续跑。
+        return "estimates_disagree"
+    return ""
+
+
 def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, purged_locks: int = 0) -> tuple[dict[str, Any], int]:
     sessions_dir = resolve_sessions_dir(args.codex_home)
     brk = load_breaker(args.codex_home, args.max_concurrency)
@@ -1438,25 +1469,41 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         # 云端重启刚恢复时采用保守冷启动并发（默认最多先放 5 路错峰探路，避免瞬间齐发 20 路撞 429）
         effective_cap = min(effective_cap, args.reboot_warmup_concurrency)
 
+    floor = effective_min_rounds(args.min_assistant_rounds)
     need_resume = sorted(
         [r for r in records if r["status"] == "NEED_RESUME"],
         key=lambda r: (-r["assistant_rounds"], r["mtime"]),
     )
-    # 中断队列排序：严格优先救未满 15 轮的必败单(如 4 轮中途结束)，绝不让 50+ 轮高轮数单霸占队头饿死低轮数未通过单
     interrupted = sorted(
         [r for r in records if r["status"] == "INTERRUPTED_RESUMABLE"],
         key=lambda r: (
-            0 if r["assistant_rounds"] < args.min_assistant_rounds else 1,
+            r["assistant_rounds"] >= floor,
             r["missing_tool_count"],
-            -r["assistant_rounds"] if r["assistant_rounds"] < args.min_assistant_rounds else r["assistant_rounds"],
+            -r["assistant_rounds"] if r["assistant_rounds"] < floor else r["assistant_rounds"],
         ),
     )
     candidates = need_resume + interrupted
-    under_target_candidates = sum(1 for r in candidates if r["assistant_rounds"] < args.min_assistant_rounds)
-    if getattr(args, "only_under_target", False):
-        dispatch_pool = [r for r in candidates if r["assistant_rounds"] < args.min_assistant_rounds]
-    else:
-        dispatch_pool = candidates
+    under_target_candidates = sum(r["assistant_rounds"] < floor for r in candidates)
+    buffer_count = sum(
+        r["status"] == "OK" and floor <= r["assistant_rounds"] < args.min_assistant_rounds
+        for r in records
+    )
+    dispatch_pool = []
+    review_queue = []
+    review_counts: dict[str, int] = {}
+    for r in candidates:
+        reason = resume_hold_reason(r, args)
+        if not reason and args.audit_only:
+            reason = "audit_only"
+        if not reason:
+            dispatch_pool.append(r)
+            continue
+        review_counts[reason] = review_counts.get(reason, 0) + 1
+        review_queue.append({
+            "thread_id": r["thread_id"], "status": r["status"], "hold_reason": reason,
+            "assistant_rounds": r["assistant_rounds"], "api_rounds": r["api_rounds"],
+            "missing_tool_count": r["missing_tool_count"],
+        })
 
     max_resume_slots = int(getattr(args, "max_resume_slots", 0) or 0)
     if brk["state"] == "HALT_403":
@@ -1503,7 +1550,16 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         "running_threads": [r["thread_id"] for r in running_list],
         "total_resumable_candidates": len(candidates),
         "under_target_candidates": under_target_candidates,
-        "over_target_interrupted_candidates": len(candidates) - under_target_candidates,
+        "over_target_interrupted_candidates": sum(r["assistant_rounds"] >= floor for r in interrupted),
+        "requested_min_assistant_rounds": args.min_assistant_rounds,
+        "effective_min_assistant_rounds": floor,
+        "buffer_only_count": buffer_count,
+        "audit_only": args.audit_only,
+        "interrupted_only": args.interrupted_only,
+        "only_under_target": args.only_under_target,
+        "review_counts": review_counts,
+        "review_queue": review_queue,
+        "eligible_resume_count": len(dispatch_pool),
         "dispatch_batch_size": len(dispatch_resumes),
         "dispatch_resume_queue": [
             {
@@ -1542,7 +1598,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
             print(f"!!! 429 限流冷却中（剩余 {wait_left}s，并发已降至 {payload['effective_max_concurrency']}）。")
         else:
             print(
-                f"全部待回补总数={payload['total_resumable_candidates']}（本轮并发派发 {payload['dispatch_batch_size']}，"
+                f"本地候选={payload['total_resumable_candidates']}，回补下限={payload['effective_min_assistant_rounds']}，"
+                f"仅观察={payload['buffer_only_count']}，待复核={len(payload['review_queue'])}（本轮派发 {payload['dispatch_batch_size']}，"
                 f"队列延后 {payload['deferred_resume_count']}，跳过不可恢复 {payload['skipped_unrecoverable_count']}） | "
                 f"状态分布={payload['breakdown_by_status']} | 剩余可新开槽位={payload['allow_new_session_slots']}"
             )
@@ -1564,7 +1621,7 @@ def cmd_recover(args: argparse.Namespace) -> int:
         print(f"[云端重启恢复] 当前 boot_id={payload['boot_id']} | 已清理僵尸锁={purged} 个")
         print(
             f"冷启动并发上限={payload['effective_max_concurrency']}（错峰 {payload['stagger_delay_sec'][0]}~{payload['stagger_delay_sec'][1]}s） | "
-            f"待优先救活={len(payload['dispatch_resume_queue'])} | 延后={payload['deferred_resume_count']} | "
+            f"待复核={len(payload['review_queue'])} | 待恢复={len(payload['dispatch_resume_queue'])} | 延后={payload['deferred_resume_count']} | "
             f"已跳过不可恢复={payload['skipped_unrecoverable_count']}"
         )
         for item in payload["dispatch_resume_queue"]:
@@ -1645,6 +1702,19 @@ def cmd_resume(args: argparse.Namespace) -> int:
         print(f"ERROR: 在 {sessions_dir} 中找不到 thread_id={args.thread_id}，已拒绝执行（防误新开）。", file=sys.stderr)
         return 4
 
+    # CLI 旧队列可能已过期。把检查到加锁、错峰等待之间的变动也视为占用。
+    def snapshot(items: list[pathlib.Path]) -> dict[pathlib.Path, tuple[int, int]]:
+        result = {}
+        for item in items:
+            st = item.stat()
+            result[item] = (st.st_size, st.st_mtime_ns)
+        return result
+
+    try:
+        initial_files = snapshot(paths)
+    except OSError:
+        print("SKIP: 会话文件正在变化，下次巡检再确认。", file=sys.stderr)
+        return 6
     before = inspect_thread_paths(
         paths,
         codex_home=args.codex_home,
@@ -1659,13 +1729,19 @@ def cmd_resume(args: argparse.Namespace) -> int:
         return 6
     if before["status"] == "OK" and not args.force:
         print(
-            f"SKIP [OK]: thread_id={before['thread_id']} 已达标合格"
+            f"SKIP [OK]: thread_id={before['thread_id']} 本地检查已达标"
             f"(用户={before['user_turns']}轮 助手={before['assistant_rounds']}轮)，已封存拒绝重复回补（如需强制续跑请加 --force）。"
         )
         return 0
     if before["status"] in ("SECRET_TAINTED", "UNRECOVERABLE", "SUBAGENT_SKIP", "ZERO_ROUND_SKIP"):
         print(f"ERROR [{before['status']}]: thread_id={args.thread_id} 不可续跑（{'; '.join(before['reasons'])}）。", file=sys.stderr)
         return 3
+
+    if before["status"] != "OK":
+        reason = resume_hold_reason(before, args)
+        if reason:
+            print(f"SKIP [REVIEW]: {reason}，本次未启动 Codex，请复核原会话。", file=sys.stderr)
+            return 10
 
     codex_bin = args.codex_bin or shutil.which("codex")
     if not codex_bin:
@@ -1693,6 +1769,16 @@ def cmd_resume(args: argparse.Namespace) -> int:
         if args.jitter > 0:
             time.sleep(random.uniform(0.0, args.jitter))
 
+        try:
+            current_files = snapshot(find_all_by_thread_id(sessions_dir, args.thread_id))
+        except OSError:
+            current_files = {}
+        if current_files != initial_files:
+            print("SKIP: 排队期间会话已更新，放弃本次续跑。", file=sys.stderr)
+            return 6
+        state = load_breaker(args.codex_home, args.max_concurrency)["state"]
+        if state in ("HALT_403", "COOLDOWN_429"):
+            return 8 if state == "HALT_403" else 7
         cwd = args.cwd or before.get("cwd") or os.getcwd()
         cmd = [codex_bin, "exec", "-C", cwd, "--skip-git-repo-check"]
         if not args.no_full_access:
@@ -1747,7 +1833,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             if RE_CAPPED_100.search(combined):
                 mark_unrecoverable(args.codex_home, before["thread_id"], "已达中转站 100 次累计调用上限，永久封存跳过")
                 print(f"\n[CAPPED_100] thread={before['thread_id']} 已达中转站 100 次累计调用上限，已永久封存跳过。", file=sys.stderr)
-                return 0 if before["assistant_rounds"] >= args.min_assistant_rounds else 3
+                return 0 if before["assistant_rounds"] >= effective_min_rounds(args.min_assistant_rounds) else 3
             if RE_UNRECOVERABLE_HISTORY.search(combined):
                 mark_unrecoverable(args.codex_home, before["thread_id"], "中转站拒收不闭合工具调用历史")
                 print(f"\n[UNRECOVERABLE] thread={before['thread_id']} 工具历史断裂不可续跑，已加入黑名单跳过。", file=sys.stderr)
@@ -1792,11 +1878,21 @@ def cmd_resume(args: argparse.Namespace) -> int:
     return 0 if after["status"] == "OK" else 2
 
 
+def add_resume_filters(parser: argparse.ArgumentParser, *, planning: bool) -> None:
+    parser.add_argument("--only-under-target", action="store_true",
+                        help="仅放行本地轮数与 API 估计均低于有效下限的会话，其他候选转复核")
+    parser.add_argument("--interrupted-only", action="store_true",
+                        help="只恢复检测到中断的任务；缺工具结果、末轮限流转复核")
+    if planning:
+        parser.add_argument("--audit-only", action="store_true",
+                            help="只报告，不分配回补槽位，dispatch_resume_queue 恒为空")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="中转站 Codex CLI (0.177.4+) 高并发 & 云端重启自愈守护脚本")
     p.add_argument("--codex-home", default=None, help="指定持久化 CODEX_HOME 目录（云端强烈建议放持久化挂载卷）")
-    p.add_argument("--min-user-turns", type=int, default=1, help="最低 Codex 有效回合数（默认 1，因 Codex 首轮自带环境上下文+任务指令，在中转站已计为用户 2 轮）")
-    p.add_argument("--min-assistant-rounds", type=int, default=15, help="最低助手回复轮数（默认 15）")
+    p.add_argument("--min-user-turns", type=int, default=1, help="本地 Codex 回合下限（默认 1），不代表站方认定的用户消息数")
+    p.add_argument("--min-assistant-rounds", type=int, default=15, help="助手轮数目标（默认 15）；高于 15 的部分只用于统计，不触发回补")
     p.add_argument("--max-concurrency", type=int, default=20, help="总并发槽位上限（默认 20，回补与新开共享）")
     p.add_argument("--active-grace-sec", type=int, default=300, help="未名新建进程静默保护秒数（默认 300s）")
     p.add_argument("--skip-subagent", action="store_true", help="可选：跳过纯 subagent 线程（默认关闭，因中转站同样对子代理 thread_id 判分且可 resume 救活）")
@@ -1812,7 +1908,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pp = sub.add_parser("plan", help="计算当前并发槽位：优先回补队列 + 剩余可新开槽位 + 熔断状态")
     pp.add_argument("--hours", type=float, default=24.0, help="扫描待回补会话的小时窗口（默认 24）")
-    pp.add_argument("--only-under-target", action="store_true", help="硬过滤：dispatch_resume_queue 仅输出未满目标轮数(<15)的会话，彻底避免通宵巡检重补高轮数会话")
+    add_resume_filters(pp, planning=True)
     pp.add_argument("--max-resume-slots", type=int, default=0, help="回补最大并行槽位数（0=不限；设为 2~4 可保证高/低并发下正常新任务与回补稳定并行，互不饿死）")
     pp.add_argument("--json", action="store_true", help="输出结构化 JSON")
     pp.set_defaults(func=cmd_plan)
@@ -1820,7 +1916,7 @@ def build_parser() -> argparse.ArgumentParser:
     prec = sub.add_parser("recover", help="云端电脑重启后一键灾后恢复：清理旧 boot_id 僵尸锁并输出保守冷启动救活队列")
     prec.add_argument("--hours", type=float, default=24.0, help="扫描待救活会话的小时窗口（默认 24）")
     prec.add_argument("--reboot-warmup-concurrency", type=int, default=5, help="重启后首批冷启动并发上限（默认 5，防重启瞬间 20 路齐发撞 429）")
-    prec.add_argument("--only-under-target", action="store_true", help="硬过滤：仅派发未满目标轮数(<15)的会话")
+    add_resume_filters(prec, planning=True)
     prec.add_argument("--max-resume-slots", type=int, default=0, help="回补最大并行槽位数（0=不限）")
     prec.add_argument("--json", action="store_true", help="输出结构化 JSON")
     prec.set_defaults(func=cmd_recover)
@@ -1838,6 +1934,7 @@ def build_parser() -> argparse.ArgumentParser:
     pb.set_defaults(func=cmd_breaker)
 
     pr = sub.add_parser("resume", help="原子锁 + 熔断校验 + 0.177.4 兼容原地回补")
+    add_resume_filters(pr, planning=False)
     pr.add_argument("thread_id", help="必须存在的旧会话 thread_id")
     pr.add_argument("--prompt", required=True, help="续跑的真实工程/测试/验收提示词")
     pr.add_argument("--cwd", default=None, help="工作目录（默认自动沿用原会话 cwd）")
@@ -1856,6 +1953,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if args.min_assistant_rounds < 1:
+        parser.error("--min-assistant-rounds 必须为正整数")
+    if getattr(args, "force", False) and (args.only_under_target or args.interrupted_only):
+        parser.error("队列过滤模式不可与 --force 同时使用")
     return args.func(args)
 
 

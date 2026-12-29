@@ -2221,17 +2221,28 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
     floor = effective_min_rounds(args.min_assistant_rounds)
     need_resume = sorted(
         [r for r in records if r["status"] == "NEED_RESUME"],
-        key=lambda r: (-r["assistant_rounds"], r["mtime"]),
+        key=lambda r: (-r["assistant_rounds"], -float(r.get("mtime") or 0.0)),
     )
-    interrupted = sorted(
-        [r for r in records if r["status"] == "INTERRUPTED_RESUMABLE"],
+    interrupted_clean = sorted(
+        [r for r in records if r["status"] == "INTERRUPTED_RESUMABLE" and r["missing_tool_count"] == 0],
         key=lambda r: (
             r["assistant_rounds"] >= floor,
-            r["missing_tool_count"],
+            -int(float(r.get("mtime") or 0.0) // 60),
             -r["assistant_rounds"] if r["assistant_rounds"] < floor else r["assistant_rounds"],
         ),
     )
-    candidates = need_resume + interrupted
+    interrupted_missing = sorted(
+        [r for r in records if r["status"] == "INTERRUPTED_RESUMABLE" and r["missing_tool_count"] > 0],
+        key=lambda r: (
+            r["assistant_rounds"] >= floor,
+            r["missing_tool_count"],
+            -int(float(r.get("mtime") or 0.0) // 60),
+            -r["assistant_rounds"] if r["assistant_rounds"] < floor else r["assistant_rounds"],
+        ),
+    )
+    interrupted = interrupted_clean + interrupted_missing
+    # 紧急优先级：无缺工具的最近中断单（站方不豁免且最易救活）> 干净短单 NEED_RESUME > 缺工具中断单
+    candidates = interrupted_clean + need_resume + interrupted_missing
     under_target_candidates = sum(r["assistant_rounds"] < floor for r in candidates)
     buffer_count = sum(
         r["status"] == "OK" and floor <= r["assistant_rounds"] < args.min_assistant_rounds

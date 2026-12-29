@@ -294,12 +294,12 @@ elif mode == "403":
         self.assertEqual(plan["free_slots"], 16)
         q = plan["dispatch_resume_queue"]
         self.assertEqual(len(q), 5)
-        # 顺序：先 NEED_RESUME 按轮数倒序(12 -> 8 -> 4)，再 INTERRUPTED 无缺工具 -> 有缺工具
+        # 顺序：先无缺工具 INTERRUPTED（站方不豁免，最紧急）-> NEED_RESUME 按轮数倒序(12 -> 8 -> 4) -> 缺工具 INTERRUPTED
         self.assertEqual([x["thread_id"] for x in q], [
+            t_intr0,
             "bbbb0001-0000-0000-0000-000000000000",
             "bbbb0002-0000-0000-0000-000000000000",
             "bbbb0000-0000-0000-0000-000000000000",
-            t_intr0,
             t_intr1,
         ])
         self.assertEqual(plan["allow_new_session_slots"], 11)

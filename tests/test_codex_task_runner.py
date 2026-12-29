@@ -602,6 +602,120 @@ class TestCodexTaskRunner(unittest.TestCase):
         brk = guard.load_breaker(str(self.home), 2)
         self.assertEqual((brk["state"], brk["recommended_max_concurrency"]), ("COOLDOWN_429", 1))
 
+    def test_switch_account_bind_to_preserves_primary_sessions_on_key_rotation(self) -> None:
+        """同账号换新 Key 时，switch-account --bind-to primary 必须绑回原主号目录，不建空目录，且能直接扫描并回补原主号中断单。"""
+        self._write_clean_relay_config("TEST_ACCT_KEY")
+        tid = "eeee0002-0000-4000-8000-555555555555"
+        write_jsonl(self.sessions / f"rollout-{tid}.jsonl", make_interrupted_session(tid, str(self.proj), 8), age_sec=600)
+        env_key1 = {"TEST_ACCT_KEY": "primary_key_v1_val"}
+        env_key2 = {"TEST_ACCT_KEY": "primary_key_v2_rotated_val"}
+
+        self.assertEqual(run_runner(self.home, "accounts", "--bind-primary", "--json", extra_env=env_key1).returncode, 0)
+        r_rebind = run_runner(self.home, "switch-account", "--bind-to", "primary", "--json", extra_env=env_key2)
+        self.assertEqual(r_rebind.returncode, 0, r_rebind.stdout + r_rebind.stderr)
+        dre = json.loads(r_rebind.stdout)
+        self.assertTrue(dre["ok"])
+        self.assertTrue(dre["rebound"])
+        self.assertFalse(dre["account"]["isolated"])
+        self.assertEqual(pathlib.Path(dre["account"]["effective_home"]).resolve(), self.home.resolve())
+        self.assertEqual(dre["killed_processes"], 0)
+
+        # 用新 Key 跑 dry-run tick 必须直接看到原主号中断单（绝不空目录）
+        r_tick = run_runner(
+            self.home, "--max-concurrency", "2", "tick",
+            "--rescue-only", "--hours", "24", "--dry-run", "--json",
+            extra_env=env_key2,
+        )
+        self.assertEqual(r_tick.returncode, 0, r_tick.stdout + r_tick.stderr)
+        dt = json.loads(r_tick.stdout)
+        self.assertEqual(dt["resume_queue_available"], 1)
+        self.assertEqual(len(dt["dispatched_resumes"]), 1)
+
+        # 换回旧 Key 依然指向同一原主号目录
+        r_old = run_runner(self.home, "status", "--json", extra_env=env_key1)
+        self.assertEqual(r_old.returncode, 0, r_old.stdout + r_old.stderr)
+        self.assertEqual(pathlib.Path(json.loads(r_old.stdout)["account"]["effective_home"]).resolve(), self.home.resolve())
+
+    def test_new_worker_hard_slot_cap_and_concurrency_429_subtype(self) -> None:
+        """即使绕过 tick 直接拉起新任务 worker，硬槽位满时也必须拒绝启动 codex 且不扣尝试次数；并发 429 需透传具体子类型。"""
+        s1, _ = guard.acquire_concurrency_slot(str(self.home), 2, kind="new", label="held1")
+        s2, _ = guard.acquire_concurrency_slot(str(self.home), 2, kind="new", label="held2")
+        self.assertIsNotNone(s1)
+        self.assertIsNotNone(s2)
+        try:
+            mock_ok = self._create_mock_codex("ok")
+            wpath = self.home / "relay_guard" / "runner_workers" / "direct_blocked.json"
+            pfile = self.home / "relay_guard" / "runner_prompts" / "direct_blocked.txt"
+            wpath.parent.mkdir(parents=True, exist_ok=True)
+            pfile.parent.mkdir(parents=True, exist_ok=True)
+            pfile.write_text("implement and test module cleanly", encoding="utf-8")
+            wpath.write_text(json.dumps({"kind": "new", "id": "direct-1", "status": "starting", "attempts": 1}), encoding="utf-8")
+
+            r_blk = run_runner(
+                self.home, "--max-concurrency", "2", "_run-new-worker",
+                "--worker-file", str(wpath), "--prompt-file", str(pfile),
+                "--cwd", str(self.proj), "--codex-bin", str(mock_ok), "--delay", "0",
+            )
+            self.assertEqual(r_blk.returncode, 0, r_blk.stdout + r_blk.stderr)
+            rec = json.loads(wpath.read_text(encoding="utf-8"))
+            self.assertEqual((rec["status"], rec["exit_code"], rec["error_kind"], rec["attempts"]), ("failed", 6, "skipped_concurrency_cap", 0))
+        finally:
+            guard.release_concurrency_slot(s1)
+            guard.release_concurrency_slot(s2)
+
+        # 验证并发 429 子类型穿透到 breaker 与 resume worker
+        tid = "eeee0003-0000-4000-8000-555555555555"
+        write_jsonl(self.sessions / f"rollout-{tid}.jsonl", make_interrupted_session(tid, str(self.proj), 8), age_sec=600)
+        py_conc = pathlib.Path(self._tmp.name) / "mock_conc429.py"
+        py_conc.write_text("import sys; sys.stderr.write('HTTP 429 concurrency limit exceeded\\n'); sys.exit(1)\n", encoding="utf-8")
+        if os.name == "nt":
+            mock_conc = pathlib.Path(self._tmp.name) / "mock_conc429.cmd"
+            mock_conc.write_text(f'@echo off\r\n"{sys.executable}" "{py_conc}" %*\r\n', encoding="utf-8")
+        else:
+            mock_conc = pathlib.Path(self._tmp.name) / "mock_conc429.sh"
+            mock_conc.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_conc}" "$@"\n', encoding="utf-8")
+            mock_conc.chmod(0o755)
+
+        r = run_runner(
+            self.home, "--max-concurrency", "2", "tick",
+            "--rescue-only", "--hours", "24", "--max-resume-slots", "2",
+            "--stagger-sec", "0", "--jitter", "0", "--codex-bin", str(mock_conc), "--json",
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self._wait_workers_done(2, codex_home=self.home)
+        rworkers = [json.loads(p.read_text(encoding="utf-8")) for p in (self.home / "relay_guard" / "runner_workers").glob("resume_*.json")]
+        self.assertEqual(rworkers[0]["error_kind"], "rate_limit_429_concurrency")
+        self.assertEqual(guard.load_breaker(str(self.home), 2)["last_429_subtype"], "rate_limit_429_concurrency")
+
+    def test_watch_single_instance_and_env_file_reload(self) -> None:
+        """内置 watch 子命令：支持安全重载 --env-file（不泄露明文），且单实例锁防重复启动。"""
+        self._write_clean_relay_config("TEST_WATCH_KEY")
+        env_file = pathlib.Path(self._tmp.name) / "secret.env"
+        env_file.write_text('export TEST_WATCH_KEY="watch_secret_val_999"\n', encoding="utf-8")
+
+        r_w = run_runner(
+            self.home, "--max-concurrency", "2", "watch",
+            "--env-file", str(env_file), "--interval", "1", "--max-iterations", "1",
+            "--dry-run", "--json",
+        )
+        self.assertEqual(r_w.returncode, 0, r_w.stdout + r_w.stderr)
+        self.assertNotIn("watch_secret_val_999", r_w.stdout + r_w.stderr)
+        data = json.loads(r_w.stdout)
+        self.assertTrue(data["account"]["account_id"].startswith("acct_"))
+
+        # 模拟已有存活 watch 锁时，二次拉起必须返回 already_running=true 且退出 0
+        ok, _ = runner._acquire_watch_lock(str(self.home))
+        self.assertTrue(ok)
+        try:
+            r_dup = run_runner(
+                self.home, "--max-concurrency", "2", "watch",
+                "--interval", "1", "--max-iterations", "1", "--dry-run", "--json",
+            )
+            self.assertEqual(r_dup.returncode, 0, r_dup.stdout + r_dup.stderr)
+            self.assertTrue(json.loads(r_dup.stdout)["already_running"])
+        finally:
+            runner._release_watch_lock(str(self.home))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

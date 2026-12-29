@@ -308,6 +308,14 @@ def _is_isolated_account_home(home: pathlib.Path) -> bool:
         return False
 
 
+def resolve_shared_base_home(codex_home: str | pathlib.Path | None) -> pathlib.Path:
+    """Resolve the shared base CODEX_HOME root (maps isolated accounts/acct_* back to base_home)."""
+    p = resolve_codex_home(str(codex_home) if codex_home is not None else None).resolve()
+    if _is_isolated_account_home(p):
+        return p.parent.parent.parent
+    return p
+
+
 def account_registry_path(base_home: str | pathlib.Path | None) -> pathlib.Path:
     return resolve_codex_home(str(base_home) if base_home is not None else None) / "relay_guard" / "account_registry.json"
 
@@ -488,6 +496,115 @@ def list_registered_account_homes(base_home: str | pathlib.Path | None) -> list[
         item["is_active"] = (aid == active_id)
         out.append(item)
     return out
+
+
+def rebind_key_to_account(
+    base_codex_home: str | pathlib.Path | None,
+    target_selector: str,
+    env: dict[str, str] | None = None,
+    *,
+    label: str = "",
+    env_key_override: str | None = None,
+) -> dict[str, Any]:
+    """
+    Bind the current environment API key fingerprint to an EXISTING account directory (same-account key rotation).
+    - Keeps all existing sessions/relay_guard state in target_home untouched.
+    - Preserves previous key fingerprints pointing to target_home as aliases so switching back to either key works.
+    - Never persists or prints raw secret values.
+    """
+    env_map = env if env is not None else os.environ
+    base = resolve_shared_base_home(base_codex_home)
+    reg = load_account_registry(base)
+    accounts: dict[str, Any] = reg["accounts"]
+
+    sel = str(target_selector or "").strip()
+    if not sel:
+        raise ValueError("必须指定目标账号 (--bind-to)")
+
+    matched_id = ""
+    if sel in accounts:
+        matched_id = sel
+    else:
+        for aid, info in accounts.items():
+            if isinstance(info, dict) and str(info.get("label") or "").strip().lower() == sel.lower():
+                matched_id = aid
+                break
+        if not matched_id and sel.lower() == "primary" and reg.get("primary_account_id") in accounts:
+            matched_id = str(reg["primary_account_id"])
+    if not matched_id:
+        raise KeyError(f"未找到可绑定的已有账号: {sel}")
+
+    target_rec = accounts[matched_id]
+    target_home = pathlib.Path(str(target_rec["codex_home"])).resolve()
+    target_is_primary = bool(target_rec.get("is_primary", False)) or (target_home == base)
+    target_label = label.strip()[:48] if (label and label.strip()) else str(target_rec.get("label") or matched_id)
+
+    pinfo = _read_active_provider_details(base)
+    provider = pinfo["provider"]
+    base_url = pinfo["base_url"]
+    effective_env_key = (env_key_override or "").strip() or pinfo["env_key"]
+    if env_key_override and not _RE_VALID_ENV_NAME.fullmatch(effective_env_key):
+        raise ValueError(f"非法环境变量名: {effective_env_key}")
+
+    key_material = str(env_map.get(effective_env_key) or "").strip() if effective_env_key else ""
+    if not key_material and not effective_env_key and pinfo["inline_bearer"]:
+        key_material = pinfo["inline_bearer"]
+    if not key_material:
+        raise ValueError(f"当前环境变量缺少 {effective_env_key or 'API_KEY'}，无法绑定新密钥指纹")
+
+    acct_id = compute_account_id(provider, base_url, key_material)
+    key_material = ""
+
+    now = time.time()
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    prev_active = str(reg.get("active_account_id") or "")
+    prev_home = str(accounts.get(prev_active, {}).get("codex_home") or "") if prev_active in accounts else ""
+
+    # Preserve earlier key pointing to the same target_home as a non-conflicting alias
+    if matched_id != acct_id and matched_id in accounts:
+        old_lbl = str(accounts[matched_id].get("label") or "")
+        if old_lbl.lower() == target_label.lower():
+            accounts[matched_id]["label"] = f"{target_label}_prev_key"[:48]
+
+    existing_same = accounts.get(acct_id) if isinstance(accounts.get(acct_id), dict) else {}
+    accounts[acct_id] = {
+        "codex_home": str(target_home),
+        "label": target_label,
+        "is_primary": target_is_primary,
+        "provider": provider,
+        "env_key": effective_env_key,
+        "first_seen_at": float(existing_same.get("first_seen_at") or now),
+        "first_seen_str": str(existing_same.get("first_seen_str") or now_str),
+        "last_seen_at": now,
+        "last_seen_str": now_str,
+        "rebound_from": matched_id if matched_id != acct_id else "",
+    }
+    if target_is_primary:
+        reg["primary_account_id"] = acct_id
+    reg["active_account_id"] = acct_id
+    save_account_registry(base, reg)
+
+    synced: list[str] = []
+    if target_home != base:
+        synced = _sync_account_templates(base, target_home, env_key_override=env_key_override)
+
+    switched = bool(prev_active and prev_active != acct_id and prev_home and pathlib.Path(prev_home).resolve() != target_home)
+    return {
+        "effective_home": str(target_home),
+        "base_home": str(base),
+        "isolated": target_home != base,
+        "account_id": acct_id,
+        "label": target_label,
+        "switched": switched,
+        "created": False,
+        "rebound": True,
+        "rebound_target": matched_id,
+        "previous_account_id": prev_active if switched else "",
+        "previous_home": prev_home if switched else "",
+        "env_key": effective_env_key,
+        "synced_files": synced,
+        "reason": "rebound_to_existing",
+    }
 
 
 def resolve_effective_codex_home(
@@ -934,6 +1051,11 @@ def get_active_codex_processes() -> list[dict[str, Any]]:
         else:
             res = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True, timeout=6)
             raw_matches: list[dict[str, Any]] = []
+            parent_map: dict[int, int] = {}
+            codex_bin_re = re.compile(
+                r"(^|[/\\])codex(?:[-.](?:linux|darwin|win|x86_64|aarch64|arm64|exe|js|mjs|cjs)[A-Za-z0-9._-]*)?(\s|$)",
+                re.IGNORECASE,
+            )
             for line in (res.stdout or "").splitlines():
                 line = line.strip()
                 if not line:
@@ -942,14 +1064,28 @@ def get_active_codex_processes() -> list[dict[str, Any]]:
                 if len(parts) < 3:
                     continue
                 pid_s, ppid_s, cmd = parts
+                try:
+                    pid_i, ppid_i = int(pid_s), int(ppid_s)
+                except ValueError:
+                    continue
+                parent_map[pid_i] = ppid_i
                 if "codex_relay_guard.py" in cmd or "codex_task_runner.py" in cmd:
                     continue
-                if re.search(r"(^|[/\\])codex(\s|$)", cmd) and ("app-server" not in cmd or "exec" in cmd):
-                    raw_matches.append({"pid": int(pid_s), "ppid": int(ppid_s), "name": "codex", "cmdline": cmd})
-            # 过滤 npm/node 包装层与底层 Rust codex 二进制产生的父子双进程重复计数
+                if codex_bin_re.search(cmd) and ("app-server" not in cmd or "exec" in cmd):
+                    raw_matches.append({"pid": pid_i, "ppid": ppid_i, "name": "codex", "cmdline": cmd})
+            # 过滤 npm/node/sh 包装层与底层 Rust codex 二进制产生的祖先-子进程重复计数
             matched_pids = {m["pid"] for m in raw_matches}
             for m in raw_matches:
-                if m["ppid"] in matched_pids:
+                anc = m["ppid"]
+                seen_anc: set[int] = set()
+                has_matched_ancestor = False
+                while anc > 1 and anc not in seen_anc:
+                    if anc in matched_pids:
+                        has_matched_ancestor = True
+                        break
+                    seen_anc.add(anc)
+                    anc = parent_map.get(anc, 0)
+                if has_matched_ancestor:
                     continue
                 procs.append({"pid": m["pid"], "name": m["name"], "cmdline": m["cmdline"]})
     except Exception:
@@ -1059,21 +1195,226 @@ def count_active_resume_locks(codex_home: str | None) -> int:
     return len(active_resume_threads(codex_home))
 
 
-def occupied_slots(procs: list[dict[str, Any]], reserved: set[str]) -> int:
-    """Count one live child per matching reservation and every other process."""
+def active_resume_threads_all_accounts(codex_home: str | None) -> set[str]:
+    """Collect active resume locks across base_home and all registered sibling accounts."""
+    base = resolve_shared_base_home(codex_home)
+    seen_homes: set[pathlib.Path] = {base}
+    if codex_home:
+        seen_homes.add(resolve_codex_home(codex_home).resolve())
+    for rec in list_registered_account_homes(base):
+        h = rec.get("codex_home")
+        if h:
+            p = pathlib.Path(str(h)).resolve()
+            if p.is_dir():
+                seen_homes.add(p)
+    active: set[str] = set()
+    for h in seen_homes:
+        if (h / "relay_guard").is_dir():
+            active.update(active_resume_threads(str(h)))
+    return active
+
+
+def concurrency_slots_dir(codex_home: str | None) -> pathlib.Path:
+    d = resolve_guard_dir(str(resolve_shared_base_home(codex_home))) / "concurrency_slots"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _is_fresh_lock_file(path: pathlib.Path, grace_sec: float = 3.0) -> bool:
+    try:
+        return (time.time() - path.stat().st_mtime) < grace_sec
+    except OSError:
+        return False
+
+
+def _read_active_slot_file(sp: pathlib.Path) -> dict[str, Any] | None:
+    if not sp.exists():
+        return None
+    try:
+        raw = sp.read_text(encoding="utf-8")
+        if not raw.strip():
+            if _is_fresh_lock_file(sp):
+                return {"pid": 0, "codex_pid": 0, "boot_id": get_boot_id(), "pending_write": True}
+            sp.unlink(missing_ok=True)
+            return None
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            if _is_fresh_lock_file(sp):
+                return {"pid": 0, "codex_pid": 0, "boot_id": get_boot_id(), "pending_write": True}
+            sp.unlink(missing_ok=True)
+            return None
+        cur_boot = get_boot_id()
+        lock_boot = str(data.get("boot_id") or "")
+        if lock_boot and lock_boot != cur_boot:
+            sp.unlink(missing_ok=True)
+            return None
+        pid = int(data.get("pid") or 0)
+        cpid = int(data.get("codex_pid") or 0)
+        alive = False
+        for probe_pid in (pid, cpid):
+            if probe_pid <= 0:
+                continue
+            cmdline = get_pid_cmdline(probe_pid)
+            if cmdline is None:
+                continue
+            if cmdline and not any(k in cmdline.lower() for k in ("python", "codex", "pytest", "unittest", "cmd", "sh")):
+                continue
+            alive = True
+            break
+        if not alive:
+            if _is_fresh_lock_file(sp, grace_sec=1.5):
+                return data
+            sp.unlink(missing_ok=True)
+            return None
+        return data
+    except (PermissionError, ValueError):
+        if _is_fresh_lock_file(sp):
+            return {"pid": 0, "codex_pid": 0, "boot_id": get_boot_id(), "pending_write": True}
+        try:
+            sp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    except OSError:
+        return None
+
+
+def list_active_concurrency_slots(codex_home: str | None) -> list[dict[str, Any]]:
+    """Return live OS-atomic concurrency slot leases (cleaning dead/post-reboot stale slots)."""
+    sdir = resolve_shared_base_home(codex_home) / "relay_guard" / "concurrency_slots"
+    if not sdir.is_dir():
+        return []
+    active: list[dict[str, Any]] = []
+    for sp in sorted(sdir.glob("slot_*.lock")):
+        rec = _read_active_slot_file(sp)
+        if rec is not None:
+            active.append(rec)
+    return active
+
+
+def acquire_concurrency_slot(
+    codex_home: str | None,
+    limit: int,
+    *,
+    kind: str,
+    label: str = "",
+    thread_id: str = "",
+) -> tuple[pathlib.Path | None, str]:
+    """
+    OS-level atomic global concurrency slot gate (O_CREAT | O_EXCL across slot_0 .. slot_{limit-1}).
+    Guarantees simultaneous launchers cannot overshoot `limit` even under zero-delay races.
+    """
+    cap = max(1, int(limit or 1))
+    sdir = concurrency_slots_dir(codex_home)
+    # Count any active overflow slots (index >= cap from an earlier higher cap) once
+    overflow_live = 0
+    for sp in sorted(sdir.glob("slot_*.lock")):
+        m = re.fullmatch(r"slot_(\d+)\.lock", sp.name)
+        if m and int(m.group(1)) >= cap:
+            if _read_active_slot_file(sp) is not None:
+                overflow_live += 1
+    effective_cap = max(0, cap - overflow_live)
+    if effective_cap <= 0:
+        return None, f"全局硬并发槽位已满({overflow_live}/{cap})"
+
+    cur_boot = get_boot_id()
+    payload = json.dumps(
+        {
+            "pid": os.getpid(),
+            "codex_pid": 0,
+            "boot_id": cur_boot,
+            "kind": kind,
+            "label": str(label or "")[:80],
+            "thread_id": str(thread_id or "").lower(),
+            "acquired_at": time.time(),
+            "acquired_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+        },
+        ensure_ascii=False,
+    )
+    for idx in range(effective_cap):
+        sp = sdir / f"slot_{idx}.lock"
+        for _attempt in range(2):
+            try:
+                fd = os.open(str(sp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, payload.encode("utf-8"))
+                finally:
+                    os.close(fd)
+                if os.name != "nt":
+                    try:
+                        os.chmod(sp, 0o600)
+                    except OSError:
+                        pass
+                return sp, ""
+            except FileExistsError:
+                if _read_active_slot_file(sp) is not None:
+                    break
+                # Stale lock was purged by _read_active_slot_file; retry O_EXCL once
+                continue
+    return None, f"全局硬并发槽位已满({cap}/{cap})"
+
+
+def update_concurrency_slot_pid(slot_path: pathlib.Path | None, codex_pid: int) -> None:
+    if not slot_path or not slot_path.exists():
+        return
+    try:
+        data = json.loads(slot_path.read_text(encoding="utf-8"))
+        if int(data.get("pid") or 0) != os.getpid() or str(data.get("boot_id") or "") != get_boot_id():
+            return
+        data["codex_pid"] = int(codex_pid)
+        _atomic_write_json_safe(slot_path, data)
+    except Exception:
+        pass
+
+
+def release_concurrency_slot(slot_path: pathlib.Path | None) -> None:
+    if not slot_path:
+        return
+    try:
+        if slot_path.exists():
+            data = json.loads(slot_path.read_text(encoding="utf-8"))
+            if int(data.get("pid") or 0) == os.getpid() and str(data.get("boot_id") or "") == get_boot_id():
+                slot_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def occupied_slots(
+    procs: list[dict[str, Any]],
+    reserved: set[str],
+    slot_records: list[dict[str, Any]] | None = None,
+) -> int:
+    """Count every live codex process plus unmatched resume reservations and pre-spawn atomic slot leases."""
     waiting = set(reserved)
+    live_pids: set[int] = set()
+    live_resume_tids: set[str] = set()
     for proc in procs:
+        pid_i = int(proc.get("pid") or 0)
+        if pid_i > 0:
+            live_pids.add(pid_i)
         # Only the ID immediately after resume identifies its child. IDs in task
         # descriptions must never reduce the slot count.
         match = re.search(r"""(?:^|\s)["']?resume["']?\s+["']?([0-9a-f-]{36})(?=["'\s]|$)""",
                           proc.get("cmdline", ""), re.I)
         if match:
-            waiting.discard(match.group(1).lower())
-    return len(procs) + len(waiting)
+            rtid = match.group(1).lower()
+            live_resume_tids.add(rtid)
+            waiting.discard(rtid)
+
+    unmatched_slots = 0
+    for rec in (slot_records or []):
+        cpid = int(rec.get("codex_pid") or 0)
+        if cpid > 0 and cpid in live_pids:
+            continue
+        stid = str(rec.get("thread_id") or "").lower()
+        if stid and (stid in live_resume_tids or stid in waiting):
+            continue
+        unmatched_slots += 1
+    return len(procs) + len(waiting) + unmatched_slots
 
 
 def purge_stale_locks(codex_home: str | None) -> int:
-    """扫描 relay_guard/ 下全部锁文件，自动清理跨重启(boot_id不同)或已死PID的僵尸锁。"""
+    """扫描 relay_guard/ 下全部锁文件与并发槽位锁，自动清理跨重启(boot_id不同)或已死PID的僵尸锁。"""
     gdir = resolve_guard_dir(codex_home)
     removed = 0
     for lp in gdir.glob("lock_*.json"):
@@ -1089,6 +1430,11 @@ def purge_stale_locks(codex_home: str | None) -> int:
         except Exception:
             lp.unlink(missing_ok=True)
             removed += 1
+    sdir = resolve_shared_base_home(codex_home) / "relay_guard" / "concurrency_slots"
+    if sdir.is_dir():
+        for sp in sdir.glob("slot_*.lock"):
+            if _read_active_slot_file(sp) is None and not sp.exists():
+                removed += 1
     return removed
 
 
@@ -1164,12 +1510,23 @@ def save_breaker(codex_home: str | None, state: dict[str, Any]) -> None:
     tmp.replace(bp)
 
 
-def trip_429(codex_home: str | None, reason: str, base_max_concurrency: int = 20) -> dict[str, Any]:
+def trip_429(
+    codex_home: str | None,
+    reason: str,
+    base_max_concurrency: int = 20,
+    *,
+    subtype: str = "",
+) -> dict[str, Any]:
     st = load_breaker(codex_home, base_max_concurrency)
     if st["state"] == "HALT_403":
         return st
     c = int(st.get("consecutive_429") or 0) + 1
-    backoff = min(600, 60 * (2 ** (c - 1))) + random.randint(5, 15)
+    resolved_subtype = subtype or "rate_limit_429"
+    if resolved_subtype == "rate_limit_429_concurrency":
+        # Concurrency spikes recover much faster once dropped to 1-slot probe
+        backoff = min(180, 30 * (2 ** (c - 1))) + random.randint(3, 8)
+    else:
+        backoff = min(600, 60 * (2 ** (c - 1))) + random.randint(5, 15)
     cur_cap = int(st.get("recommended_max_concurrency") or base_max_concurrency)
     new_cap = max(1, cur_cap // 2)
     st.update(
@@ -1179,6 +1536,7 @@ def trip_429(codex_home: str | None, reason: str, base_max_concurrency: int = 20
             "cooldown_until": time.time() + backoff,
             "cooldown_until_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() + backoff)),
             "recommended_max_concurrency": new_cap,
+            "last_429_subtype": resolved_subtype,
             "last_reason": reason[:300],
         }
     )
@@ -1291,6 +1649,27 @@ def classify_tail_error(message: str) -> str:
     return "other"
 
 
+def classify_429_subtype(text: str) -> str:
+    """Return a fixed, secret-free 429 subtype (concurrency vs daily quota vs rpm vs generic)."""
+    if not text:
+        return "rate_limit_429"
+    if re.search(
+        r"(?:concurrency|concurrent|in[-_ ]?flight|active[_ -]?session|并发上限|并发超限|并发已满|并发限制|并发排队|同时运行)",
+        text,
+        re.IGNORECASE,
+    ):
+        return "rate_limit_429_concurrency"
+    if re.search(
+        r"(?:daily[_ -]?limit|quota[_ -]?exceeded|insufficient[_ ]?quota|每日额度|当日上限|额度用尽|额度已用尽|今日额度|已达当日)",
+        text,
+        re.IGNORECASE,
+    ):
+        return "rate_limit_429_daily_quota"
+    if re.search(r"(?:\brpm\b|\btpm\b|per[_ -]?minute|请求过于频繁)", text, re.IGNORECASE):
+        return "rate_limit_429_rpm"
+    return "rate_limit_429"
+
+
 def _classify_cli_failure(text: str) -> str:
     """Return a fixed, secret-free error label for non-zero Codex CLI exits."""
     if not text:
@@ -1298,7 +1677,7 @@ def _classify_cli_failure(text: str) -> str:
     if RE_403_401.search(text):
         return "auth_403_401"
     if RE_429.search(text):
-        return "rate_limit_429"
+        return classify_429_subtype(text)
     if RE_MISSING_ENV.search(text):
         return "missing_env"
     if RE_RELAY_SECRET_ERROR.search(text):
@@ -2693,8 +3072,10 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
     running_list = [r for r in records if r["status"] == "RUNNING"]
     reserved = active_resume_threads(args.codex_home)
+    reserved_all = active_resume_threads_all_accounts(args.codex_home)
+    slot_recs = list_active_concurrency_slots(args.codex_home)
     active_resume_slots = len(reserved)
-    active_slots = max(len(running_list), occupied_slots(active_procs, reserved))
+    active_slots = max(len(running_list), occupied_slots(active_procs, reserved_all, slot_recs))
     effective_cap = min(args.max_concurrency, int(brk.get("recommended_max_concurrency") or args.max_concurrency))
     if after_reboot:
         # 云端重启刚恢复时采用保守冷启动并发（默认最多先放 5 路错峰探路，避免瞬间齐发 20 路撞 429）
@@ -3315,18 +3696,25 @@ def cmd_resume(args: argparse.Namespace) -> int:
         if current_files != initial_files:
             print("SKIP: 排队期间会话已更新，放弃本次续跑。", file=sys.stderr)
             return 6
-        state = load_breaker(args.codex_home, args.max_concurrency)["state"]
+        brk_now = load_breaker(args.codex_home, args.max_concurrency)
+        state = brk_now["state"]
         if state in ("HALT_403", "COOLDOWN_429"):
             print(f"ABORT [{state}]: 等待期间熔断器已触发，本次未启动 Codex。", file=sys.stderr)
             return 8 if state == "HALT_403" else 7
         tid = before["thread_id"].lower()
         live_procs = get_active_codex_processes()
+        allowed = min(args.max_concurrency, int(brk_now.get("recommended_max_concurrency") or args.max_concurrency))
+        reserved_this = active_resume_threads(args.codex_home)
+        if tid not in reserved_this:
+            print("SKIP: 线程锁已失效，放弃本次续跑。", file=sys.stderr)
+            return 6
         if args.verified_only:
-            allowed = min(args.max_concurrency, int(load_breaker(args.codex_home, args.max_concurrency)
-                          .get("recommended_max_concurrency") or args.max_concurrency))
-            reserved = active_resume_threads(args.codex_home)
-            if (tid not in reserved or occupied_slots(live_procs, reserved) > allowed
-                    or (args.max_resume_slots > 0 and len(reserved) > args.max_resume_slots)):
+            reserved_all = active_resume_threads_all_accounts(args.codex_home)
+            slot_recs = list_active_concurrency_slots(args.codex_home)
+            if (
+                occupied_slots(live_procs, reserved_all, slot_recs) > allowed
+                or (args.max_resume_slots > 0 and len(reserved_this) > args.max_resume_slots)
+            ):
                 print("SKIP: 启动时已无并发余量。", file=sys.stderr)
                 return 6
         if any(tid in proc.get("cmdline", "").lower() for proc in live_procs):
@@ -3338,87 +3726,142 @@ def cmd_resume(args: argparse.Namespace) -> int:
         if hold or verdict != before["site_verdict"]:
             print("SKIP: 复核结果已变化，本轮未启动。", file=sys.stderr)
             return 10
-        if verdict == "interrupted":
-            # A failed or interrupted worker may already have applied external effects.
-            # Never retry the same approved snapshot automatically, including after reboot.
-            try:
-                path.with_suffix("." + revision + ".used").touch(mode=0o600, exist_ok=False)
-            except OSError:
-                print("SKIP: 该快照已尝试或无法安全登记。", file=sys.stderr)
-                return 10
-        cwd = args.cwd or before.get("cwd") or os.getcwd()
-        cmd = [codex_bin, "exec", "-C", cwd, "--skip-git-repo-check"]
-        if not args.no_full_access and not args.verified_only:
-            cmd.append("--dangerously-bypass-approvals-and-sandbox")
-        cmd.extend(["resume", before["thread_id"], args.prompt])
-
-        env = os.environ.copy()
-        if args.codex_home:
-            env["CODEX_HOME"] = str(resolve_codex_home(args.codex_home))
-
-        print(
-            f"[resume] 原地续跑 thread={before['thread_id']} "
-            f"(当前 用户={before['user_turns']}轮 助手={before['assistant_rounds']}轮, timeout={args.timeout}s)"
+        # 无论是否 --verified-only，启动 codex 前一律先过全局硬并发闸门（OS 原子槽位 + 存活进程数双校验）
+        slot_cap = allowed
+        if args.max_resume_slots > 0:
+            active_resume_slots_held = sum(
+                1 for s in list_active_concurrency_slots(args.codex_home) if s.get("kind") == "resume"
+            )
+            if active_resume_slots_held >= args.max_resume_slots:
+                print("SKIP: 启动时已达回补并行上限。", file=sys.stderr)
+                return 6
+        if len(live_procs) >= slot_cap:
+            print("SKIP: 启动时存活 codex 进程已达并发上限。", file=sys.stderr)
+            return 6
+        slot_path, slot_err = acquire_concurrency_slot(
+            args.codex_home,
+            slot_cap,
+            kind="resume",
+            label=_short_thread(tid),
+            thread_id=tid,
         )
+        if not slot_path:
+            print(f"SKIP: {slot_err}，本次未启动 Codex。", file=sys.stderr)
+            return 6
+        # Re-check external codex count after winning atomic slot to close any race with non-guard launches
+        live_after_slot = get_active_codex_processes()
+        if len(live_after_slot) >= slot_cap:
+            release_concurrency_slot(slot_path)
+            print("SKIP: 抢槽后复核存活 codex 进程已达并发上限。", file=sys.stderr)
+            return 6
         try:
-            proc = subprocess.run(cmd, env=env, timeout=args.timeout, capture_output=True, text=True)
-        except subprocess.TimeoutExpired:
-            print(f"\n[TIMEOUT] thread={before['thread_id']} 超过 {args.timeout}s 超时退出。", file=sys.stderr)
-            return 2
+            if verdict == "interrupted":
+                # A failed or interrupted worker may already have applied external effects.
+                # Never retry the same approved snapshot automatically, including after reboot.
+                try:
+                    path.with_suffix("." + revision + ".used").touch(mode=0o600, exist_ok=False)
+                except OSError:
+                    print("SKIP: 该快照已尝试或无法安全登记。", file=sys.stderr)
+                    return 10
+            cwd = args.cwd or before.get("cwd") or os.getcwd()
+            cmd = [codex_bin, "exec", "-C", cwd, "--skip-git-repo-check"]
+            if not args.no_full_access and not args.verified_only:
+                cmd.append("--dangerously-bypass-approvals-and-sandbox")
+            cmd.extend(["resume", before["thread_id"], args.prompt])
 
-        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-        # Relay output may contain credentials and task data. Never mirror it to cron logs.
-        if proc.returncode:
-            cli_err_kind = _classify_cli_failure(combined)
-            print(f"Codex 子进程退出码 {proc.returncode}（脱敏分类={cli_err_kind}），原始输出已隐藏。", file=sys.stderr)
+            env = os.environ.copy()
+            if args.codex_home:
+                env["CODEX_HOME"] = str(resolve_codex_home(args.codex_home))
 
-        if proc.returncode != 0:
-            if RE_403_401.search(combined):
-                st = trip_403(args.codex_home, f"thread={before['thread_id']} 触发 403/401")
-                print(f"\n[HALT_403] 检测到 403/401！已触发全局硬停机。状态={st}", file=sys.stderr)
-                return 8
-            if RE_429.search(combined):
-                st = trip_429(args.codex_home, f"thread={before['thread_id']} 触发 429", args.max_concurrency)
-                print(
-                    f"\n[COOLDOWN_429] 检测到 429 限流！冷却至 {st.get('cooldown_until_str')}，"
-                    f"建议并发自动降至 {st.get('recommended_max_concurrency')}。",
-                    file=sys.stderr,
-                )
-                return 7
-            if RE_MISSING_ENV.search(combined):
-                m_env = RE_MISSING_ENV.search(combined)
-                var_name = m_env.group(1) if m_env else "UNKNOWN"
-                print(
-                    f"\n[ENV_MISSING] codex 报错缺少环境变量 {var_name}，本次未连通中转站！请通过进程环境变量传入（勿写入 prompt/文件）。",
-                    file=sys.stderr,
-                )
-                return 9
-            if RE_RELAY_SECRET_ERROR.search(combined):
-                mark_unrecoverable(args.codex_home, before["thread_id"], "中转站密钥/认证头拦截，永久禁止续跑", kind="relay_secret")
-                print(f"\n[SECRET_TAINTED] thread={before['thread_id']} 被中转站密钥/认证头拦截，已永久封禁跳过。", file=sys.stderr)
-                return 3
-            if RE_CAPPED_100.search(combined):
-                mark_unrecoverable(args.codex_home, before["thread_id"], "已达中转站 100 次累计调用上限，永久封存跳过", kind="capped_100")
-                print(f"\n[CAPPED_100] thread={before['thread_id']} 已达中转站 100 次累计调用上限，已永久封存跳过。", file=sys.stderr)
-                return 0 if before["assistant_rounds"] >= effective_min_rounds(args.min_assistant_rounds) else 3
-            if RE_SUBAGENT_PARENT_REQUIRED.search(combined):
-                mark_unrecoverable(
-                    args.codex_home,
-                    before["thread_id"],
-                    "Codex multi-agent v2 子代理线程不可直接 resume（需先恢复父会话）",
-                    kind="subagent_parent_required",
-                )
-                print(
-                    f"\n[UNRECOVERABLE] thread={before['thread_id']} 为 multi-agent v2 子代理线程，Codex CLI 不支持直接 resume，已标记跳过。",
-                    file=sys.stderr,
-                )
-                return 3
-            if RE_UNRECOVERABLE_HISTORY.search(combined):
-                mark_unrecoverable(args.codex_home, before["thread_id"], "中转站拒收不闭合工具调用历史", kind="missing_tool_history")
-                print(f"\n[UNRECOVERABLE] thread={before['thread_id']} 工具历史断裂不可续跑，已加入黑名单跳过。", file=sys.stderr)
-                return 3
-        else:
-            record_success(args.codex_home, args.max_concurrency)
+            print(
+                f"[resume] 原地续跑 thread={before['thread_id']} "
+                f"(当前 用户={before['user_turns']}轮 助手={before['assistant_rounds']}轮, timeout={args.timeout}s)"
+            )
+            child = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            update_concurrency_slot_pid(slot_path, int(child.pid))
+            try:
+                stdout, stderr = child.communicate(timeout=args.timeout)
+                rc = int(child.returncode)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                try:
+                    child.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.communicate()
+                print(f"\n[TIMEOUT] thread={before['thread_id']} 超过 {args.timeout}s 超时退出。", file=sys.stderr)
+                return 2
+
+            proc = subprocess.CompletedProcess(cmd, rc, stdout, stderr)
+            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            # Relay output may contain credentials and task data. Never mirror it to cron logs.
+            if proc.returncode:
+                cli_err_kind = _classify_cli_failure(combined)
+                print(f"Codex 子进程退出码 {proc.returncode}（脱敏分类={cli_err_kind}），原始输出已隐藏。", file=sys.stderr)
+
+            if proc.returncode != 0:
+                if RE_403_401.search(combined):
+                    st = trip_403(args.codex_home, f"thread={before['thread_id']} 触发 403/401")
+                    print(f"\n[HALT_403] 检测到 403/401！已触发全局硬停机。状态={st}", file=sys.stderr)
+                    return 8
+                if RE_429.search(combined):
+                    sub_429 = classify_429_subtype(combined)
+                    st = trip_429(
+                        args.codex_home,
+                        f"thread={before['thread_id']} 触发 {sub_429}",
+                        args.max_concurrency,
+                        subtype=sub_429,
+                    )
+                    print(
+                        f"\n[COOLDOWN_429] 检测到 {sub_429}！冷却至 {st.get('cooldown_until_str')}，"
+                        f"建议并发自动降至 {st.get('recommended_max_concurrency')}。",
+                        file=sys.stderr,
+                    )
+                    return 7
+                if RE_MISSING_ENV.search(combined):
+                    m_env = RE_MISSING_ENV.search(combined)
+                    var_name = m_env.group(1) if m_env else "UNKNOWN"
+                    print(
+                        f"\n[ENV_MISSING] codex 报错缺少环境变量 {var_name}，本次未连通中转站！请通过进程环境变量传入（勿写入 prompt/文件）。",
+                        file=sys.stderr,
+                    )
+                    return 9
+                if RE_RELAY_SECRET_ERROR.search(combined):
+                    mark_unrecoverable(args.codex_home, before["thread_id"], "中转站密钥/认证头拦截，永久禁止续跑", kind="relay_secret")
+                    print(f"\n[SECRET_TAINTED] thread={before['thread_id']} 被中转站密钥/认证头拦截，已永久封禁跳过。", file=sys.stderr)
+                    return 3
+                if RE_CAPPED_100.search(combined):
+                    mark_unrecoverable(args.codex_home, before["thread_id"], "已达中转站 100 次累计调用上限，永久封存跳过", kind="capped_100")
+                    print(f"\n[CAPPED_100] thread={before['thread_id']} 已达中转站 100 次累计调用上限，已永久封存跳过。", file=sys.stderr)
+                    return 0 if before["assistant_rounds"] >= effective_min_rounds(args.min_assistant_rounds) else 3
+                if RE_SUBAGENT_PARENT_REQUIRED.search(combined):
+                    mark_unrecoverable(
+                        args.codex_home,
+                        before["thread_id"],
+                        "Codex multi-agent v2 子代理线程不可直接 resume（需先恢复父会话）",
+                        kind="subagent_parent_required",
+                    )
+                    print(
+                        f"\n[UNRECOVERABLE] thread={before['thread_id']} 为 multi-agent v2 子代理线程，Codex CLI 不支持直接 resume，已标记跳过。",
+                        file=sys.stderr,
+                    )
+                    return 3
+                if RE_UNRECOVERABLE_HISTORY.search(combined):
+                    mark_unrecoverable(args.codex_home, before["thread_id"], "中转站拒收不闭合工具调用历史", kind="missing_tool_history")
+                    print(f"\n[UNRECOVERABLE] thread={before['thread_id']} 工具历史断裂不可续跑，已加入黑名单跳过。", file=sys.stderr)
+                    return 3
+            else:
+                record_success(args.codex_home, args.max_concurrency)
+        finally:
+            release_concurrency_slot(slot_path)
     finally:
         release_thread_lock(args.codex_home, before["thread_id"])
 

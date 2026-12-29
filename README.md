@@ -137,12 +137,14 @@ python scripts/codex_relay_guard.py --max-concurrency 20 breaker --reset
 python scripts/codex_relay_guard.py unrecoverable list --json
 python scripts/codex_relay_guard.py unrecoverable clear-retry-caps --json
 
-# 6. 统一新任务 & 回补调度器（彻底替代临时拼脚本，零 pkill，共享总并发与 429/403 熔断，换 Key 自动隔离账号）
+# 6. 统一新任务 & 回补调度器（彻底替代临时拼脚本，零 pkill，OS 原子硬并发槽位 + 429 分型熔断，换 Key 自动隔离或同账号改绑）
 python scripts/codex_task_runner.py validate --tasks templates/tasks.example.json --json
-python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" accounts --bind-primary --json      # 首次绑定原账号目录
-python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" switch-account --label acc2 --json  # 换新 Key 后一键隔离切号（零 pkill）
+python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" accounts --bind-primary --json                # 首次绑定原账号目录
+python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" switch-account --label acc2 --json            # 换新账号 Key 一键隔离切号（零 pkill）
+python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" switch-account --bind-to primary --json       # 同账号轮换/新建第二把 Key 时直接绑回原目录
 python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" --max-concurrency 22 tick --tasks tasks.json --max-resume-slots 4 --verified-only --json
-python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" pause --reason "switch_project"   # 只停新派发，绝不杀运行中的 codex
+python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" --max-concurrency 2 watch --tasks tasks.json --env-file ~/.codex_env --interval 60  # 单实例常驻巡检（重启可由定时任务无冲突拉起）
+python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" pause --reason "switch_project"               # 只停新派发，绝不杀运行中的 codex
 python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" status --tasks tasks.json --json
 
 # 7. 运行本地全量自动化自测（零外部网络、零额度消耗，含云端重启 PID 复用与统一调度器模拟）

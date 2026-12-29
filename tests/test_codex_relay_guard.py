@@ -1687,8 +1687,104 @@ print("slow ok")
         self.assertEqual(recovered["state"], "OPEN")
         self.assertEqual(recovered["recommended_max_concurrency"], 2)
 
-        for sample in ("HTTP 429 Too Many Requests", "quota exceeded", "每日额度已用尽", "已达并发上限"):
-            self.assertEqual(guard._classify_cli_failure(sample), "rate_limit_429", sample)
+        for sample, expected in (
+            ("HTTP 429 Too Many Requests", "rate_limit_429"),
+            ("quota exceeded", "rate_limit_429_daily_quota"),
+            ("每日额度已用尽", "rate_limit_429_daily_quota"),
+            ("已达并发上限", "rate_limit_429_concurrency"),
+            ("HTTP 429 concurrency limit exceeded", "rate_limit_429_concurrency"),
+            ("HTTP 429 RPM exceeded", "rate_limit_429_rpm"),
+        ):
+            self.assertEqual(guard._classify_cli_failure(sample), expected, sample)
+
+        # 并发 429 冷却更短（约 30~38s）并记录 last_429_subtype
+        guard.reset_breaker(str(self.home), 2)
+        st_conc = guard.trip_429(str(self.home), "conc", 2, subtype="rate_limit_429_concurrency")
+        self.assertEqual(st_conc["last_429_subtype"], "rate_limit_429_concurrency")
+        self.assertEqual(st_conc["recommended_max_concurrency"], 1)
+        self.assertLessEqual(st_conc["cooldown_until"] - time.time(), 45.0)
+
+    def test_multiprocess_hard_concurrency_slot_cap_blocks_overshoot_without_verified_only(self) -> None:
+        """真实多进程硬并发闸门：不加 --verified-only 时，4 路同时 resume 不同会话且 --max-concurrency 2，严格最多 2 路执行成功(0)，其余 2 路被原子槽位拦截(6)。"""
+        tids = [f"9f40000{i}-0000-4000-8000-111111111111" for i in range(1, 5)]
+        for tid in tids:
+            rows = make_0180_session(tid, str(self.workdir), 1, 8, unclosed=True)
+            rows.append({"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}})
+            write_jsonl(self.sessions / f"rollout-{tid}.jsonl", rows, age_sec=600)
+
+        trace_file = pathlib.Path(self._tmp.name) / "slot_trace.jsonl"
+        py_slow = pathlib.Path(self._tmp.name) / "mock_slot_cap.py"
+        py_slow.write_text(
+            f"""import json, os, pathlib, sys, time
+tid = ""
+for i, a in enumerate(sys.argv):
+    if a == "resume" and i + 1 < len(sys.argv):
+        tid = sys.argv[i + 1]
+        break
+tf = pathlib.Path({str(trace_file)!r})
+with tf.open("a", encoding="utf-8") as f:
+    f.write(json.dumps({{"ev": "enter", "pid": os.getpid(), "t": time.time(), "tid": tid}}) + "\\n")
+time.sleep(4.0)
+with tf.open("a", encoding="utf-8") as f:
+    f.write(json.dumps({{"ev": "exit", "pid": os.getpid(), "t": time.time(), "tid": tid}}) + "\\n")
+p = pathlib.Path({str(self.sessions)!r}) / f"rollout-{{tid}}.jsonl"
+if p.exists():
+    extra = [
+        {{"type": "turn_context", "payload": {{"turn": 2}}}},
+        {{"type": "event_msg", "payload": {{"type": "task_started"}}}},
+    ] + [
+        item
+        for i in range(8)
+        for item in (
+            {{"type": "token_usage_record", "payload": {{"total_tokens": 5000 + i}}}},
+            {{"type": "response_item", "payload": {{"type": "custom_tool_call", "call_id": f"sc_{{i}}"}}}},
+            {{"type": "response_item", "payload": {{"type": "custom_tool_call_output", "call_id": f"sc_{{i}}"}}}},
+        )
+    ] + [
+        {{"type": "response_item", "payload": {{"type": "message", "role": "assistant", "content": "done"}}}},
+        {{"type": "event_msg", "payload": {{"type": "task_complete"}}}},
+    ]
+    with p.open("a", encoding="utf-8") as f:
+        for r in extra:
+            f.write(json.dumps(r) + "\\n")
+print("ok")
+""",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            mock_bin = pathlib.Path(self._tmp.name) / "mock_slot_cap.cmd"
+            mock_bin.write_text(f'@echo off\r\n"{sys.executable}" "{py_slow}" %*\r\n', encoding="utf-8")
+        else:
+            mock_bin = pathlib.Path(self._tmp.name) / "mock_slot_cap.sh"
+            mock_bin.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_slow}" "$@"\n', encoding="utf-8")
+            mock_bin.chmod(0o755)
+
+        def invoke_one(tid: str) -> int:
+            r = run_cli(
+                self.home,
+                "--max-concurrency", "2",
+                "resume", tid,
+                "--max-resume-slots", "0",
+                "--codex-bin", str(mock_bin),
+                "--jitter", "0",
+                "--prompt", "continue",
+            )
+            return r.returncode
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            rcs = list(ex.map(invoke_one, tids))
+
+        self.assertEqual(rcs.count(0), 2, f"应精确放行 2 路，rcs={rcs}")
+        self.assertEqual(rcs.count(6), 2, f"其余 2 路必须被硬并发闸门拦截(6)，rcs={rcs}")
+        # 严格校验任意时刻同时运行的子进程峰值绝不超过 2
+        events = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        events.sort(key=lambda e: (e["t"], 0 if e["ev"] == "exit" else 1))
+        cur, peak = 0, 0
+        for ev in events:
+            cur += 1 if ev["ev"] == "enter" else -1
+            peak = max(peak, cur)
+        self.assertLessEqual(peak, 2, f"峰值同时运行进程数超限: peak={peak}")
+        self.assertEqual(guard.list_active_concurrency_slots(str(self.home)), [])
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ import pathlib
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -211,6 +212,8 @@ def _read_tick_lock(codex_home: str | None) -> dict[str, Any] | None:
     data = _read_json(lp)
     if not data:
         if lp.exists():
+            if guard._is_fresh_lock_file(lp):
+                return {"pid": 0, "boot_id": guard.get_boot_id(), "pending_write": True}
             lp.unlink(missing_ok=True)
         return None
     cur_boot = guard.get_boot_id()
@@ -561,9 +564,10 @@ def cmd_accounts(args: argparse.Namespace) -> int:
 
 
 def cmd_switch_account(args: argparse.Namespace) -> int:
-    """One-command safe account switch: detects new key fingerprint, isolates CODEX_HOME, pauses old without killing."""
+    """One-command safe account switch or same-account key rebind: isolates new accounts or rebinds rotated keys, zero pkill."""
     base_home = guard.resolve_codex_home(args.codex_home).resolve()
     env_key_override = (args.env_key or "").strip() or None
+    bind_to = (getattr(args, "bind_to", "") or "").strip()
     if env_key_override:
         if not guard._RE_VALID_ENV_NAME.fullmatch(env_key_override):
             out = {"ok": False, "error": "invalid_env_key_name", "env_key": env_key_override}
@@ -581,13 +585,33 @@ def cmd_switch_account(args: argparse.Namespace) -> int:
             return 9
 
     try:
-        _, eff_home, acct = _resolve_runner_account(
-            args,
-            auto_create=True,
-            force_new_if_unregistered_and_nonempty=True,
-            label=args.label or "",
-            env_key_override=env_key_override,
-        )
+        if bind_to:
+            acct = guard.rebind_key_to_account(
+                str(base_home),
+                bind_to,
+                os.environ,
+                label=args.label or "",
+                env_key_override=env_key_override,
+            )
+            eff_home = str(acct["effective_home"])
+            prev_home = str(acct.get("previous_home") or "")
+            if acct.get("switched") and prev_home and pathlib.Path(prev_home).is_dir():
+                prev_ctrl = load_control(prev_home)
+                if not prev_ctrl["paused"]:
+                    save_control(
+                        prev_home,
+                        paused=True,
+                        reason=f"switched_to_{acct.get('account_id') or 'rebound_account'}",
+                        auto_paused_on_switch=True,
+                    )
+        else:
+            _, eff_home, acct = _resolve_runner_account(
+                args,
+                auto_create=True,
+                force_new_if_unregistered_and_nonempty=True,
+                label=args.label or "",
+                env_key_override=env_key_override,
+            )
     except (KeyError, ValueError) as exc:
         out = {"ok": False, "error": "switch_failed", "detail": str(exc)}
         print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"ERROR: {exc}")
@@ -602,6 +626,7 @@ def cmd_switch_account(args: argparse.Namespace) -> int:
     live_procs = guard.get_active_codex_processes()
     payload = {
         "ok": bool(doc["ok"]),
+        "rebound": bool(acct.get("rebound", False)),
         "account": _account_summary(acct),
         "live_codex_procs": len(live_procs),
         "killed_processes": 0,
@@ -615,8 +640,9 @@ def cmd_switch_account(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
+        mode_tag = "rebind" if payload["rebound"] else "switch-account"
         print(
-            f"[switch-account] account={acct['account_id']} ({acct['label']}) | isolated={acct['isolated']} | "
+            f"[{mode_tag}] account={acct['account_id']} ({acct['label']}) | isolated={acct['isolated']} | "
             f"created={acct['created']} | switched={acct['switched']} | live_codex={len(live_procs)} (未杀任何进程) | "
             f"doctor_ok={doc['ok']} warnings={doc['warning_count']} | home={eff_home}"
         )
@@ -644,23 +670,29 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     sib_workers = _collect_sibling_workers(base_home, eff_home)
     active_procs = guard.get_active_codex_processes()
-    extra = _count_live_uncounted_workers(workers + sib_workers, active_procs, reserved)
-    occupied = guard.occupied_slots(active_procs, reserved) + extra
+    reserved_all = guard.active_resume_threads_all_accounts(str(base_home))
+    slot_recs = guard.list_active_concurrency_slots(str(base_home))
+    extra = _count_live_uncounted_workers(workers + sib_workers, active_procs, reserved_all)
+    occupied = max(guard.occupied_slots(active_procs, reserved_all, slot_recs), len(slot_recs)) + extra
 
     by_status: dict[str, int] = {}
     new_workers = []
+    resume_workers = []
     for w in workers:
         st = str(w.get("status") or "unknown")
         by_status[st] = by_status.get(st, 0) + 1
+        item_view = {
+            "id": w.get("id", ""),
+            "status": st,
+            "exit_code": w.get("exit_code"),
+            "error_kind": w.get("error_kind", ""),
+            "started_str": w.get("started_str", ""),
+            "finished_str": w.get("finished_str", ""),
+        }
         if w.get("kind") == "new":
-            new_workers.append({
-                "id": w.get("id", ""),
-                "status": st,
-                "exit_code": w.get("exit_code"),
-                "error_kind": w.get("error_kind", ""),
-                "started_str": w.get("started_str", ""),
-                "finished_str": w.get("finished_str", ""),
-            })
+            new_workers.append(item_view)
+        elif w.get("kind") == "resume":
+            resume_workers.append(item_view)
 
     manifest_summary = None
     if args.tasks:
@@ -684,10 +716,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         "breaker": brk,
         "live_codex_procs": len(active_procs),
         "active_resume_locks": len(reserved),
+        "active_resume_locks_all_accounts": len(reserved_all),
+        "active_global_slots": len(slot_recs),
         "occupied_total_slots": occupied,
         "worker_counts": by_status,
         "manifest": manifest_summary,
         "recent_new_workers": sorted(new_workers, key=lambda x: x.get("started_str") or "", reverse=True)[:20],
+        "recent_resume_workers": sorted(resume_workers, key=lambda x: x.get("started_str") or "", reverse=True)[:10],
     }
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -793,8 +828,10 @@ def cmd_tick(args: argparse.Namespace) -> int:
 
         active_procs = guard.get_active_codex_processes()
         reserved = guard.active_resume_threads(eff_home) if eff_exists else set()
-        extra_starting = _count_live_uncounted_workers(workers + sib_workers, active_procs, reserved)
-        occupied = max(plan["active_slots"], guard.occupied_slots(active_procs, reserved)) + extra_starting
+        reserved_all = guard.active_resume_threads_all_accounts(str(base_home))
+        slot_recs = guard.list_active_concurrency_slots(str(base_home))
+        extra_starting = _count_live_uncounted_workers(workers + sib_workers, active_procs, reserved_all)
+        occupied = max(plan["active_slots"], guard.occupied_slots(active_procs, reserved_all, slot_recs), len(slot_recs)) + extra_starting
         effective_cap = int(plan["effective_max_concurrency"])
         free_slots = max(0, effective_cap - occupied)
 
@@ -1024,6 +1061,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
         # Re-check global breaker after stagger delay so a 429/403 tripped by a sibling stops launch cleanly
         brk = guard.load_breaker(args.codex_home, args.max_concurrency)
         if brk["state"] in ("HALT_403", "COOLDOWN_429"):
+            rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
             rec.update(
                 status="failed",
                 exit_code=8 if brk["state"] == "HALT_403" else 7,
@@ -1034,41 +1072,78 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             _atomic_write_json(wpath, rec)
             return 0
 
-        prompt_text = pfile.read_text(encoding="utf-8")
-        cmd = [args.codex_bin, "exec", "-C", args.cwd, "--skip-git-repo-check"]
-        if not args.no_full_access:
-            cmd.append("--dangerously-bypass-approvals-and-sandbox")
-        cmd.append(prompt_text)
+        # Hard OS-atomic global concurrency gate right before spawning codex exec (prevents any overshoot)
+        allowed = min(args.max_concurrency, int(brk.get("recommended_max_concurrency") or args.max_concurrency))
+        live_now = guard.get_active_codex_processes()
+        if len(live_now) >= allowed:
+            rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
+            rec.update(
+                status="failed",
+                exit_code=6,
+                error_kind="skipped_concurrency_cap",
+                finished_at=time.time(),
+                finished_str=time.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+            _atomic_write_json(wpath, rec)
+            return 0
 
-        env = os.environ.copy()
-        if args.codex_home:
-            env["CODEX_HOME"] = str(guard.resolve_codex_home(args.codex_home))
-
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        slot_path, _ = guard.acquire_concurrency_slot(
+            args.codex_home,
+            allowed,
+            kind="new",
+            label=str(rec.get("id") or ""),
         )
-        rec["status"] = "running"
-        rec["codex_pid"] = int(proc.pid)
-        _atomic_write_json(wpath, rec)
+        if not slot_path:
+            rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
+            rec.update(
+                status="failed",
+                exit_code=6,
+                error_kind="skipped_concurrency_cap",
+                finished_at=time.time(),
+                finished_str=time.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+            _atomic_write_json(wpath, rec)
+            return 0
 
         try:
-            stdout, stderr = proc.communicate(timeout=args.timeout)
-            rc = int(proc.returncode)
-        except subprocess.TimeoutExpired:
-            # Never silently leave hung test mocks; only terminate if hard timeout exceeded
-            proc.terminate()
+            prompt_text = pfile.read_text(encoding="utf-8")
+            cmd = [args.codex_bin, "exec", "-C", args.cwd, "--skip-git-repo-check"]
+            if not args.no_full_access:
+                cmd.append("--dangerously-bypass-approvals-and-sandbox")
+            cmd.append(prompt_text)
+
+            env = os.environ.copy()
+            if args.codex_home:
+                env["CODEX_HOME"] = str(guard.resolve_codex_home(args.codex_home))
+
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            guard.update_concurrency_slot_pid(slot_path, int(proc.pid))
+            rec["status"] = "running"
+            rec["codex_pid"] = int(proc.pid)
+            _atomic_write_json(wpath, rec)
+
             try:
-                stdout, stderr = proc.communicate(timeout=10)
+                stdout, stderr = proc.communicate(timeout=args.timeout)
+                rc = int(proc.returncode)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                stdout, stderr = proc.communicate()
-            rc = 124
+                # Never silently leave hung test mocks; only terminate if hard timeout exceeded
+                proc.terminate()
+                try:
+                    stdout, stderr = proc.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    stdout, stderr = proc.communicate()
+                rc = 124
+        finally:
+            guard.release_concurrency_slot(slot_path)
 
         combined = f"{stdout or ''}\n{stderr or ''}"
         err_kind = "" if rc == 0 else ("timeout" if rc == 124 else guard._classify_cli_failure(combined))
@@ -1081,7 +1156,13 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                 guard.trip_403(args.codex_home, f"new_task={rec.get('id', '')} 触发 403/401")
                 rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
             elif guard.RE_429.search(combined):
-                guard.trip_429(args.codex_home, f"new_task={rec.get('id', '')} 触发 429", args.max_concurrency)
+                sub_429 = guard.classify_429_subtype(combined)
+                guard.trip_429(
+                    args.codex_home,
+                    f"new_task={rec.get('id', '')} 触发 {sub_429}",
+                    args.max_concurrency,
+                    subtype=sub_429,
+                )
                 rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
             rec["status"] = "failed"
         rec.update(
@@ -1138,20 +1219,160 @@ def cmd_run_resume_worker(args: argparse.Namespace) -> int:
         3: "unrecoverable",
         4: "not_found",
         5: "codex_not_found",
-        6: "skipped_busy",
+        6: "skipped_concurrency_cap",
         7: "rate_limit_429",
         8: "auth_403_401",
         9: "missing_env",
         10: "review_hold",
     }
+    err_kind = ""
+    if rc != 0:
+        err_kind = resume_err_map.get(rc, "cli_error")
+        if rc == 7:
+            brk_after = guard.load_breaker(args.codex_home, args.max_concurrency)
+            sub = str(brk_after.get("last_429_subtype") or "")
+            if sub.startswith("rate_limit_429"):
+                err_kind = sub
     rec.update(
         status="done" if rc == 0 else "failed",
         exit_code=rc,
-        error_kind="" if rc == 0 else resume_err_map.get(rc, "cli_error"),
+        error_kind=err_kind,
         finished_at=time.time(),
         finished_str=time.strftime("%Y-%m-%d %H:%M:%S"),
     )
     _atomic_write_json(wpath, rec)
+    return 0
+
+
+def _load_env_file_into_environ(path_str: str) -> int:
+    """Safely parse KEY=VALUE / export KEY=VALUE lines into os.environ without shell eval or printing values."""
+    p = pathlib.Path(path_str).expanduser()
+    if not p.is_file():
+        return 0
+    loaded = 0
+    for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not guard._RE_VALID_ENV_NAME.fullmatch(k):
+            continue
+        if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+            v = v[1:-1]
+        os.environ[k] = v
+        loaded += 1
+    return loaded
+
+
+def runner_watch_lock_path(codex_home: str | None) -> pathlib.Path:
+    return guard.resolve_guard_dir(codex_home) / "runner_watch.lock"
+
+
+def _read_watch_lock(codex_home: str | None) -> dict[str, Any] | None:
+    lp = runner_watch_lock_path(codex_home)
+    data = _read_json(lp)
+    if not data:
+        if lp.exists():
+            if guard._is_fresh_lock_file(lp):
+                return {"pid": 0, "boot_id": guard.get_boot_id(), "pending_write": True}
+            lp.unlink(missing_ok=True)
+        return None
+    if str(data.get("boot_id") or "") != guard.get_boot_id():
+        lp.unlink(missing_ok=True)
+        return None
+    pid = int(data.get("pid") or 0)
+    cmdline = guard.get_pid_cmdline(pid)
+    if cmdline is None:
+        lp.unlink(missing_ok=True)
+        return None
+    if cmdline and not any(k in cmdline.lower() for k in ("python", "codex", "pytest", "unittest")):
+        lp.unlink(missing_ok=True)
+        return None
+    return data
+
+
+def _acquire_watch_lock(codex_home: str | None) -> tuple[bool, dict[str, Any] | None]:
+    lp = runner_watch_lock_path(codex_home)
+    existing = _read_watch_lock(codex_home)
+    if existing:
+        return False, existing
+    payload = json.dumps(
+        {
+            "pid": os.getpid(),
+            "boot_id": guard.get_boot_id(),
+            "started_at": time.time(),
+            "started_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+        },
+        ensure_ascii=False,
+    )
+    try:
+        fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            os.write(fd, payload.encode("utf-8"))
+        finally:
+            os.close(fd)
+        return True, None
+    except FileExistsError:
+        return False, _read_watch_lock(codex_home)
+
+
+def _release_watch_lock(codex_home: str | None) -> None:
+    lp = runner_watch_lock_path(codex_home)
+    data = _read_json(lp)
+    if not data:
+        return
+    if int(data.get("pid") or 0) == os.getpid() and str(data.get("boot_id") or "") == guard.get_boot_id():
+        lp.unlink(missing_ok=True)
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    """Single-instance continuous scheduler loop (safe for cron reboot-watchdog + per-tick env-file reload, zero pkill)."""
+    base_home = guard.resolve_codex_home(args.codex_home).resolve()
+    acquired, existing = _acquire_watch_lock(str(base_home))
+    if not acquired:
+        out = {
+            "already_running": True,
+            "pid": int(existing.get("pid") or 0) if existing else 0,
+            "started_str": str(existing.get("started_str") or "") if existing else "",
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"[watch] 已有单实例常驻进程在运行 (PID={out['pid']})，安全跳过。")
+        return 0
+
+    stop_flag = [False]
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        stop_flag[0] = True
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig_obj = getattr(signal, sig_name, None)
+        if sig_obj is not None:
+            try:
+                signal.signal(sig_obj, _on_sig)
+            except (ValueError, OSError):
+                pass
+
+    interval = max(1.0, float(args.interval))
+    max_iters = max(0, int(args.max_iterations))
+    iteration = 0
+    try:
+        while not stop_flag[0]:
+            iteration += 1
+            if args.env_file:
+                _load_env_file_into_environ(args.env_file)
+            cmd_tick(args)
+            if max_iters > 0 and iteration >= max_iters:
+                break
+            deadline = time.time() + interval
+            while not stop_flag[0] and time.time() < deadline:
+                time.sleep(min(0.5, max(0.05, deadline - time.time())))
+    finally:
+        _release_watch_lock(str(base_home))
     return 0
 
 
@@ -1170,8 +1391,9 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--json", action="store_true", help="输出结构化 JSON")
     pa.set_defaults(func=cmd_accounts)
 
-    psw = sub.add_parser("switch-account", help="一键安全切号：按当前密钥自动隔离新目录、暂停旧号派发（零 pkill）并体检配置")
+    psw = sub.add_parser("switch-account", help="一键安全切号或同账号换 Key 改绑：自动隔离新号或 --bind-to 绑回原目录（零 pkill）")
     psw.add_argument("--label", default="", help="可选：新账号可读标签（如 acc2 / backup）")
+    psw.add_argument("--bind-to", default="", help="可选：同账号换 Key 时直接绑回已有账号（如 primary / acct_xxx），不建空目录")
     psw.add_argument("--env-key", default="", help="可选：独立环境变量名（默认沿用 config.toml 中的 env_key）")
     psw.add_argument("--json", action="store_true", help="输出结构化 JSON")
     psw.set_defaults(func=cmd_switch_account)
@@ -1196,33 +1418,43 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--json", action="store_true", help="输出结构化 JSON")
     ps.set_defaults(func=cmd_status)
 
+    def _add_tick_flags(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--tasks", default=None, help="新任务清单 JSON 路径（省略或开启 --rescue-only 则不派新任务）")
+        parser.add_argument("--rescue-only", action="store_true", help="纯抢救模式：只跑回补，新任务槽位恒为 0")
+        parser.add_argument("--hours", type=float, default=24.0, help="回补扫描回溯小时数（默认 24）")
+        parser.add_argument("--max-resume-slots", type=int, default=4, help="回补最大并行槽位（默认 4）")
+        parser.add_argument("--max-new-slots", type=int, default=0, help="新任务最大并行槽位（0=用完剩余槽位）")
+        parser.add_argument("--max-launch-per-tick", type=int, default=0, help="单轮最多新拉起多少路（0=按空槽全部错峰拉起）")
+        parser.add_argument("--verified-only", action="store_true", help="日常安全锁：仅派发已通过 record-review 核实的中断单")
+        parser.add_argument("--interrupted-only", action="store_true", help="仅回补无缺工具的中断会话")
+        parser.add_argument("--only-under-target", action="store_true", help="仅回补低于 15 轮的候选")
+        parser.add_argument("--min-user-turns", type=int, default=1)
+        parser.add_argument("--min-assistant-rounds", type=int, default=15)
+        parser.add_argument("--active-grace-sec", type=int, default=300)
+        parser.add_argument("--handoff-rounds", type=int, default=guard.DEFAULT_HANDOFF_ROUNDS)
+        parser.add_argument("--handoff-tokens", type=int, default=guard.DEFAULT_HANDOFF_TOKENS)
+        parser.add_argument("--skip-subagent", action="store_true")
+        parser.add_argument("--codex-bin", default=None, help="codex 可执行文件路径")
+        parser.add_argument("--timeout", type=int, default=1800, help="单任务总超时秒数（默认 1800s）")
+        parser.add_argument("--stagger-sec", type=float, default=2.5, help="同批多路启动间隔基数秒（默认 2.5s）")
+        parser.add_argument("--jitter", type=float, default=1.5, help="随机抖动秒数（默认 1.5s）")
+        parser.add_argument("--max-task-retries", type=int, default=2, help="单条新任务失败后最多自动重试次数（默认 2）")
+        parser.add_argument("--resume-prompt", default=DEFAULT_RESUME_PROMPT, help="回补续跑提示词")
+        parser.add_argument("--raw-prompt", action="store_true", help="不自动附加 25~35 轮软收口与安全合同尾部")
+        parser.add_argument("--no-full-access", action="store_true", help="不附加 --dangerously-bypass-approvals-and-sandbox")
+        parser.add_argument("--dry-run", action="store_true", help="只演练计算本轮派发队列，不真正启动任何进程")
+        parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
+
     pt = sub.add_parser("tick", help="执行一轮安全调度（回补优先，剩余槽位派发新任务，适合每 8~10 分钟巡检）")
-    pt.add_argument("--tasks", default=None, help="新任务清单 JSON 路径（省略或开启 --rescue-only 则不派新任务）")
-    pt.add_argument("--rescue-only", action="store_true", help="纯抢救模式：只跑回补，新任务槽位恒为 0")
-    pt.add_argument("--hours", type=float, default=24.0, help="回补扫描回溯小时数（默认 24）")
-    pt.add_argument("--max-resume-slots", type=int, default=4, help="回补最大并行槽位（默认 4）")
-    pt.add_argument("--max-new-slots", type=int, default=0, help="新任务最大并行槽位（0=用完剩余槽位）")
-    pt.add_argument("--max-launch-per-tick", type=int, default=0, help="单轮最多新拉起多少路（0=按空槽全部错峰拉起）")
-    pt.add_argument("--verified-only", action="store_true", help="日常安全锁：仅派发已通过 record-review 核实的中断单")
-    pt.add_argument("--interrupted-only", action="store_true", help="仅回补无缺工具的中断会话")
-    pt.add_argument("--only-under-target", action="store_true", help="仅回补低于 15 轮的候选")
-    pt.add_argument("--min-user-turns", type=int, default=1)
-    pt.add_argument("--min-assistant-rounds", type=int, default=15)
-    pt.add_argument("--active-grace-sec", type=int, default=300)
-    pt.add_argument("--handoff-rounds", type=int, default=guard.DEFAULT_HANDOFF_ROUNDS)
-    pt.add_argument("--handoff-tokens", type=int, default=guard.DEFAULT_HANDOFF_TOKENS)
-    pt.add_argument("--skip-subagent", action="store_true")
-    pt.add_argument("--codex-bin", default=None, help="codex 可执行文件路径")
-    pt.add_argument("--timeout", type=int, default=1800, help="单任务总超时秒数（默认 1800s）")
-    pt.add_argument("--stagger-sec", type=float, default=2.5, help="同批多路启动间隔基数秒（默认 2.5s）")
-    pt.add_argument("--jitter", type=float, default=1.5, help="随机抖动秒数（默认 1.5s）")
-    pt.add_argument("--max-task-retries", type=int, default=2, help="单条新任务失败后最多自动重试次数（默认 2）")
-    pt.add_argument("--resume-prompt", default=DEFAULT_RESUME_PROMPT, help="回补续跑提示词")
-    pt.add_argument("--raw-prompt", action="store_true", help="不自动附加 25~35 轮软收口与安全合同尾部")
-    pt.add_argument("--no-full-access", action="store_true", help="不附加 --dangerously-bypass-approvals-and-sandbox")
-    pt.add_argument("--dry-run", action="store_true", help="只演练计算本轮派发队列，不真正启动任何进程")
-    pt.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    _add_tick_flags(pt)
     pt.set_defaults(func=cmd_tick)
+
+    pw = sub.add_parser("watch", help="单实例常驻循环调度（支持 --env-file 每轮重载与重启防重复拉起，替代脆弱手写 while 循环）")
+    _add_tick_flags(pw)
+    pw.add_argument("--interval", type=float, default=60.0, help="巡检间隔秒数（默认 60s，空槽即补不空转）")
+    pw.add_argument("--env-file", default=None, help="可选：每轮安全重载的 KEY=VALUE 密钥文件路径（绝不打印）")
+    pw.add_argument("--max-iterations", type=int, default=0, help="可选：最多执行轮数（0=常驻无限运行）")
+    pw.set_defaults(func=cmd_watch)
 
     # Internal detached workers (invoked by tick)
     pnw = sub.add_parser("_run-new-worker", help=argparse.SUPPRESS)

@@ -16,6 +16,8 @@ codex_relay_guard.py
 from __future__ import annotations
 
 import argparse
+import hashlib
+import tempfile
 import json
 import os
 import pathlib
@@ -128,7 +130,7 @@ RE_RELAY_SECRET_ERROR = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 11
+CACHE_SCHEMA_VERSION = 12
 # 高于站方建议下限的目标只用于报告，不可把已完成的会话重新变为待回补。
 ASSISTANT_FLOOR = 15
 
@@ -755,6 +757,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     task_started = 0
     task_complete = 0
     call_ids: set[str] = set()
+    current_calls: set[str] = set()
     output_ids: set[str] = set()
     last_event_type = ""
     secret_hit_lines = 0
@@ -805,6 +808,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                 elif t == "event_msg":
                     if pt == "task_started":
                         task_started += 1
+                        current_calls.clear()
                         in_open_turn = True
                         in_tool_burst = False
                         turn_aborted_at_end = False
@@ -855,9 +859,10 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                             last_task_complete_clean = True
                             tail_error = ""
                             turn_aborted_at_end = False
-                            # 只要后续回合干净完成，此前被 turn_aborted 中止的早期工具调用(如 spawn_agent)已证明不阻塞会话
-                            call_ids.clear()
-                            output_ids.clear()
+                            # A later clean turn can supersede abandoned history, but not a
+                            # missing output in the very turn that just closed.
+                            call_ids.intersection_update(current_calls)
+                            output_ids.intersection_update(current_calls)
                             if p.get("last_agent_message"):
                                 last_meaningful_kind = "assistant_message"
                                 last_was_assistant_text = True
@@ -909,6 +914,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                     cid = p.get("call_id")
                     if pt in ("function_call", "custom_tool_call") and cid:
                         call_ids.add(str(cid))
+                        current_calls.add(str(cid))
                         if not in_tool_burst:
                             fallback_tool_rounds += 1
                             in_tool_burst = True
@@ -1217,6 +1223,7 @@ def inspect_rollout(
     return {
         "file": str(path),
         "file_size": file_size,
+        "mtime_ns": static_rec["mtime_ns"],
         "duplicate_files": 1,
         "is_subagent": is_subagent,
         "mtime": mtime,
@@ -1337,12 +1344,12 @@ def dedupe_records_by_thread(records: list[dict[str, Any]]) -> list[dict[str, An
         elif best.get("status") not in ("UNRECOVERABLE", "SUBAGENT_SKIP"):
             # Never add counts across copies. An older OK is useful evidence only if the
             # latest short copy actually closed. On equal mtimes, unresolved evidence wins.
-            def latest_key(x: dict[str, Any]) -> tuple[float, bool, bool]:
+            def latest_key(x: dict[str, Any]) -> tuple[int, bool, bool]:
                 needs_check = x["status"] in ("NEED_RESUME", "INTERRUPTED_RESUMABLE", "REVIEW_REQUIRED")
                 unresolved = needs_check and not (
                     x["status"] == "NEED_RESUME" and copy_end_kind(x) == "clean_finish"
                 )
-                return (x["mtime"], unresolved, needs_check)
+                return (x.get("mtime_ns", int(x["mtime"] * 1e9)), unresolved, needs_check)
 
             newest = max(grp, key=latest_key)
             passed = [x for x in grp if x["status"] == "OK"]
@@ -1473,6 +1480,7 @@ def inspect_thread_paths(
         for p in paths
     ]
     merged = dedupe_records_by_thread(recs)
+    apply_reviews(merged, recs, codex_home)
     return merged[0]
 
 
@@ -1505,6 +1513,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if cache_dirty[0]:
         save_scan_cache(args.codex_home, scan_cache)
     records = dedupe_records_by_thread(raw_records)
+    apply_reviews(records, raw_records, args.codex_home)
     if args.only_unqualified:
         records = [r for r in records if not r.get("qualified") and r.get("status") not in ("UNRECOVERABLE", "SUBAGENT_SKIP", "ZERO_ROUND_SKIP")]
     if args.skip_running:
@@ -1543,8 +1552,122 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+# Site verdicts supplied by an operator with an exact binding. The scanner never
+# obtains browser sessions, infers a verdict from counters, or matches on time.
+VERDICTS = ("pass", "excluded", "exempt", "pending", "fail", "interrupted")
+
+
+def review_path(home: str | None, tid: str) -> pathlib.Path:
+    if not ROLLOUT_ID.fullmatch(tid):
+        raise ValueError("必须使用完整线程号")
+    return resolve_guard_dir(home) / "reviews" / (tid.lower() + ".json")
+
+
+def revision_for(copies: list[dict[str, Any]]) -> str:
+    metadata = sorted((r["file"], r["file_size"], r["mtime_ns"]) for r in copies)
+    return hashlib.sha256(json.dumps(metadata).encode()).hexdigest()
+
+
+def _write_review(path: pathlib.Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf8") as stream:
+            json.dump(value, stream, sort_keys=True)
+        os.replace(tmp, path)
+    finally:
+        pathlib.Path(tmp).unlink(missing_ok=True)
+
+
+def _read_review(path: pathlib.Path, tid: str, revision: str) -> tuple[str, str]:
+    try:
+        row = json.loads(path.read_text(encoding="utf8"))
+        if (not isinstance(row, dict) or row.get("thread_id") != tid or row.get("verdict") not in VERDICTS
+                or type(row.get("unfinished")) is not bool or not isinstance(row.get("revision"), str)):
+            return "invalid", "invalid_review"
+        verdict = row["verdict"]
+        if verdict != "interrupted":
+            return verdict, "site_" + verdict
+        if row["revision"] != revision:
+            return verdict, "review_stale"
+        issued = row.get("reviewed_at")
+        if type(issued) is not int or not 0 <= time.time() - issued < 86400:
+            return verdict, "review_expired"
+        if not row["unfinished"]:
+            return verdict, "no_confirmed_work"
+        if path.with_suffix("." + revision + ".used").exists():
+            return verdict, "already_attempted"
+        return verdict, ""
+    except FileNotFoundError:
+        return "unknown", ""
+    except (OSError, ValueError):
+        return "invalid", "invalid_review"
+
+
+def apply_reviews(records: list[dict[str, Any]], raw: list[dict[str, Any]], home: str | None) -> None:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for item in raw:
+        tid = str(item.get("thread_id") or "").lower()
+        if tid:
+            groups.setdefault(tid, []).append(item)
+    for r in records:
+        tid = str(r.get("thread_id") or "").lower()
+        if not ROLLOUT_ID.fullmatch(tid):
+            r.update(site_verdict="unknown", review_hold="invalid_thread")
+            continue
+        revision = revision_for(groups[tid])
+        verdict, hold = _read_review(review_path(home, tid), tid, revision)
+        r.update(site_verdict=verdict, review_hold=hold, review_revision=revision)
+        if hold:
+            r["resumable"] = False
+            r["advice"] = f"复核限制 {hold}，不执行恢复。"
+
+
+def cmd_record_review(args: argparse.Namespace) -> int:
+    """Record an independently verified pairing. Never execute work here."""
+    tid = args.thread_id.strip().lower()
+    if not ROLLOUT_ID.fullmatch(tid) or (args.unfinished and args.verdict != "interrupted"):
+        print("需要完整线程号；仅明确中断可标记未完工。", file=sys.stderr)
+        return 4
+    home = args.codex_home
+    paths = find_all_by_thread_id(resolve_sessions_dir(home), tid)
+    if not paths:
+        return 4
+    rec = inspect_thread_paths(paths, codex_home=home)
+    if (str(rec.get("thread_id", "")).lower() != tid or rec.get("duplicate_files") != len(paths)
+            or not rec.get("review_revision")):
+        print("线程副本不一致或不可读，未记录。", file=sys.stderr)
+        return 4
+    if rec["running"]:
+        return 6
+    if rec["site_verdict"] in ("pass", "excluded", "exempt") and args.verdict != rec["site_verdict"]:
+        print("已确认的终态不能通过此命令重新开放。", file=sys.stderr)
+        return 10
+    if args.unfinished and (rec["status"] != "INTERRUPTED_RESUMABLE" or rec["missing_tool_count"]
+                            or rec["ended_on_429"] or rec["tail_error"] in ("auth", "cancelled", "missing_env")):
+        print("没有可安全继续的中断记录，未创建恢复许可。", file=sys.stderr)
+        return 10
+    locked, _ = acquire_thread_lock(home, tid)
+    if not locked:
+        return 6
+    try:
+        path = review_path(home, tid)
+        now, _ = _read_review(path, tid, rec["review_revision"])
+        if now != rec["site_verdict"]:
+            return 10
+        _write_review(path, {"thread_id": tid, "revision": rec["review_revision"],
+                             "verdict": args.verdict, "unfinished": args.unfinished,
+                             "reviewed_at": int(time.time())})
+    finally:
+        release_thread_lock(home, tid)
+    print("已在本地记录核对结果，未启动任何任务。")
+    return 0
+
+
 def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
     """Apply the same queue filters at planning time and immediately before resume."""
+    if record.get("review_hold"):
+        return record["review_hold"]
     if record["status"] == "REVIEW_REQUIRED":
         return record["tail_kind"]
     if not record.get("resumable") or not record.get("thread_id"):
@@ -1555,6 +1678,8 @@ def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
         return "missing_tool_output"
     if args.interrupted_only and record.get("ended_on_429"):
         return "check_rate_limit"
+    if args.verified_only and record["status"] == "INTERRUPTED_RESUMABLE" and record.get("site_verdict") != "interrupted":
+        return "no_verified_verdict"
     if args.only_under_target and rounds >= floor:
         return "at_or_above_floor"
     if args.interrupted_only:
@@ -1633,6 +1758,11 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         if any(old[k] != new[k] for k in old if k != "copies"):
             copy_changes.append({"thread": _short_thread(tid), "window": old, "merged": new})
 
+    apply_reviews(records, raw_records, args.codex_home)
+    verdict_counts: dict[str, int] = {}
+    for rec in records:
+        verdict = rec["site_verdict"]
+        verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
     running_list = [r for r in records if r["status"] == "RUNNING"]
     active_resume_slots = count_active_resume_locks(args.codex_home)
     active_slots = max(len(running_list), len(active_procs), active_resume_slots)
@@ -1686,7 +1816,8 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
                 "thread": _short_thread(tid), **_tail_evidence(r), "error": r["tail_error"],
                 "last_action": r["last_meaningful_kind"], "turn_has_output": r["turn_has_output"],
                 "usage_events": r["last_turn_usage_events"], "empty_failures": r["failed_empty_turns"],
-                "hold": reason,
+                "hold": reason, "site_verdict": r["site_verdict"],
+                "a": r["assistant_rounds"], "api": r["api_rounds"],
             })
         if not reason:
             dispatch_pool.append(r)
@@ -1753,6 +1884,8 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         "effective_min_assistant_rounds": floor,
         "buffer_only_count": buffer_count,
         "audit_only": args.audit_only,
+        "verified_only": args.verified_only,
+        "site_verdict_counts": verdict_counts,
         "interrupted_only": args.interrupted_only,
         "only_under_target": args.only_under_target,
         "review_counts": review_counts,
@@ -1789,7 +1922,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         keys = ("scanned_total_sessions", "outside_window_copies", "window_tail_counts",
                 "tail_counts", "closed_copy_count", "copy_conflict_counts",
                 "breakdown_by_status", "eligible_resume_count", "dispatch_batch_size",
-                "copy_changes", "tail_report")
+                "verified_only", "site_verdict_counts", "review_counts", "copy_changes", "tail_report")
         print(json.dumps({k: payload[k] for k in keys}, ensure_ascii=False, separators=(",", ":")))
     elif args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1868,6 +2001,8 @@ def cmd_check(args: argparse.Namespace) -> int:
             print("原因:", "; ".join(r["reasons"]))
         print("建议:", r["advice"])
 
+    if r.get("review_hold") and r["status"] in ("INTERRUPTED_RESUMABLE", "NEED_RESUME"):
+        return 10
     if r["status"] == "OK":
         return 0
     if r["status"] == "RUNNING":
@@ -1938,6 +2073,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if before["status"] == "RUNNING":
         print(f"ABORT [RUNNING]: thread_id={args.thread_id} 正在运行中（{before['running_reason']}），拒绝并发 resume！", file=sys.stderr)
         return 6
+    if before.get("review_hold") and before["status"] not in ("SECRET_TAINTED", "UNRECOVERABLE", "ZERO_ROUND_SKIP", "SUBAGENT_SKIP"):
+        print(f"SKIP [REVIEW]: {before['review_hold']}，禁止重复派发。", file=sys.stderr)
+        return 10
     if before["status"] == "OK" and not args.force:
         print(
             f"SKIP [OK]: thread_id={before['thread_id']} 本地检查已达标"
@@ -1991,9 +2129,36 @@ def cmd_resume(args: argparse.Namespace) -> int:
         if state in ("HALT_403", "COOLDOWN_429"):
             print(f"ABORT [{state}]: 等待期间熔断器已触发，本次未启动 Codex。", file=sys.stderr)
             return 8 if state == "HALT_403" else 7
+        tid = before["thread_id"].lower()
+        live_procs = get_active_codex_processes()
+        if args.verified_only:
+            allowed = min(args.max_concurrency, int(load_breaker(args.codex_home, args.max_concurrency)
+                          .get("recommended_max_concurrency") or args.max_concurrency))
+            reservations = count_active_resume_locks(args.codex_home)
+            if (len(live_procs) >= allowed or reservations > allowed
+                    or (args.max_resume_slots > 0 and reservations > args.max_resume_slots)):
+                print("SKIP: 启动时已无并发余量。", file=sys.stderr)
+                return 6
+        if any(tid in proc.get("cmdline", "").lower() for proc in live_procs):
+            print("SKIP: 排队期间线程已启动。", file=sys.stderr)
+            return 6
+        path = review_path(args.codex_home, tid)
+        revision = before["review_revision"]
+        verdict, hold = _read_review(path, tid, revision)
+        if hold or verdict != before["site_verdict"]:
+            print("SKIP: 复核结果已变化，本轮未启动。", file=sys.stderr)
+            return 10
+        if verdict == "interrupted":
+            # A failed or interrupted worker may already have applied external effects.
+            # Never retry the same approved snapshot automatically, including after reboot.
+            try:
+                path.with_suffix("." + revision + ".used").touch(mode=0o600, exist_ok=False)
+            except OSError:
+                print("SKIP: 该快照已尝试或无法安全登记。", file=sys.stderr)
+                return 10
         cwd = args.cwd or before.get("cwd") or os.getcwd()
         cmd = [codex_bin, "exec", "-C", cwd, "--skip-git-repo-check"]
-        if not args.no_full_access:
+        if not args.no_full_access and not args.verified_only:
             cmd.append("--dangerously-bypass-approvals-and-sandbox")
         cmd.extend(["resume", before["thread_id"], args.prompt])
 
@@ -2012,10 +2177,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
             return 2
 
         combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-        if proc.stdout:
-            sys.stdout.write(proc.stdout[-2000:])
-        if proc.stderr:
-            sys.stderr.write(proc.stderr[-2000:])
+        # Relay output may contain credentials and task data. Never mirror it to cron logs.
+        if proc.returncode:
+            print(f"Codex 子进程退出码 {proc.returncode}，原始输出已隐藏。", file=sys.stderr)
 
         if proc.returncode != 0:
             if RE_403_401.search(combined):
@@ -2091,6 +2255,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
 
 def add_resume_filters(parser: argparse.ArgumentParser, *, planning: bool) -> None:
+    parser.add_argument("--verified-only", action="store_true",
+                        help="仅允许已按完整线程号核实的未完工中断，同一快照最多尝试一次")
     parser.add_argument("--only-under-target", action="store_true",
                         help="仅放行本地轮数与 API 估计均低于有效下限的会话，其他候选转复核")
     parser.add_argument("--interrupted-only", action="store_true",
@@ -2135,6 +2301,12 @@ def build_parser() -> argparse.ArgumentParser:
     prec.add_argument("--json", action="store_true", help="输出结构化 JSON")
     prec.set_defaults(func=cmd_recover)
 
+    review = sub.add_parser("record-review", help="按完整线程号记录已核对的站方结论，不发起回补")
+    review.add_argument("thread_id")
+    review.add_argument("--verdict", choices=VERDICTS, required=True)
+    review.add_argument("--unfinished", action="store_true", help="原任务确有待办，且已核实中断及操作安全")
+    review.set_defaults(func=cmd_record_review)
+
     pc = sub.add_parser("check", help="检查单个 thread_id（0=合格 2=需回补 3=染毒/不可恢复 4=未找到 6=运行中）")
     pc.add_argument("thread_id", help="目标 Codex 会话的 thread_id")
     pc.add_argument("--json", action="store_true", help="输出结构化 JSON")
@@ -2149,6 +2321,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     pr = sub.add_parser("resume", help="原子锁 + 熔断校验 + 0.177.4 兼容原地回补")
     add_resume_filters(pr, planning=False)
+    pr.add_argument("--max-resume-slots", type=int, default=4,
+                    help="核实模式启动前再检查本机恢复锁上限（默认 4，0 仅受总并发限制）")
     pr.add_argument("thread_id", help="必须存在的旧会话 thread_id")
     pr.add_argument("--prompt", required=True, help="续跑的真实工程/测试/验收提示词")
     pr.add_argument("--cwd", default=None, help="工作目录（默认自动沿用原会话 cwd）")
@@ -2169,6 +2343,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.min_assistant_rounds < 1:
         parser.error("--min-assistant-rounds 必须为正整数")
+    if getattr(args, "verified_only", False):
+        args.interrupted_only = True
+        if args.max_concurrency < 1 or args.max_resume_slots < 0:
+            parser.error("总并发需大于 0，回补槽位上限不能为负")
     if getattr(args, "force", False) and (args.only_under_target or args.interrupted_only):
         parser.error("队列过滤模式不可与 --force 同时使用")
     return args.func(args)

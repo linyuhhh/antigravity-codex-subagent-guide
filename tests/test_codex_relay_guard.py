@@ -1102,6 +1102,142 @@ print("slow ok")
             self.assertEqual(res.returncode, 10, res.stdout + res.stderr)
         self.assertFalse(dump.exists())
 
+    def test_seven_cloud_shapes_require_evidence_even_above_floor(self) -> None:
+        shapes = [(2, 17, 0), (18, 23, 0), (18, 23, 0), (29, 33, 1),
+                  (47, 52, 1), (67, 67, 1), (19, 20, 2)]
+        for i, (rounds, api, missing) in enumerate(shapes):
+            tid = f"9100000{i}-0000-4000-8000-111111111111"
+            rows = make_0180_session(tid, str(self.workdir), 2, rounds, unclosed=True)
+            for _ in range(api - rounds):
+                rows.append({"type": "token_usage_record", "payload": {}})
+            if missing:
+                rows = [row for row in rows if not (
+                    row["payload"].get("type") == "custom_tool_call_output"
+                    and row["payload"].get("call_id") in {f"c_{rounds - j - 1}" for j in range(missing)}
+                )]
+            write_jsonl(self.sessions / f"rollout-{tid}.jsonl", rows)
+        r = run_cli(self.home, "plan", "--hours", "0", "--verified-only", "--audit-summary")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        self.assertEqual(d["eligible_resume_count"], 0)
+        self.assertEqual(d["review_counts"], {"missing_tool_output": 4, "no_verified_verdict": 3})
+        self.assertEqual(d["site_verdict_counts"], {"unknown": 7})
+        self.assertEqual(sum(row["missing"] for row in d["tail_report"]), 5)
+        self.assertEqual(d["dispatch_batch_size"], 0)
+        self.assertNotIn(tid, r.stdout)
+
+    def test_review_exact_match_protects_all_queues_and_direct_resume(self) -> None:
+        tids = [f"9200000{i}-0000-4000-8000-111111111111" for i in range(5)]
+        verdicts = ("pass", "pending", "exempt", "excluded", "fail")
+        for tid, verdict in zip(tids, verdicts):
+            write_jsonl(self.sessions / f"rollout-{tid}.jsonl",
+                        make_0180_session(tid, str(self.workdir), 2, 8, unclosed=True))
+            res = run_cli(self.home, "record-review", tid, "--verdict", verdict)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(run_cli(self.home, "record-review", tids[0][:12], "--verdict", "pass").returncode, 4)
+        self.assertEqual(run_cli(self.home, "record-review", tids[0], "--verdict", "interrupted",
+                                 "--unfinished").returncode, 10)
+        for action in ("plan", "recover"):
+            res = run_cli(self.home, action, "--hours", "0", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            p = json.loads(res.stdout)
+            self.assertEqual(p["dispatch_resume_queue"], [])
+            self.assertEqual(p["site_verdict_counts"], {v: 1 for v in verdicts})
+        for tid in tids:
+            res = run_cli(self.home, "resume", tid, "--prompt", "do not run", "--codex-bin", "must-not-run",
+                          "--force", "--jitter", "0")
+            self.assertEqual(res.returncode, 10, res.stdout + res.stderr)
+        r = json.loads(run_cli(self.home, "check", tids[0], "--json").stdout)
+        self.assertEqual(r["site_verdict"], "pass")
+        self.assertFalse(r["resumable"])
+
+    def test_confirmed_interruption_restores_same_thread_once(self) -> None:
+        tid = "93000000-0000-4000-8000-111111111111"
+        path = self.sessions / f"rollout-{tid}.jsonl"
+        write_jsonl(path, make_0180_session(tid, str(self.workdir), 2, 18, unclosed=True))
+        dump = self.workdir / "capture.json"
+        mock = self._create_mock_codex("ok", dump, path)
+        resume = ("resume", tid, "--verified-only", "--prompt", "finish pending tests",
+                  "--codex-bin", str(mock), "--jitter", "0")
+        def record(*args):
+            return run_cli(self.home, "record-review", tid, "--verdict", "interrupted", *args)
+        self.assertEqual(run_cli(self.home, *resume).returncode, 10)
+        self.assertEqual(record().returncode, 0)
+        self.assertEqual(run_cli(self.home, *resume).returncode, 10)
+        self.assertFalse(dump.exists())
+        self.assertEqual(record("--unfinished").returncode, 0)
+        plan = json.loads(run_cli(self.home, "plan", "--hours", "0", "--verified-only", "--json").stdout)
+        self.assertEqual([r["thread_id"] for r in plan["dispatch_resume_queue"]], [tid])
+        res = run_cli(self.home, *resume)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        client_args = json.loads(dump.read_text(encoding="utf8"))
+        self.assertEqual(client_args[client_args.index("resume") + 1], tid)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", client_args)
+        dump.unlink()
+        self.assertEqual(run_cli(self.home, *resume).returncode, 10)
+        self.assertFalse(dump.exists())
+
+    def test_review_rejects_changed_copies_corruption_and_repeated_attempt(self) -> None:
+        tid = "94000000-0000-4000-8000-111111111111"
+        path = self.sessions / f"rollout-{tid}.jsonl"
+        rows = make_0180_session(tid, str(self.workdir), 2, 8, unclosed=True)
+        write_jsonl(path, rows)
+        record = ("record-review", tid, "--verdict", "interrupted", "--unfinished")
+        self.assertEqual(run_cli(self.home, *record).returncode, 0)
+        extra = self.sessions / f"rollout-copy-{tid}.jsonl"
+        write_jsonl(extra, rows, age_sec=1800)
+        dump = self.workdir / "capture.json"
+        mock = self._create_mock_codex("unchanged", dump)
+        resume = ("resume", tid, "--verified-only", "--prompt", "review",
+                  "--codex-bin", str(mock), "--jitter", "0")
+        self.assertEqual(run_cli(self.home, *resume).returncode, 10)
+        self.assertFalse(dump.exists())
+        self.assertEqual(run_cli(self.home, *record).returncode, 0)
+        self.assertEqual(run_cli(self.home, *resume).returncode, 2)
+        self.assertTrue(dump.exists())
+        dump.unlink()
+        self.assertEqual(run_cli(self.home, *resume).returncode, 10)
+        guard.review_path(str(self.home), tid).write_text("not-json", encoding="utf8")
+        self.assertEqual(run_cli(self.home, *resume).returncode, 10)
+        self.assertFalse(dump.exists())
+
+    def test_review_expiry_and_prelaunch_capacity(self) -> None:
+        tid = "96000000-0000-4000-8000-111111111111"
+        other = "97000000-0000-4000-8000-111111111111"
+        write_jsonl(self.sessions / f"rollout-{tid}.jsonl",
+                    make_0180_session(tid, str(self.workdir), 2, 21, unclosed=True))
+        record = ("record-review", tid, "--verdict", "interrupted", "--unfinished")
+        self.assertEqual(run_cli(self.home, *record).returncode, 0)
+        path = guard.review_path(str(self.home), tid)
+        receipt = json.loads(path.read_text(encoding="utf8"))
+        receipt["reviewed_at"] -= 86401
+        path.write_text(json.dumps(receipt), encoding="utf8")
+        args = ("resume", tid, "--verified-only", "--max-resume-slots", "1",
+                "--codex-bin", "must-not-run", "--prompt", "review", "--jitter", "0")
+        res = run_cli(self.home, *args)
+        self.assertEqual(res.returncode, 10, res.stderr)
+        self.assertIn("review_expired", res.stderr)
+        self.assertEqual(run_cli(self.home, *record).returncode, 0)
+        self.assertTrue(guard.acquire_thread_lock(str(self.home), other)[0])
+        try:
+            res = run_cli(self.home, *args)
+            self.assertEqual(res.returncode, 6, res.stderr)
+            self.assertFalse(list(path.parent.glob("*.used")))
+        finally:
+            guard.release_thread_lock(str(self.home), other)
+
+    def test_completion_does_not_erase_missing_current_tool_output(self) -> None:
+        tid = "95000000-0000-4000-8000-111111111111"
+        rows = make_0180_session(tid, str(self.workdir), 2, 20, unclosed=True, missing_tool=True)
+        rows.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "done"}})
+        write_jsonl(self.sessions / f"rollout-{tid}.jsonl", rows)
+        detail = json.loads(run_cli(self.home, "check", tid, "--json").stdout)
+        self.assertEqual((detail["missing_tool_count"], detail["tail_kind"]), (1, "missing_tool_output"))
+        self.assertEqual(run_cli(self.home, "record-review", tid, "--verdict", "interrupted",
+                                 "--unfinished").returncode, 10)
+        self.assertEqual(run_cli(self.home, "resume", tid, "--verified-only", "--prompt", "review",
+                                 "--codex-bin", "must-not-run").returncode, 10)
+
     def test_conservative_tool_burst_round_counting_matches_pirten(self) -> None:
         """实测回归：tur=15~17 但有效工具调用轮 bursts=12~13 时，站方实际判 12~13 轮未通过；脚本必须按 min(api_rounds, tool_bursts) 判 NEED_RESUME 不再漏补。"""
         t_12 = "50505050-1111-1111-1111-111111111111"

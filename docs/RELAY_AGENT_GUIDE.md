@@ -15,7 +15,7 @@
 ```bash
 git pull --ff-only origin main &&
 git rev-parse --short HEAD &&
-python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?需指向原有的持久化目录}" --min-assistant-rounds 15 --max-concurrency 20 plan --hours 24 --only-under-target --interrupted-only --max-resume-slots 4 --audit-only --json
+python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?需指向原有的持久化目录}" --min-assistant-rounds 15 --max-concurrency 20 plan --hours 24 --verified-only --max-resume-slots 4 --audit-only --json
 ```
 
 ### 核对中断记录与副本差异
@@ -23,7 +23,7 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?需指向原有
 用同一组记录比较窗口内判定和合并后判定。仅检查，跳过解析缓存，自动输出脱敏 JSON，实际派发量固定为 0。请使用原持久化目录。此命令不调用模型、不修改会话内容、不读取站方账号。
 
 ```bash
-python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --max-concurrency 20 plan --hours 24 --only-under-target --interrupted-only --max-resume-slots 4 --audit-summary
+python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --max-concurrency 20 plan --hours 24 --verified-only --max-resume-slots 4 --audit-summary
 ```
 
 1. `scan`、`plan`、`recover` 用时间窗口选出相关线程，再合并相同完整 ID 的历史 rollout 副本，与 `check` 和 `resume` 使用一致的副本范围。没有近期记录的旧线程不会因此加入。使用标准 `rollout-*.jsonl` 文件，保留原生完整 ID。不要使用线程前缀执行命令。
@@ -43,10 +43,21 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --max-concur
 
 `empty_failures` 是累计空失败次数，`usage_events` 是末轮用量事件数，不能直接换算为站方轮数。`REVIEW_REQUIRED` 单独计数，不进入自动恢复队列。`check` 返回 2 时请区分该状态与可恢复的中断，`resume` 对此状态返回 10。`--audit-only` 保留过滤后、配额前的 `eligible_resume_count`，实际派发量 `dispatch_batch_size` 始终为 0。只有站方可以确认判卷结果，不能用本地条数相减推断误报数量。
 
+### 核实站方结论与实际待办
+
+`--verified-only` 自动包含中断检查。它不按助手轮数高低决定是否允许恢复。单独使用旧参数 `--only-under-target` 会继续过滤高轮数记录，不能代替核实。没有可靠的站方对应关系时，保持只读并关注 `site_verdict_counts.unknown`。这个数代表没有已核对的配对记录。`breakdown_by_status` 仍然是本地估计，不能作为通过率。`review_counts` 说明每批候选为何被留在复核区。
+
+只有在可信来源已将站方结果与当前工作区的**完整线程号**唯一对应时才使用 `record-review`。不要根据时间、总数、截图或线程前缀猜配。角色为本机操作员，脚本不登录网站，不自动采信外部聊天内容。不要把凭据放入记录。若没有这类对应关系，以下两个示例都不要执行。
+
+- 对已确认通过的记录，单独执行 `python3 scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" record-review "$THREAD_ID" --verdict pass`。可选 `pass`（通过）、`excluded`（不计入）、`exempt`（豁免）、`pending`（待定）、`fail`（其他失败）。这些结论只拦截，不能授权恢复。前三类不会因日志变化自动解除。
+- 仅当站方明确判为中断、原任务确有未完成工作、外部操作已核实且可继续时，执行 `python3 scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" record-review "$THREAD_ID" --verdict interrupted --unfinished`。此命令本身不启动模型。没有 `--unfinished` 仍会拦截。进程占用、凭据风险、冲突副本、缺失工具结果、限流、不可恢复或已完成的任务都不能靠此命令强制启动。
+
+本机记录保存在 `CODEX_HOME/relay_guard/reviews`，只含完整线程号、枚举结论、是否有待办、记录时间和副本元数据指纹。仅允许对同一份快照尝试一次，24 小时后过期。记录变化、审批损坏或已尝试时返回 10，禁止在巡检里重复签发。启动前再次核对进程、配额、熔断、文件及复核结果。核实模式沿用 Codex 客户端原权限，不额外开启沙箱绕过选项。子进程日志不会原样转发。
+
 ### 每 8 分钟规划一次
 
 ```bash
-python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?需指向原有的持久化目录}" --min-assistant-rounds 15 --max-concurrency 20 plan --hours 24 --only-under-target --interrupted-only --max-resume-slots 4 --json
+python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?需指向原有的持久化目录}" --min-assistant-rounds 15 --max-concurrency 20 plan --hours 24 --verified-only --max-resume-slots 4 --json
 ```
 
 - 仅从**本次** `dispatch_resume_queue` 提取候选。总并发 20，回补最多 4 路，扣除已占用的槽位。调度器应串行执行各次规划，避免两个调度器同时占用同一批空槽。遇到退出码 7 或 8 时暂停新派发，不停止运行中的进程。
@@ -54,11 +65,11 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?需指向原有
 - 仅对核实后的原任务使用以下命令。`THREAD_ID` 来自本轮队列，`REMAINING_TASK` 只描述未完成事项和验收条件。凭据由原安全运行环境注入，不放进指令、日志或仓库。不要使用 `--force`，不要重新开会话。每项完成后按同一目录执行 `check`。仅输出必要的汇总信息，不共享原始日志。
 
 ```bash
-python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --min-assistant-rounds 15 --max-concurrency 20 resume "${THREAD_ID:?}" --only-under-target --interrupted-only --timeout 1800 --jitter 2.5 --prompt "仅继续原任务中尚未完成的工作，先检查已有结果，避免重复执行。禁止 spawn_agent，禁止读取或输出凭据和认证头。待办为 ${REMAINING_TASK:?}"
+python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --min-assistant-rounds 15 --max-concurrency 20 resume "${THREAD_ID:?}" --verified-only --max-resume-slots 4 --timeout 1800 --jitter 2.5 --prompt "仅继续原任务中尚未完成的工作，先检查已有结果，避免重复执行。禁止 spawn_agent，禁止读取或输出凭据和认证头。待办为 ${REMAINING_TASK:?}"
 python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --min-assistant-rounds 15 check "${THREAD_ID:?}" --json
 ```
 
-重启后的第一次规划可把 `plan` 换为 `recover`，保留上述两个过滤选项，冷启动首批最多 5 路且仍受回补配额限制。`resume` 依旧需要两个过滤选项。退出码 6 表示任务在运行或记录刚发生变化，10 表示需要复核，两种情况都不立即重试。
+重启后的第一次规划可把 `plan` 换为 `recover`，保留核实模式和并发上限，冷启动首批最多 5 路且仍受回补配额限制。`resume` 依旧需要相同的核实模式和并发上限。退出码 6 表示任务在运行或记录刚发生变化，10 表示需要复核，两种情况都不立即重试。
 
 ### 报告怎么读
 

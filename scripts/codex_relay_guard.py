@@ -139,7 +139,7 @@ CACHE_SCHEMA_VERSION = 14
 ASSISTANT_FLOOR = 15
 DEFAULT_HANDOFF_ROUNDS = 78
 DEFAULT_HANDOFF_TOKENS = 180000
-REVIEWABLE_INTERRUPTED_TAIL_KINDS = ("completion_error", "error_event", "copy_conflict", "incomplete_reply", "open_turn")
+REVIEWABLE_INTERRUPTED_TAIL_KINDS = ("completion_error", "error_event", "copy_conflict", "incomplete_reply", "open_turn", "open_after_message")
 
 
 def _parse_toml_minimal(text: str) -> dict[str, Any]:
@@ -1755,8 +1755,17 @@ def inspect_rollout(
         tail_kind = "open_after_message" if last_meaningful_kind == "assistant_message" else "open_turn"
     elif incomplete_tail:
         tail_kind = "incomplete_reply"
+    # 未达 15 轮下限（本地与 API 估算均 < 15）且无缺工具时，站方不可能已判合格，
+    # open_after_message 属于明确可恢复的中途断流，自动归入 INTERRUPTED_RESUMABLE 优先回补；
+    # 已达 15 轮以上的 open_after_message 仍保持 REVIEW_REQUIRED，防误重跑已合格会话。
+    under_floor_open_msg = (
+        tail_kind == "open_after_message"
+        and assistant_rounds < min_assistant_rounds
+        and (api_rounds == 0 or api_rounds < min_assistant_rounds)
+    )
     needs_review = (
-        tail_kind in ("empty_failed_attempt", "open_after_message")
+        tail_kind == "empty_failed_attempt"
+        or (tail_kind == "open_after_message" and not under_floor_open_msg)
         or (tail_kind in ("completion_error", "error_event")
             and (tail_error in ("auth", "missing_env", "cancelled", "other")
                  or (terminal_event == "turn_aborted" and tail_error not in ("stream", "timeout"))))

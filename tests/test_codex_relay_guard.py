@@ -1636,6 +1636,24 @@ print("slow ok")
         clr = json.loads(run_cli(self.home, "unrecoverable", "clear-retry-caps", "--json").stdout)
         self.assertEqual(clr, {"cleared_count": 0, "remaining_count": 1})
 
+    def test_under_floor_open_after_message_is_auto_resumable_while_above_floor_stays_review(self) -> None:
+        """实测回归：未满 15 轮的 open_after_message 不可能已合格，必须自动归入 INTERRUPTED_RESUMABLE；>=15 轮的仍保持 REVIEW_REQUIRED。"""
+        tid_under_5 = "9f200001-0000-4000-8000-111111111111"
+        tid_under_10 = "9f200002-0000-4000-8000-111111111111"
+        tid_above_18 = "9f200003-0000-4000-8000-111111111111"
+        for tid, rounds in ((tid_under_5, 5), (tid_under_10, 10), (tid_above_18, 18)):
+            rows = make_0180_session(tid, str(self.workdir), 2, rounds, unclosed=True)
+            rows.append({"type": "event_msg", "payload": {"type": "agent_message", "message": "partial progress"}})
+            write_jsonl(self.sessions / f"rollout-{tid}.jsonl", rows)
+
+        plan = json.loads(run_cli(self.home, "--max-concurrency", "2", "plan", "--hours", "0", "--json").stdout)
+        self.assertEqual(plan["breakdown_by_status"], {"INTERRUPTED_RESUMABLE": 2, "REVIEW_REQUIRED": 1})
+        queued = {item["thread_id"] for item in plan["dispatch_resume_queue"]}
+        self.assertEqual(queued, {tid_under_5, tid_under_10})
+
+        chk_above = json.loads(run_cli(self.home, "check", tid_above_18, "--json").stdout)
+        self.assertEqual((chk_above["status"], chk_above["tail_kind"]), ("REVIEW_REQUIRED", "open_after_message"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

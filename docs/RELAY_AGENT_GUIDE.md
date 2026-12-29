@@ -50,7 +50,7 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --max-concur
 只有在可信来源已将站方结果与当前工作区的**完整线程号**唯一对应时才使用 `record-review`。不要根据时间、总数、截图或线程前缀猜配。角色为本机操作员，脚本不登录网站，不自动采信外部聊天内容。不要把凭据放入记录。若没有这类对应关系，以下两个示例都不要执行。
 
 - 对已确认通过的记录，单独执行 `python3 scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" record-review "$THREAD_ID" --verdict pass`。可选 `pass`（通过）、`excluded`（不计入）、`exempt`（豁免）、`pending`（待定）、`fail`（其他失败）。这些结论只拦截，不能授权恢复。前三类不会因日志变化自动解除。
-- 仅当站方明确判为中断、原任务确有未完成工作、外部操作已核实且可继续时，执行 `python3 scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" record-review "$THREAD_ID" --verdict interrupted --unfinished`。此命令本身不启动模型。没有 `--unfinished` 仍会拦截。进程占用、凭据风险、冲突副本、缺失工具结果、限流、不可恢复或已完成的任务都不能靠此命令强制启动。
+- 仅当站方明确判为中断、原任务确有未完成工作、外部操作已核实且可继续时，执行 `python3 scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" record-review "$THREAD_ID" --verdict interrupted --unfinished`。此命令本身不启动模型。没有 `--unfinished` 仍会拦截。除 `INTERRUPTED_RESUMABLE` 外，若某条 `REVIEW_REQUIRED` 会话存在明确末轮报错/副本中断证据（如 `completion_error(other)`、`copy_conflict`）且无缺失工具、非 429/auth/cancelled、未触及交接阈值，也允许在人工核实后通过本命令授权按当前快照恢复一次。进程占用、凭据风险、缺失工具结果、限流、不可恢复或已完成的任务都不能靠此命令强制启动。
 - **按 `response_id` 精确反查本地线程（当前站方现状与预留入口）**：实测核对显示，Codex rollout 日志的 `token_usage_record.payload` 中同时存有 `response_id` 与 `thread_id`，但 Pirten 当前的 `/quality` 判卷明细、`/usage` 页面及导出的 `usage_*.csv` 表头均**尚未展示** `response_id` 或 `thread_id`。若后续站方开放该字段，或你从可信来源/本地网关拿到了精确 `response_id`，可直接执行只读反查或精确绑定（严格校验 `token_usage_record.payload.response_id` 全等且只匹配唯一 36 位线程，拒绝前缀、消息文本伪造、多线程歧义与元信息不一致；未找到返回 `4`，歧义/不一致返回 `10`）：
   ```bash
   python3 scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" find-response "$RESPONSE_ID" --json
@@ -59,7 +59,7 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --max-concur
 
 本机记录保存在 `CODEX_HOME/relay_guard/reviews`，只含完整线程号、枚举结论、是否有待办、记录时间和副本元数据指纹。仅允许对同一份快照尝试一次，24 小时后过期。记录变化、审批损坏或已尝试时返回 10，禁止在巡检里重复签发。普通进程和已抢锁但尚未启动的恢复任务共同占用总配额，同一恢复进程与其锁只计算一次。启动前再次核对进程、配额、熔断、文件及复核结果。已使用的快照再次申请也返回 10。核实模式沿用 Codex 客户端原权限，不额外开启沙箱绕过选项。子进程日志不会原样转发。
 
-### 配置体检与 78~80 轮 / 180K Token 交接护栏（缓存 v13）
+### 配置体检、零盲区遮蔽中断审计与黑名单分类管理（缓存 v14）
 
 从源头减少长会话中途断流和撞 100 轮 / 250K 压缩墙，建议每次上线或改配置后先跑一次只读体检（绝不回显任何环境变量密钥值）：
 
@@ -69,6 +69,14 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" doctor --wor
 
 - 体检项涵盖：`wire_api = "responses"`、`supports_websockets = true`、`[features] responses_websockets_v2 = true`、顶层 `approvals_reviewer = "user"`、`env_key` 环境变量就绪状态、是否误开自动压缩，以及是否已安装包含 `HANDOFF.md` 规范的 `AGENTS.md`（可直接参考 [templates/AGENTS.pirten.md](../templates/AGENTS.pirten.md) 与 [templates/codex-config.example.toml](../templates/codex-config.example.toml)）。
 - 当某条会话 `api_rounds >= 78`（`--handoff-rounds`）或最新 `input_tokens >= 180000`（`--handoff-tokens`）时，`check` / `plan` 会标记 `handoff_recommended: true`，`plan` / `resume` / `record-review --unfinished` 会以 `handoff_recommended` 拦截继续硬续，避免直接撞死在 100 次上限或 250K 压缩墙上。
+- **零盲区中断审计**：`plan --audit-summary` / `plan --json` 新增 `secret_tainted_breakdown`（区分站方真实拒收 `relay_rejected` 与本地正则预警 `local_regex_only`）、`unrecoverable_breakdown`（区分软熔断 `retry_cap` 与硬阻断 `capped_100` / `context_wall` / `missing_tool_history` / `relay_secret`）以及 `masked_interrupted_report`，确保任何被遮蔽的 24 小时内中断会话都不会静默消失；同时精准解析 `turn_aborted.payload.reason = "interrupted"`。
+- **黑名单分类查看与软熔断清理**：
+  ```bash
+  # 脱敏查看全部 unrecoverable.json 条目与分类统计
+  python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" unrecoverable list --json
+  # 仅清理因旧版/瞬时异常触发的 retry_cap 软黑名单，严保 100 上限 / 密钥 / 工具断裂硬阻断
+  python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" unrecoverable clear-retry-caps --json
+  ```
 
 ### 每 8 分钟规划一次
 

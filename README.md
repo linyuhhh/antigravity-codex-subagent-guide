@@ -132,8 +132,10 @@ python scripts/codex_relay_guard.py record-review --response-id <response_id> --
 # 4. 原子锁 + 熔断校验 + 0.177.4 兼容原地续跑（杜绝误新开与并发撞流，内置 1800s 长超时与错峰抖动）
 python scripts/codex_relay_guard.py --max-concurrency 20 resume <thread_id> --timeout 1800 --jitter 2.5 --prompt "继续完成真实的测试与验证任务"
 
-# 5. 403/401 人工换 Key 排查完毕后解除全局硬停机
+# 5. 403/401 人工换 Key 排查完毕后解除全局硬停机；或按分类查看/清理软 retry_cap 黑名单
 python scripts/codex_relay_guard.py --max-concurrency 20 breaker --reset
+python scripts/codex_relay_guard.py unrecoverable list --json
+python scripts/codex_relay_guard.py unrecoverable clear-retry-caps --json
 
 # 6. 运行本地自动化自测（零外部网络、零额度消耗，含云端重启 PID 复用模拟）
 python -m unittest -v tests/test_codex_relay_guard.py

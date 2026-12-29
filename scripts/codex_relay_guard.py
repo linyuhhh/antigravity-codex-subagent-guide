@@ -105,7 +105,7 @@ SECRET_PATTERNS = [
     re.compile(r"\bssh-(?:rsa|ed25519|dss)[ \t]+AAAA[A-Za-z0-9+/=]{24,}"),
     re.compile(r"\b(?:https?|ftps?|sftp|wss?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[A-Za-z0-9._%+-]{1,64}:[^\s@'\"\\]{4,128}@", re.IGNORECASE),
     re.compile(
-        r"\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|secret[_-]?key|private[_-]?key|app[_-]?secret|bot[_-]?token|webhook[_-]?secret|db[_-]?pass(?:word)?|passwd|password)[ \t]*['\"]?[ \t]*[:=][ \t]*['\"]?(?!(?:None|null|true|false|undefined|self\.|this\.|os\.|env\.|process\.|config\.|cfg\.|args\.|params\.|req\.|res\.))[A-Za-z0-9._/+=-]{10,128}(?:['\"]|(?=$|[\s,;&}]))",
+        r"\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|secret[_-]?key|private[_-]?key|app[_-]?secret|bot[_-]?token|webhook[_-]?secret|db[_-]?pass(?:word)?|passwd|password)[ \t]*['\"]?[ \t]*[:=][ \t]*['\"]?(?!(?:None|null|true|false|undefined|self\.|this\.|os\.|env\.|process\.|config\.|cfg\.|args\.|params\.|req\.|res\.|(?-i:[a-z_][a-z0-9_]*\.[A-Za-z_][A-Za-z0-9_.]*(?:$|[\s,;&}]))|(?-i:[A-Z][A-Z0-9_]{3,}(?:['\"]|$|[\s,;&}]))))[A-Za-z0-9._/+=-]{10,128}(?:['\"]|(?=$|[\s,;&}]))",
         re.IGNORECASE,
     ),
     re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|shpat_[A-Za-z0-9]{16,}|SG\.[A-Za-z0-9._-]{20,})\b"),
@@ -130,11 +130,12 @@ RE_RELAY_SECRET_ERROR = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 13
+CACHE_SCHEMA_VERSION = 14
 # 高于站方建议下限的目标只用于报告，不可把已完成的会话重新变为待回补。
 ASSISTANT_FLOOR = 15
 DEFAULT_HANDOFF_ROUNDS = 78
 DEFAULT_HANDOFF_TOKENS = 180000
+REVIEWABLE_INTERRUPTED_TAIL_KINDS = ("completion_error", "error_event", "copy_conflict", "incomplete_reply", "open_turn")
 
 
 def _parse_toml_minimal(text: str) -> dict[str, Any]:
@@ -492,17 +493,44 @@ def load_unrecoverable(codex_home: str | None) -> dict[str, Any]:
         return {}
 
 
-def mark_unrecoverable(codex_home: str | None, thread_id: str, reason: str) -> None:
-    data = load_unrecoverable(codex_home)
-    data[thread_id] = {
-        "reason": reason[:300],
-        "marked_at": time.time(),
-        "marked_str": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
+def _infer_unrecoverable_kind(info: dict[str, Any] | None) -> str:
+    if not isinstance(info, dict):
+        return ""
+    kind = str(info.get("kind") or "").strip().lower()
+    if kind in ("retry_cap", "missing_tool_history", "capped_100", "relay_secret", "context_wall", "other"):
+        return kind
+    reason = str(info.get("reason") or "")
+    low = reason.lower()
+    if "无进展" in reason or "retry" in low:
+        return "retry_cap"
+    if "密钥" in reason or "认证头" in reason or "违规" in reason or "secret" in low:
+        return "relay_secret"
+    if "100" in reason or "上限" in reason or "capped" in low:
+        return "capped_100"
+    if "上下文压缩" in reason or "context" in low:
+        return "context_wall"
+    if "工具" in reason or "tool" in low:
+        return "missing_tool_history"
+    return "other"
+
+
+def save_unrecoverable(codex_home: str | None, data: dict[str, Any]) -> None:
     up = unrecoverable_path(codex_home)
     tmp = up.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(up)
+
+
+def mark_unrecoverable(codex_home: str | None, thread_id: str, reason: str, kind: str = "") -> None:
+    data = load_unrecoverable(codex_home)
+    resolved_kind = kind or _infer_unrecoverable_kind({"reason": reason})
+    data[thread_id] = {
+        "kind": resolved_kind,
+        "reason": reason[:300],
+        "marked_at": time.time(),
+        "marked_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    save_unrecoverable(codex_home, data)
 
 
 # ---------------- 原子锁（带 boot_id 防云端重启 PID 复用） ----------------
@@ -775,7 +803,11 @@ def classify_tail_error(message: str) -> str:
         return "cancelled"
     if re.search(r"timed?[_ ]?out|超时", message, re.I):
         return "timeout"
-    if re.search(r"disconnect|stream[_ ]?(?:closed|error|ended|interrupted)|connection reset|断流|连接中断", message, re.I):
+    if re.search(
+        r"disconnect|stream[_ ]?(?:closed|error|ended|interrupted)|connection (?:reset|closed|aborted)|unexpected eof|\beof\b|broken pipe|http\s*50[0234]|\b50[234]\b|bad gateway|service unavailable|gateway timeout|upstream|server[_ ]error|\binterrupted\b|断流|连接中断",
+        message,
+        re.I,
+    ):
         return "stream"
     return "other"
 
@@ -958,7 +990,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                             in_open_turn = False
                         turn_aborted_at_end = True
                         last_meaningful_kind = "aborted"
-                        err_hint = str(p.get("message") or p.get("error") or "")
+                        err_hint = str(p.get("message") or p.get("error") or p.get("reason") or "")
                         terminal_event = pt
                         tail_error = classify_tail_error(err_hint) or ("stream" if pt == "stream_error" else "other")
                         if RE_RELAY_SECRET_ERROR.search(err_hint):
@@ -1222,10 +1254,21 @@ def inspect_rollout(
     needs_review = (
         tail_kind in ("empty_failed_attempt", "open_after_message")
         or (tail_kind in ("completion_error", "error_event")
-            and (tail_error in ("auth", "missing_env", "cancelled", "other") or terminal_event == "turn_aborted"))
+            and (tail_error in ("auth", "missing_env", "cancelled", "other")
+                 or (terminal_event == "turn_aborted" and tail_error not in ("stream", "timeout"))))
     )
     interrupted = (unclosed or incomplete_tail) and not running and not needs_review
     unrec_info = unrecoverable_map.get(thread_id)
+    unrecoverable_kind = (
+        _infer_unrecoverable_kind(unrec_info)
+        if unrec_info
+        else "context_wall"
+        if context_wall_hit
+        else "capped_100"
+        if (capped_100 and assistant_rounds < min_assistant_rounds)
+        else ""
+    )
+    local_secret_warning = bool(secret_hit_lines > 0 and not relay_secret_rejected)
 
     reasons: list[str] = []
     if skip_subagent and is_subagent:
@@ -1335,8 +1378,14 @@ def inspect_rollout(
         "running": running,
         "running_reason": running_reason,
         "interrupted": interrupted,
+        "incomplete_tail": incomplete_tail,
         "missing_tool_count": missing_tool_count,
         "secret_hit_lines": secret_hit_lines,
+        "relay_secret_rejected": relay_secret_rejected,
+        "local_secret_warning": local_secret_warning,
+        "capped_100": capped_100,
+        "context_wall_hit": context_wall_hit,
+        "unrecoverable_kind": unrecoverable_kind,
         "last_event": last_event_type,
         "tail_kind": tail_kind,
         "tail_error": tail_error,
@@ -1411,12 +1460,18 @@ def dedupe_records_by_thread(records: list[dict[str, Any]]) -> list[dict[str, An
         unrec_copy = next((x for x in grp if x.get("status") == "UNRECOVERABLE"), None)
 
         if tainted_copy is not None:
+            any_relay_secret = any(bool(x.get("relay_secret_rejected")) for x in grp)
+            max_secret_hits = max(int(x.get("secret_hit_lines") or 0) for x in grp)
             best["status"] = "SECRET_TAINTED"
             best["qualified"] = False
             best["resumable"] = False
             best["reasons"] = list(tainted_copy.get("reasons") or ["任一历史副本命中密钥/认证头拦截"])
             best["advice"] = tainted_copy.get("advice", best.get("advice", ""))
-            best["secret_hit_lines"] = max(int(x.get("secret_hit_lines") or 0) for x in grp)
+            best["secret_hit_lines"] = max_secret_hits
+            best["relay_secret_rejected"] = any_relay_secret
+            best["local_secret_warning"] = bool(max_secret_hits > 0 and not any_relay_secret)
+            if any(bool(x.get("incomplete_tail")) for x in grp):
+                best["incomplete_tail"] = True
         elif running_copy is not None:
             best["status"] = "RUNNING"
             best["qualified"] = False
@@ -1431,6 +1486,9 @@ def dedupe_records_by_thread(records: list[dict[str, Any]]) -> list[dict[str, An
             best["resumable"] = False
             best["reasons"] = list(unrec_copy.get("reasons") or ["不可恢复会话"])
             best["advice"] = unrec_copy.get("advice", best.get("advice", ""))
+            best["unrecoverable_kind"] = unrec_copy.get("unrecoverable_kind") or best.get("unrecoverable_kind", "")
+            best["capped_100"] = any(bool(x.get("capped_100")) for x in grp)
+            best["context_wall_hit"] = any(bool(x.get("context_wall_hit")) for x in grp)
 
         elif best.get("status") not in ("UNRECOVERABLE", "SUBAGENT_SKIP"):
             # Never add counts across copies. An older OK is useful evidence only if the
@@ -1882,6 +1940,18 @@ def _read_review(path: pathlib.Path, tid: str, revision: str) -> tuple[str, str]
         return "invalid", "invalid_review"
 
 
+def _is_reviewable_interrupted(rec: dict[str, Any]) -> bool:
+    if rec.get("status") == "INTERRUPTED_RESUMABLE":
+        return True
+    return (
+        rec.get("status") == "REVIEW_REQUIRED"
+        and rec.get("tail_kind") in REVIEWABLE_INTERRUPTED_TAIL_KINDS
+        and not rec.get("relay_secret_rejected")
+        and not rec.get("capped_100")
+        and not rec.get("context_wall_hit")
+    )
+
+
 def apply_reviews(records: list[dict[str, Any]], raw: list[dict[str, Any]], home: str | None) -> None:
     groups: dict[str, list[dict[str, Any]]] = {}
     for item in raw:
@@ -1899,6 +1969,17 @@ def apply_reviews(records: list[dict[str, Any]], raw: list[dict[str, Any]], home
         if hold:
             r["resumable"] = False
             r["advice"] = f"复核限制 {hold}，不执行恢复。"
+        elif (
+            verdict == "interrupted"
+            and r.get("status") == "REVIEW_REQUIRED"
+            and _is_reviewable_interrupted(r)
+            and not r.get("missing_tool_count")
+            and not r.get("ended_on_429")
+            and r.get("tail_error") not in ("auth", "cancelled", "missing_env")
+            and not r.get("handoff_recommended")
+        ):
+            r["resumable"] = True
+            r["advice"] = "已人工核实站方中断且原任务未完工，允许按当前快照安全恢复一次。"
 
 
 def cmd_record_review(args: argparse.Namespace) -> int:
@@ -1948,7 +2029,7 @@ def cmd_record_review(args: argparse.Namespace) -> int:
     if rec["site_verdict"] in ("pass", "excluded", "exempt") and args.verdict != rec["site_verdict"]:
         print("已确认的终态不能通过此命令重新开放。", file=sys.stderr)
         return 10
-    if args.unfinished and (rec["status"] != "INTERRUPTED_RESUMABLE" or rec["missing_tool_count"]
+    if args.unfinished and (not _is_reviewable_interrupted(rec) or rec["missing_tool_count"]
                             or rec["ended_on_429"] or rec["tail_error"] in ("auth", "cancelled", "missing_env")
                             or rec.get("handoff_recommended")):
         print("没有可安全继续的中断记录（或已接近 100 轮/250K 墙，建议写 HANDOFF.md 开新会话），未创建恢复许可。", file=sys.stderr)
@@ -1988,7 +2069,13 @@ def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
     """Apply the same queue filters at planning time and immediately before resume."""
     if record.get("review_hold"):
         return record["review_hold"]
-    if record["status"] == "REVIEW_REQUIRED":
+    verified_review_ok = bool(
+        record.get("status") == "REVIEW_REQUIRED"
+        and record.get("site_verdict") == "interrupted"
+        and not record.get("review_hold")
+        and record.get("resumable")
+    )
+    if record["status"] == "REVIEW_REQUIRED" and not verified_review_ok:
         return record["tail_kind"]
     if not record.get("resumable") or not record.get("thread_id"):
         return "not_resumable"
@@ -2000,12 +2087,12 @@ def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
         return "missing_tool_output"
     if args.interrupted_only and record.get("ended_on_429"):
         return "check_rate_limit"
-    if args.verified_only and record["status"] == "INTERRUPTED_RESUMABLE" and record.get("site_verdict") != "interrupted":
+    if args.verified_only and record["status"] in ("INTERRUPTED_RESUMABLE", "REVIEW_REQUIRED") and record.get("site_verdict") != "interrupted":
         return "no_verified_verdict"
     if args.only_under_target and rounds >= floor:
         return "at_or_above_floor"
     if args.interrupted_only:
-        if record["status"] != "INTERRUPTED_RESUMABLE":
+        if record["status"] != "INTERRUPTED_RESUMABLE" and not verified_review_ok:
             return "no_interruption"
     if args.only_under_target and record["api_rounds"] >= floor:
         # 两种本地估计分居下限两侧，不能由工具批次数单方面决定自动续跑。
@@ -2176,9 +2263,51 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         exit_code = 0
 
     breakdown: dict[str, int] = {}
+    secret_tainted_breakdown = {"relay_rejected": 0, "local_regex_only": 0, "local_regex_only_with_tail": 0}
+    unrecoverable_breakdown: dict[str, int] = {}
+    masked_interrupted_report: list[dict[str, Any]] = []
     for r in records:
         st_name = str(r.get("status") or "UNKNOWN")
         breakdown[st_name] = breakdown.get(st_name, 0) + 1
+        has_tail_signal = bool(
+            r.get("incomplete_tail")
+            or r.get("in_open_turn")
+            or int(r.get("missing_tool_count") or 0) > 0
+            or r.get("tail_kind")
+        )
+        if st_name == "SECRET_TAINTED":
+            if r.get("relay_secret_rejected"):
+                secret_tainted_breakdown["relay_rejected"] += 1
+            else:
+                secret_tainted_breakdown["local_regex_only"] += 1
+                if has_tail_signal:
+                    secret_tainted_breakdown["local_regex_only_with_tail"] += 1
+                    masked_interrupted_report.append({
+                        "thread": _short_thread(str(r.get("thread_id") or "")),
+                        "status": st_name,
+                        "mask_reason": "local_regex_only",
+                        "u": r["user_turns"],
+                        "a": r["assistant_rounds"],
+                        "api": r["api_rounds"],
+                        "under_floor": r["assistant_rounds"] < floor,
+                        **_tail_evidence(r),
+                        "error": r["tail_error"],
+                    })
+        elif st_name == "UNRECOVERABLE":
+            uk = str(r.get("unrecoverable_kind") or "other")
+            unrecoverable_breakdown[uk] = unrecoverable_breakdown.get(uk, 0) + 1
+            if has_tail_signal or uk == "retry_cap":
+                masked_interrupted_report.append({
+                    "thread": _short_thread(str(r.get("thread_id") or "")),
+                    "status": st_name,
+                    "mask_reason": uk,
+                    "u": r["user_turns"],
+                    "a": r["assistant_rounds"],
+                    "api": r["api_rounds"],
+                    "under_floor": r["assistant_rounds"] < floor,
+                    **_tail_evidence(r),
+                    "error": r["tail_error"],
+                })
 
     payload = {
         "boot_id": get_boot_id(),
@@ -2219,6 +2348,10 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         "eligible_resume_count": eligible_count,
         "tail_counts": tail_counts,
         "tail_report": tail_report,
+        "secret_tainted_breakdown": secret_tainted_breakdown,
+        "unrecoverable_breakdown": unrecoverable_breakdown,
+        "masked_interrupted_count": len(masked_interrupted_report),
+        "masked_interrupted_report": masked_interrupted_report,
         "dispatch_batch_size": len(dispatch_resumes),
         "dispatch_resume_queue": [
             {
@@ -2247,7 +2380,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
     if args.audit_summary:
         keys = ("scanned_total_sessions", "outside_window_copies", "window_tail_counts",
                 "tail_counts", "closed_copy_count", "copy_conflict_counts",
-                "breakdown_by_status", "eligible_resume_count", "dispatch_batch_size",
+                "breakdown_by_status", "secret_tainted_breakdown", "unrecoverable_breakdown",
+                "masked_interrupted_count", "masked_interrupted_report",
+                "eligible_resume_count", "dispatch_batch_size",
                 "verified_only", "site_verdict_counts", "handoff_recommended_count",
                 "review_counts", "copy_changes", "tail_report")
         print(json.dumps({k: payload[k] for k in keys}, ensure_ascii=False, separators=(",", ":")))
@@ -2445,6 +2580,73 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_unrecoverable(args: argparse.Namespace) -> int:
+    """Inspect or selectively clear soft retry-cap entries in unrecoverable.json (never prints secrets/paths)."""
+    data = load_unrecoverable(args.codex_home)
+    action = args.unrec_action
+    if action == "list":
+        counts: dict[str, int] = {}
+        items: list[dict[str, Any]] = []
+        for tid, info in sorted(data.items(), key=lambda kv: float((kv[1] or {}).get("marked_at") or 0.0), reverse=True):
+            kind = _infer_unrecoverable_kind(info if isinstance(info, dict) else {})
+            counts[kind] = counts.get(kind, 0) + 1
+            items.append({
+                "thread": _short_thread(tid),
+                "kind": kind,
+                "marked_str": str((info or {}).get("marked_str") or ""),
+                "reason": str((info or {}).get("reason") or "")[:120],
+            })
+        payload = {"total": len(items), "counts_by_kind": counts, "items": items}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"unrecoverable 总数={len(items)} | 分类={counts}")
+            for it in items:
+                print(f"  - {it['thread']} [{it['kind']}] {it['marked_str']} | {it['reason']}")
+        return 0
+    if action == "clear-retry-caps":
+        removed = []
+        kept: dict[str, Any] = {}
+        for tid, info in data.items():
+            kind = _infer_unrecoverable_kind(info if isinstance(info, dict) else {})
+            if kind == "retry_cap":
+                removed.append(tid)
+                clear_thread_retry(args.codex_home, tid)
+            else:
+                kept[tid] = info
+        if removed:
+            save_unrecoverable(args.codex_home, kept)
+        payload = {"cleared_count": len(removed), "remaining_count": len(kept)}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"已清理 {len(removed)} 条 retry_cap 软黑名单记录，保留 {len(kept)} 条硬阻断记录。")
+        return 0
+    if action == "clear":
+        tid = (args.thread_id or "").strip().lower()
+        if not ROLLOUT_ID.fullmatch(tid):
+            print("ERROR: 必须提供完整 36 位 thread_id。", file=sys.stderr)
+            return 4
+        matched_key = next((k for k in data.keys() if k.lower() == tid), None)
+        if matched_key is None:
+            print("未在 unrecoverable.json 中找到该线程。", file=sys.stderr)
+            return 4
+        kind = _infer_unrecoverable_kind(data.get(matched_key))
+        if kind == "relay_secret" and not args.force:
+            print("ERROR: 该线程为站方密钥拦截(relay_secret)，默认禁止解除（如确需强制解除请加 --force）。", file=sys.stderr)
+            return 3
+        del data[matched_key]
+        save_unrecoverable(args.codex_home, data)
+        clear_thread_retry(args.codex_home, matched_key)
+        payload = {"cleared": True, "thread": _short_thread(tid), "kind": kind}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"已解除黑名单: {_short_thread(tid)} (kind={kind})")
+        return 0
+    return 4
+
+
 def cmd_breaker(args: argparse.Namespace) -> int:
     if args.reset:
         st = reset_breaker(args.codex_home, args.max_concurrency)
@@ -2638,15 +2840,15 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 )
                 return 9
             if RE_RELAY_SECRET_ERROR.search(combined):
-                mark_unrecoverable(args.codex_home, before["thread_id"], "中转站密钥/认证头拦截，永久禁止续跑")
+                mark_unrecoverable(args.codex_home, before["thread_id"], "中转站密钥/认证头拦截，永久禁止续跑", kind="relay_secret")
                 print(f"\n[SECRET_TAINTED] thread={before['thread_id']} 被中转站密钥/认证头拦截，已永久封禁跳过。", file=sys.stderr)
                 return 3
             if RE_CAPPED_100.search(combined):
-                mark_unrecoverable(args.codex_home, before["thread_id"], "已达中转站 100 次累计调用上限，永久封存跳过")
+                mark_unrecoverable(args.codex_home, before["thread_id"], "已达中转站 100 次累计调用上限，永久封存跳过", kind="capped_100")
                 print(f"\n[CAPPED_100] thread={before['thread_id']} 已达中转站 100 次累计调用上限，已永久封存跳过。", file=sys.stderr)
                 return 0 if before["assistant_rounds"] >= effective_min_rounds(args.min_assistant_rounds) else 3
             if RE_UNRECOVERABLE_HISTORY.search(combined):
-                mark_unrecoverable(args.codex_home, before["thread_id"], "中转站拒收不闭合工具调用历史")
+                mark_unrecoverable(args.codex_home, before["thread_id"], "中转站拒收不闭合工具调用历史", kind="missing_tool_history")
                 print(f"\n[UNRECOVERABLE] thread={before['thread_id']} 工具历史断裂不可续跑，已加入黑名单跳过。", file=sys.stderr)
                 return 3
         else:
@@ -2679,6 +2881,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     args.codex_home,
                     before["thread_id"],
                     f"连续 {fails} 次回补无进展失败(exit={proc.returncode})，自动熔断跳过防死循环",
+                    kind="retry_cap",
                 )
                 print(
                     f"\n[UNRECOVERABLE] thread={before['thread_id']} 连续 {fails} 次回补无进展，已自动拉黑跳过。",
@@ -2767,6 +2970,18 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--trip-403", action="store_true", help="外部检测到 403/401 时触发全局硬停机")
     pb.add_argument("--reason", default="", help="触发原因说明")
     pb.set_defaults(func=cmd_breaker)
+
+    pun = sub.add_parser("unrecoverable", help="查看或按分类清理 unrecoverable.json 黑名单（仅清理软 retry_cap，保留硬阻断）")
+    unsub = pun.add_subparsers(dest="unrec_action", required=True)
+    pun_list = unsub.add_parser("list", help="脱敏列出全部黑名单及分类统计")
+    pun_list.add_argument("--json", action="store_true", help="输出脱敏结构化 JSON")
+    pun_clr_rc = unsub.add_parser("clear-retry-caps", help="仅清理连续无进展失败(retry_cap)软黑名单，保留 100上限/密钥/工具断裂硬阻断")
+    pun_clr_rc.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    pun_clr = unsub.add_parser("clear", help="按完整 36 位 thread_id 解除单条黑名单")
+    pun_clr.add_argument("thread_id", help="完整 36 位 thread_id")
+    pun_clr.add_argument("--force", action="store_true", help="允许解除 relay_secret 条目（谨慎使用）")
+    pun_clr.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    pun.set_defaults(func=cmd_unrecoverable)
 
     pr = sub.add_parser("resume", help="原子锁 + 熔断校验 + 0.177.4 兼容原地回补")
     add_resume_filters(pr, planning=False)

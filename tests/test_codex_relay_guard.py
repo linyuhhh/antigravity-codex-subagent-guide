@@ -1459,6 +1459,150 @@ print("slow ok")
         d29 = json.loads(r29.stdout)
         self.assertEqual((d29["status"], d29["assistant_rounds"], d29["api_rounds"], d29["tool_burst_rounds"]), ("OK", 29, 31, 29))
 
+    def test_turn_aborted_interrupted_and_masked_interrupted_audit(self) -> None:
+        """v14 回归：
+        1) turn_aborted(reason='interrupted') 必须归为 INTERRUPTED_RESUMABLE，而无 reason 或 cancelled 保持 REVIEW_REQUIRED；
+        2) 普通代码属性引用(settings.API_KEY)与全大写环境变量名(PIRTEN_TEST_KEY)不误判为 SECRET_TAINTED；
+        3) plan --audit-summary 必须透出 secret_tainted_breakdown、unrecoverable_breakdown 与 masked_interrupted_report，杜绝静默漏报。
+        """
+        t_ab_intr = "9d100000-0000-4000-8000-111111111111"
+        t_ab_cancel = "9d200000-0000-4000-8000-222222222222"
+        t_safe_code = "9d300000-0000-4000-8000-333333333333"
+        t_loc_sec_intr = "9d400000-0000-4000-8000-444444444444"
+        t_relay_sec = "9d500000-0000-4000-8000-555555555555"
+        t_retry_cap = "9d600000-0000-4000-8000-666666666666"
+
+        # 1) turn_aborted reason=interrupted -> INTERRUPTED_RESUMABLE
+        rows_intr = make_0180_session(t_ab_intr, str(self.workdir), 1, 10, unclosed=True)
+        rows_intr.append({"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}})
+        write_jsonl(self.sessions / f"rollout-{t_ab_intr}.jsonl", rows_intr)
+
+        # 2) turn_aborted reason=cancelled -> REVIEW_REQUIRED
+        rows_cancel = make_0180_session(t_ab_cancel, str(self.workdir), 1, 10, unclosed=True)
+        rows_cancel.append({"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "cancelled"}})
+        write_jsonl(self.sessions / f"rollout-{t_ab_cancel}.jsonl", rows_cancel)
+
+        # 3) 正常代码属性引用与全大写环境变量名 -> 不误判 SECRET_TAINTED
+        rows_safe = make_0180_session(t_safe_code, str(self.workdir), 2, 16)
+        rows_safe.append({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "c_safe",
+                "output": 'api' + '_key = settings.API_KEY\n' + 'pass' + 'word = "PIRTEN_TEST_KEY"',
+            },
+        })
+        rows_safe.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "ok"}})
+        rows_safe.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "ok"}})
+        write_jsonl(self.sessions / f"rollout-{t_safe_code}.jsonl", rows_safe)
+
+        # 4) 本地正则命中 + 末尾中断（站方未密钥拒收）-> SECRET_TAINTED 但必须出现在 masked_interrupted_report
+        rows_loc = make_0180_session(
+            t_loc_sec_intr,
+            str(self.workdir),
+            1,
+            7,
+            unclosed=True,
+            secret_text="Authori" + "zation: Bea" + "rer localTok123456",
+        )
+        rows_loc.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"codex_error_info": "other", "message": "upstream drop"}}})
+        write_jsonl(self.sessions / f"rollout-{t_loc_sec_intr}.jsonl", rows_loc)
+
+        # 5) 站方真实密钥拒收 -> relay_secret_rejected=True（不进 masked_interrupted_report）
+        rows_rsec = make_0180_session(t_relay_sec, str(self.workdir), 1, 3, unclosed=True)
+        rows_rsec.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"message": "本会话已检测到疑似密钥或登录凭据"}}})
+        write_jsonl(self.sessions / f"rollout-{t_relay_sec}.jsonl", rows_rsec)
+
+        # 6) 软 retry_cap 拉黑的 9 轮中断会话 -> UNRECOVERABLE(retry_cap) 且必须出现在 masked_interrupted_report
+        rows_rc = make_0180_session(t_retry_cap, str(self.workdir), 1, 9, unclosed=True)
+        rows_rc.append({"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}})
+        write_jsonl(self.sessions / f"rollout-{t_retry_cap}.jsonl", rows_rc)
+        guard.mark_unrecoverable(str(self.home), t_retry_cap, "连续 2 次回补无进展失败(exit=1)，自动熔断跳过防死循环")
+
+        c_intr = json.loads(run_cli(self.home, "check", t_ab_intr, "--json").stdout)
+        self.assertEqual((c_intr["status"], c_intr["tail_error"], c_intr["interrupted"]), ("INTERRUPTED_RESUMABLE", "stream", True))
+
+        c_cancel = json.loads(run_cli(self.home, "check", t_ab_cancel, "--json").stdout)
+        self.assertEqual((c_cancel["status"], c_cancel["tail_error"]), ("REVIEW_REQUIRED", "cancelled"))
+
+        r_safe = run_cli(self.home, "check", t_safe_code, "--json")
+        self.assertEqual(r_safe.returncode, 0, r_safe.stdout)
+        self.assertEqual(json.loads(r_safe.stdout)["status"], "OK")
+
+        c_loc = json.loads(run_cli(self.home, "check", t_loc_sec_intr, "--json").stdout)
+        self.assertEqual((c_loc["status"], c_loc["relay_secret_rejected"], c_loc["local_secret_warning"]), ("SECRET_TAINTED", False, True))
+
+        c_rsec = json.loads(run_cli(self.home, "check", t_relay_sec, "--json").stdout)
+        self.assertEqual((c_rsec["status"], c_rsec["relay_secret_rejected"], c_rsec["local_secret_warning"]), ("SECRET_TAINTED", True, False))
+
+        summary = json.loads(run_cli(self.home, "plan", "--hours", "0", "--verified-only", "--audit-summary").stdout)
+        self.assertEqual(summary["secret_tainted_breakdown"], {"relay_rejected": 1, "local_regex_only": 1, "local_regex_only_with_tail": 1})
+        self.assertEqual(summary["unrecoverable_breakdown"], {"retry_cap": 1})
+        self.assertEqual(summary["masked_interrupted_count"], 2)
+        masked_by_tid = {x["thread"]: x for x in summary["masked_interrupted_report"]}
+        self.assertEqual(masked_by_tid[t_loc_sec_intr[:12]]["mask_reason"], "local_regex_only")
+        self.assertTrue(masked_by_tid[t_loc_sec_intr[:12]]["under_floor"])
+        self.assertEqual(masked_by_tid[t_retry_cap[:12]]["mask_reason"], "retry_cap")
+        self.assertNotIn(t_loc_sec_intr, json.dumps(summary))
+        self.assertNotIn("localTok123456", json.dumps(summary))
+
+    def test_unrecoverable_cli_list_and_clear_retry_caps(self) -> None:
+        """验证 unrecoverable 子命令：仅清理软 retry_cap，严保 capped_100 / missing_tool_history / relay_secret 硬阻断。"""
+        t_rc = "9e000000-0000-4000-8000-111111111111"
+        t_cap = "9e000000-0000-4000-8000-222222222222"
+        t_sec = "9e000000-0000-4000-8000-333333333333"
+        guard.mark_unrecoverable(str(self.home), t_rc, "连续 2 次回补无进展失败(exit=1)，自动熔断跳过防死循环")
+        guard.mark_unrecoverable(str(self.home), t_cap, "已达中转站 100 次累计调用上限，永久封存跳过", kind="capped_100")
+        guard.mark_unrecoverable(str(self.home), t_sec, "中转站密钥/认证头拦截，永久禁止续跑", kind="relay_secret")
+
+        listed = json.loads(run_cli(self.home, "unrecoverable", "list", "--json").stdout)
+        self.assertEqual(listed["total"], 3)
+        self.assertEqual(listed["counts_by_kind"], {"retry_cap": 1, "capped_100": 1, "relay_secret": 1})
+
+        # 短前缀拒绝，relay_secret 无 --force 拒绝
+        self.assertEqual(run_cli(self.home, "unrecoverable", "clear", t_rc[:12]).returncode, 4)
+        self.assertEqual(run_cli(self.home, "unrecoverable", "clear", t_sec).returncode, 3)
+
+        # clear-retry-caps 仅清理 retry_cap，保留 capped_100 与 relay_secret
+        cleared = json.loads(run_cli(self.home, "unrecoverable", "clear-retry-caps", "--json").stdout)
+        self.assertEqual(cleared, {"cleared_count": 1, "remaining_count": 2})
+
+        after = json.loads(run_cli(self.home, "unrecoverable", "list", "--json").stdout)
+        self.assertEqual(after["counts_by_kind"], {"capped_100": 1, "relay_secret": 1})
+
+    def test_verified_review_required_completion_error_can_recover_once(self) -> None:
+        """验证 codex_error_info=other 导致的 REVIEW_REQUIRED 会话：未核对时拦截；经 record-review --verdict interrupted --unfinished 核实后允许安全恢复一次并防重放。"""
+        tid = "9f000000-0000-4000-8000-111111111111"
+        path = self.sessions / f"rollout-{tid}.jsonl"
+        rows = make_0180_session(tid, str(self.workdir), 1, 7, unclosed=True)
+        rows.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"codex_error_info": "other", "message": "opaque relay error"}}})
+        write_jsonl(path, rows)
+
+        chk = json.loads(run_cli(self.home, "check", tid, "--json").stdout)
+        self.assertEqual((chk["status"], chk["tail_kind"], chk["tail_error"]), ("REVIEW_REQUIRED", "completion_error", "other"))
+
+        dump = self.workdir / "capture_rev.json"
+        mock = self._create_mock_codex("ok", dump, path)
+        resume_args = ("resume", tid, "--verified-only", "--prompt", "finish pending work", "--codex-bin", str(mock), "--jitter", "0")
+
+        # 未经 record-review 必须拦截
+        self.assertEqual(run_cli(self.home, *resume_args).returncode, 10)
+        self.assertFalse(dump.exists())
+
+        # 人工核实中断且未完工后，允许恢复一次
+        rec = run_cli(self.home, "record-review", tid, "--verdict", "interrupted", "--unfinished")
+        self.assertEqual(rec.returncode, 0, rec.stdout + rec.stderr)
+        plan = json.loads(run_cli(self.home, "plan", "--hours", "0", "--verified-only", "--json").stdout)
+        self.assertEqual(plan["eligible_resume_count"], 1)
+        self.assertEqual([x["thread_id"] for x in plan["dispatch_resume_queue"]], [tid])
+
+        res = run_cli(self.home, *resume_args)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(dump.exists())
+
+        # 同一快照二次调用必须拒绝
+        self.assertEqual(run_cli(self.home, "record-review", tid, "--verdict", "interrupted", "--unfinished").returncode, 10)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

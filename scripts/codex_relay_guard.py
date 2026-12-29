@@ -128,7 +128,7 @@ RE_RELAY_SECRET_ERROR = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 10
+CACHE_SCHEMA_VERSION = 11
 # 高于站方建议下限的目标只用于报告，不可把已完成的会话重新变为待回补。
 ASSISTANT_FLOOR = 15
 
@@ -691,6 +691,25 @@ def is_session_running(
     return False, ""
 
 
+def classify_tail_error(message: str) -> str:
+    """Only return fixed labels. Error strings may include private request data."""
+    if not message:
+        return ""
+    if RE_MISSING_ENV.search(message):
+        return "missing_env"
+    if RE_403_401.search(message):
+        return "auth"
+    if RE_429.search(message):
+        return "rate_limit"
+    if re.search(r"cancelled|canceled|user_abort|用户取消|手动停止", message, re.I):
+        return "cancelled"
+    if re.search(r"timed?[_ ]?out|超时", message, re.I):
+        return "timeout"
+    if re.search(r"disconnect|stream[_ ]?(?:closed|error|ended|interrupted)|connection reset|断流|连接中断", message, re.I):
+        return "stream"
+    return "other"
+
+
 def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, bool]:
     """解析 rollout-*.jsonl 的静态内容并按 (size, mtime_ns) 走增量缓存，避免 900+ 文件每次重复全量扫描。"""
     try:
@@ -725,7 +744,9 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     in_open_turn = False
     last_task_complete_has_msg = False
     last_task_complete_clean = False
-    last_task_error_msg = ""
+    tail_error = ""
+    terminal_event = ""
+    turn_has_output = False
     relay_secret_rejected = False
     capped_100 = False
     context_wall_hit = False
@@ -789,11 +810,17 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                         turn_aborted_at_end = False
                         last_task_complete_has_msg = False
                         last_task_complete_clean = False
-                        last_task_error_msg = ""
+                        tail_error = ""
+                        terminal_event = ""
+                        turn_has_output = False
+                        last_meaningful_kind = ""
                         rounds_in_current_turn = 0
                     elif pt == "task_complete":
                         task_complete += 1
+                        terminal_event = "task_complete"
                         in_open_turn = False
+                        if p.get("last_agent_message"):
+                            turn_has_output = True
                         in_tool_burst = False
                         err_val = p.get("error")
                         err_str = ""
@@ -811,7 +838,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                         elif err_val:
                             err_str = str(err_val).strip()
                         if err_str:
-                            last_task_error_msg = err_str[:200]
+                            tail_error = classify_tail_error(err_str)
                             last_task_complete_has_msg = False
                             last_task_complete_clean = False
                             if RE_RELAY_SECRET_ERROR.search(err_str):
@@ -820,12 +847,13 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                                 capped_100 = True
                             elif RE_UNRECOVERABLE_HISTORY.search(err_str):
                                 context_wall_hit = True
-                            if rounds_in_current_turn == 0:
+                            if rounds_in_current_turn == 0 and not turn_has_output:
                                 failed_empty_turns += 1
                             turn_aborted_at_end = True
                             last_meaningful_kind = "aborted"
                         else:
                             last_task_complete_clean = True
+                            tail_error = ""
                             turn_aborted_at_end = False
                             # 只要后续回合干净完成，此前被 turn_aborted 中止的早期工具调用(如 spawn_agent)已证明不阻塞会话
                             call_ids.clear()
@@ -835,6 +863,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                                 last_was_assistant_text = True
                                 last_task_complete_has_msg = True
                     elif pt == "agent_message":
+                        turn_has_output = True
                         last_meaningful_kind = "assistant_message"
                         last_was_assistant_text = True
                         turn_aborted_at_end = False
@@ -842,6 +871,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                         item = p.get("item") if isinstance(p.get("item"), dict) else {}
                         it = str(item.get("type") or "").lower()
                         if it in ("agent_message", "assistant_message") or (it == "message" and item.get("role") == "assistant"):
+                            turn_has_output = True
                             last_meaningful_kind = "assistant_message"
                             last_was_assistant_text = True
                             turn_aborted_at_end = False
@@ -851,6 +881,8 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                         turn_aborted_at_end = True
                         last_meaningful_kind = "aborted"
                         err_hint = str(p.get("message") or p.get("error") or "")
+                        terminal_event = pt
+                        tail_error = classify_tail_error(err_hint) or ("stream" if pt == "stream_error" else "other")
                         if RE_RELAY_SECRET_ERROR.search(err_hint):
                             relay_secret_rejected = True
                         elif RE_CAPPED_100.search(err_hint):
@@ -871,6 +903,9 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                                 last_total_tokens = tt
                                 rounds_in_current_turn += 1
                 elif t == "response_item":
+                    if pt in ("function_call", "custom_tool_call", "function_call_output",
+                              "custom_tool_call_output", "reasoning") or (pt == "message" and p.get("role") == "assistant"):
+                        turn_has_output = True
                     cid = p.get("call_id")
                     if pt in ("function_call", "custom_tool_call") and cid:
                         call_ids.add(str(cid))
@@ -920,9 +955,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         api_rounds = fallback_tool_rounds + (1 if last_was_assistant_text else 0)
         round_source = "response_item_fallback"
 
-    # 线上实测对齐：每轮纯文本总结也会写 token_usage_record，导致 api_rounds 常比中转站有效助手轮虚高 2~5 轮
-    # （如 api_rounds=15~17、tool_bursts=12~13 时站方实际判 12~13 轮未通过）。
-    # 当会话存在真实工具调用时，取 min(api_rounds, tool_burst_rounds) 作为保守有效轮数，彻底消灭“虚高漏补”。
+    # 兼容旧版的本地估计。用量事件、工具批次以及服务端助手轮数并不等价。
     if fallback_tool_rounds > 0:
         assistant_rounds = min(api_rounds, fallback_tool_rounds)
         if assistant_rounds < api_rounds:
@@ -930,18 +963,17 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     else:
         assistant_rounds = api_rounds
 
-    # 若末轮为空失败尝试(如 429/缺 env，没产生任何助手输出)，且前序已完成则不算中途断流，交由轮数判定是否达标
-    transient_empty_fail = bool(
-        turn_aborted_at_end
-        and rounds_in_current_turn == 0
-        and last_task_error_msg
-        and (RE_429.search(last_task_error_msg) or RE_MISSING_ENV.search(last_task_error_msg))
+    if not turn_aborted_at_end:
+        tail_error = ""
+    empty_failure = bool(
+        turn_aborted_at_end and terminal_event == "task_complete"
+        and task_started and not turn_has_output and rounds_in_current_turn == 0
     )
-    # 若末轮报错为 429 限流/重试耗尽，记录标记；在 inspect_rollout 中若已满 15 轮且无工具缺失，按站方 429 宽免直接封存为 OK 绝不重补
-    ended_on_429 = bool(turn_aborted_at_end and last_task_error_msg and RE_429.search(last_task_error_msg))
+    transient_empty_fail = empty_failure and tail_error == "rate_limit"
+    ended_on_429 = tail_error == "rate_limit"
 
     # 精准判定末尾断流：
-    # 已明确归类为空429/缺env试探、100次上限、压缩墙或站方密钥拒收的，不再误走末尾断流分支
+    # 空限流、调用上限、压缩墙和凭据拒收另行归类。
     if transient_empty_fail or capped_100 or context_wall_hit or relay_secret_rejected:
         incomplete_tail = False
     else:
@@ -980,7 +1012,12 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         "capped_100": capped_100,
         "context_wall_hit": context_wall_hit,
         "ended_on_429": ended_on_429,
-        "last_task_error_msg": last_task_error_msg,
+        "tail_error": tail_error,
+        "terminal_event": terminal_event,
+        "empty_failure": empty_failure,
+        "failed_empty_turns": failed_empty_turns,
+        "turn_has_output": turn_has_output,
+        "last_turn_usage_events": rounds_in_current_turn,
         "last_event": last_event_type,
         "last_meaningful_kind": last_meaningful_kind,
         "incomplete_tail": incomplete_tail,
@@ -1043,7 +1080,8 @@ def inspect_rollout(
     capped_100 = bool(static_rec.get("capped_100", False))
     context_wall_hit = bool(static_rec.get("context_wall_hit", False))
     ended_on_429 = bool(static_rec.get("ended_on_429", False))
-    last_task_error_msg = str(static_rec.get("last_task_error_msg") or "")
+    tail_error = static_rec["tail_error"]
+    terminal_event = static_rec["terminal_event"]
     last_event_type = static_rec["last_event"]
     last_meaningful_kind = str(static_rec.get("last_meaningful_kind") or "")
     incomplete_tail = bool(static_rec.get("incomplete_tail", False))
@@ -1051,7 +1089,7 @@ def inspect_rollout(
 
     # 只看最后一个回合是否仍处于打开未闭合状态，不被早期 turn_aborted 的 started>complete 历史差值误伤
     unclosed = in_open_turn
-    # 已满 15 轮且无缺工具，仅末轮撞 429 限流/重试耗尽 -> 按站方 429 宽免封存为 OK，严禁反复重补已合格会话
+    # 已达下限且仅末轮限流时沿用本地防重复策略，不推断站方是否豁免。
     requested_min_rounds = min_assistant_rounds
     min_assistant_rounds = effective_min_rounds(requested_min_rounds)
     exempt_429_qualified = bool(
@@ -1075,7 +1113,24 @@ def inspect_rollout(
         active_grace_sec=active_grace_sec,
         after_reboot=after_reboot,
     )
-    interrupted = (unclosed or incomplete_tail) and not running
+    # 末轮状态独立于轮数门槛，token_count 等记账事件不能证明回复是否完整。
+    tail_kind = ""
+    if missing_tool_count:
+        tail_kind = "missing_tool_output"
+    elif static_rec["empty_failure"] and not ended_on_429:
+        tail_kind = "empty_failed_attempt"
+    elif tail_error and incomplete_tail:
+        tail_kind = "completion_error" if terminal_event == "task_complete" else "error_event"
+    elif unclosed:
+        tail_kind = "open_after_message" if last_meaningful_kind == "assistant_message" else "open_turn"
+    elif incomplete_tail:
+        tail_kind = "incomplete_reply"
+    needs_review = (
+        tail_kind in ("empty_failed_attempt", "open_after_message")
+        or (tail_kind in ("completion_error", "error_event")
+            and (tail_error in ("auth", "missing_env", "cancelled", "other") or terminal_event == "turn_aborted"))
+    )
+    interrupted = (unclosed or incomplete_tail) and not running and not needs_review
     unrec_info = unrecoverable_map.get(thread_id)
 
     reasons: list[str] = []
@@ -1087,7 +1142,7 @@ def inspect_rollout(
         reasons.append(f"已标记不可恢复({unrec_info.get('reason', '')})")
     elif relay_secret_rejected or secret_hit_lines > 0:
         if relay_secret_rejected:
-            reasons.append(f"中转站已拒收密钥/认证头/违规({last_task_error_msg[:60]})")
+            reasons.append("中转站已拒收密钥/认证头/违规，错误原文已隐藏")
         if secret_hit_lines > 0:
             reasons.append(f"疑似命中密钥/凭据/认证头({secret_hit_lines}行)")
     elif assistant_rounds == 0:
@@ -1098,7 +1153,9 @@ def inspect_rollout(
     elif context_wall_hit:
         reasons.append("已触及中转站上下文压缩墙，无法继续 resume")
     else:
-        if unclosed:
+        if needs_review:
+            reasons.append(f"末轮需核对({tail_kind}, {tail_error or last_meaningful_kind})")
+        elif unclosed:
             reasons.append(f"末回合未闭合(started={task_started},complete={task_complete})")
         elif incomplete_tail:
             reasons.append(f"末尾助手回复未完整结束(停在 {last_meaningful_kind})")
@@ -1137,6 +1194,10 @@ def inspect_rollout(
         status = "OK"
         resumable = False
         advice = "已满 100 次上限且已达标，封存即可，严禁再次 resume。"
+    elif needs_review:
+        status = "REVIEW_REQUIRED"
+        resumable = False
+        advice = "末轮证据不足或发生非断流错误，先核对原任务，不自动重试。"
     elif len(reasons) == 0:
         status = "OK"
         resumable = False
@@ -1179,6 +1240,14 @@ def inspect_rollout(
         "missing_tool_count": missing_tool_count,
         "secret_hit_lines": secret_hit_lines,
         "last_event": last_event_type,
+        "tail_kind": tail_kind,
+        "tail_error": tail_error,
+        "terminal_event": terminal_event,
+        "last_meaningful_kind": last_meaningful_kind,
+        "in_open_turn": in_open_turn,
+        "failed_empty_turns": static_rec["failed_empty_turns"],
+        "turn_has_output": static_rec["turn_has_output"],
+        "last_turn_usage_events": static_rec["last_turn_usage_events"],
         "status": status,
         "qualified": status == "OK",
         "resumable": resumable,
@@ -1412,17 +1481,19 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
     """Apply the same queue filters at planning time and immediately before resume."""
+    if record["status"] == "REVIEW_REQUIRED":
+        return record["tail_kind"]
     if not record.get("resumable") or not record.get("thread_id"):
         return "not_resumable"
     rounds = record["assistant_rounds"]
     floor = effective_min_rounds(args.min_assistant_rounds)
+    if args.interrupted_only and record["missing_tool_count"]:
+        return "missing_tool_output"
+    if args.interrupted_only and record.get("ended_on_429"):
+        return "check_rate_limit"
     if args.only_under_target and rounds >= floor:
         return "at_or_above_floor"
     if args.interrupted_only:
-        if record.get("ended_on_429"):
-            return "check_rate_limit"
-        if record["missing_tool_count"]:
-            return "missing_tool_output"
         if record["status"] != "INTERRUPTED_RESUMABLE":
             return "no_interruption"
     if args.only_under_target and record["api_rounds"] >= floor:
@@ -1491,10 +1562,28 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
     dispatch_pool = []
     review_queue = []
     review_counts: dict[str, int] = {}
-    for r in candidates:
+    tail_counts: dict[str, int] = {}
+    tail_report = []
+    review_only = [r for r in records if r["status"] == "REVIEW_REQUIRED"]
+    eligible_count = 0
+    for r in candidates + review_only:
         reason = resume_hold_reason(r, args)
-        if not reason and args.audit_only:
-            reason = "audit_only"
+        if not reason:
+            eligible_count += 1
+            if args.audit_only:
+                reason = "audit_only"
+        if r["tail_kind"]:
+            kind = r["tail_kind"]
+            tail_counts[kind] = tail_counts.get(kind, 0) + 1
+            # 独立脱敏摘要不携带 cwd、完整线程号、消息、命令或报错原文。
+            tid = r["thread_id"]
+            tail_report.append({
+                "thread": tid[:12] if re.fullmatch(r"[0-9a-fA-F-]{36}", tid) else "unknown",
+                "status": r["status"], "kind": kind, "error": r["tail_error"],
+                "last_action": r["last_meaningful_kind"], "turn_has_output": r["turn_has_output"],
+                "usage_events": r["last_turn_usage_events"], "empty_failures": r["failed_empty_turns"],
+                "missing": r["missing_tool_count"], "hold": reason,
+            })
         if not reason:
             dispatch_pool.append(r)
             continue
@@ -1559,7 +1648,9 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         "only_under_target": args.only_under_target,
         "review_counts": review_counts,
         "review_queue": review_queue,
-        "eligible_resume_count": len(dispatch_pool),
+        "eligible_resume_count": eligible_count,
+        "tail_counts": tail_counts,
+        "tail_report": tail_report,
         "dispatch_batch_size": len(dispatch_resumes),
         "dispatch_resume_queue": [
             {
@@ -1778,6 +1869,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             return 6
         state = load_breaker(args.codex_home, args.max_concurrency)["state"]
         if state in ("HALT_403", "COOLDOWN_429"):
+            print(f"ABORT [{state}]: 等待期间熔断器已触发，本次未启动 Codex。", file=sys.stderr)
             return 8 if state == "HALT_403" else 7
         cwd = args.cwd or before.get("cwd") or os.getcwd()
         cmd = [codex_bin, "exec", "-C", cwd, "--skip-git-repo-check"]

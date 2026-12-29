@@ -18,6 +18,26 @@ git rev-parse --short HEAD &&
 python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?需指向原有的持久化目录}" --min-assistant-rounds 15 --max-concurrency 20 plan --hours 24 --only-under-target --interrupted-only --max-resume-slots 4 --audit-only --json
 ```
 
+### 核对中断记录（缓存 v11）
+
+以下命令只检查记录，在本机筛出可分享的统计和末轮摘要。不会启动模型，也不需要添加登录凭据。首次运行自动重建本地解析缓存。扫描仍以原 `CODEX_HOME`、时间窗口和本机可见文件为准。
+
+```bash
+python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --min-assistant-rounds 15 --max-concurrency 20 plan --hours 24 --only-under-target --interrupted-only --max-resume-slots 4 --audit-only --json | python3 -c 'import json,sys; p=json.load(sys.stdin); print(json.dumps({k:p[k] for k in ("breakdown_by_status","eligible_resume_count","dispatch_batch_size","tail_counts","tail_report")},ensure_ascii=False,indent=2))'
+```
+
+`tail_counts` 按末轮证据分组。`tail_report` 列出中断和单独复核的候选，不含工作目录、消息或原始报错。`thread` 仅供人工对照，不能把前缀交给 `resume`。`kind` 说明发生了什么，`hold` 说明为什么本轮没有派发。同一条可以同时出现工具结果缺失和轮数达标，缺失工具会优先显示。
+
+| kind | 核对方法 |
+|---|---|
+| `empty_failed_attempt` | 最后一次任务报错且没有观察到模型输出和有效用量事件。核对前一轮，避免把一次空重试当成原任务断流。 |
+| `completion_error` / `error_event` | 末轮结束时带错误，或出现单独错误事件。`error` 为分类标签。授权、环境、取消和不明确的错误只复核。 |
+| `open_turn` / `open_after_message` | 末轮未闭合。有助手消息时先复核是否已经交付。末尾的 `token_count` 仅记录用量。 |
+| `missing_tool_output` | 未找到工具调用对应的输出。先确认原操作是否已生效，禁止重复执行有副作用的操作。 |
+| `incomplete_reply` | 缺少可靠的结束答复。核对最后一项有效动作和任务产出。 |
+
+`empty_failures` 是累计空失败次数，`usage_events` 是末轮用量事件数，不能直接换算为站方轮数。`REVIEW_REQUIRED` 单独计数，不进入自动恢复队列。`check` 返回 2 时请区分该状态与可恢复的中断，`resume` 对此状态返回 10。`--audit-only` 保留过滤后、配额前的 `eligible_resume_count`，实际派发量 `dispatch_batch_size` 始终为 0。只有站方可以确认判卷结果，不能用本地条数相减推断误报数量。
+
 ### 每 8 分钟规划一次
 
 ```bash

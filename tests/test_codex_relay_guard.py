@@ -954,6 +954,8 @@ print("slow ok")
         audit = plan("--audit-only")
         self.assertEqual(audit["dispatch_resume_queue"], [])
         self.assertEqual(len(audit["review_queue"]), 6)
+        self.assertEqual(audit["eligible_resume_count"], 1)
+        self.assertEqual(audit["dispatch_batch_size"], 0)
         self.assertEqual(audit["allow_new_session_slots"], audit["free_slots"])
         self.assertEqual(audit["deferred_resume_count"], 0)
         dump = self.workdir / "args.json"
@@ -962,6 +964,57 @@ print("slow ok")
             result = run_cli(self.home, "resume", ids[i], *flags, "--codex-bin", str(mock),
                              "--prompt", "stale queue", "--jitter", "0")
             self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertFalse(dump.exists())
+
+    def test_tail_diagnostics_and_empty_retries(self) -> None:
+        # Same totals after success can conceal either an empty retry or an actual stream failure.
+        cases = [("empty", 15), ("stream", 18), ("auth", 17), ("recovered", 19),
+                 ("missing", 47), ("open", 18), ("open_text", 18), ("mismatch", 2)]
+        ids = {}
+        for i, (name, rounds) in enumerate(cases):
+            tid = ids[name] = f"7070707{i}-1111-1111-1111-{i:012d}"
+            rec = make_0180_session(tid, str(self.workdir), 2, rounds,
+                                    unclosed=name in ("missing", "open", "open_text", "mismatch"),
+                                    missing_tool=name == "missing")
+            def event(kind, **extras):
+                rec.append({"type": "event_msg", "payload": {"type": kind, **extras}})
+            if name in ("empty", "stream", "auth", "recovered"):
+                for _ in range(2 if name == "empty" else 1):
+                    event("task_started")
+                    if name != "empty":
+                        event("agent_message", message="part")
+                    err = "HTTP 403 Forbidden" if name == "auth" else "stream disconnected"
+                    event("task_complete", error={"message": err + " private-detail"})
+                if name == "recovered":
+                    event("task_started")
+                    event("task_complete", last_agent_message="done")
+            elif name == "open_text":
+                event("agent_message", message="not necessarily final")
+            elif name == "mismatch":
+                rec.extend([{"type": "token_usage_record", "payload": {}}] * 15)
+            event("token_count", info=None)
+            write_jsonl(self.sessions / f"rollout-{tid}.jsonl", rec)
+        args = ("--interrupted-only", "--only-under-target")
+        result = run_cli(self.home, "plan", "--hours", "0", *args, "--audit-only", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["tail_counts"], {"empty_failed_attempt": 1, "completion_error": 2,
+                         "open_turn": 2, "open_after_message": 1, "missing_tool_output": 1})
+        self.assertEqual(data["breakdown_by_status"], {"OK": 1, "REVIEW_REQUIRED": 3, "INTERRUPTED_RESUMABLE": 4})
+        self.assertEqual(data["eligible_resume_count"], 0)
+        rows = {r["thread"]: r for r in data["tail_report"]}
+        self.assertEqual(rows[ids["empty"][:12]]["empty_failures"], 2)
+        self.assertEqual(rows[ids["auth"][:12]]["error"], "auth")
+        self.assertEqual(rows[ids["stream"][:12]]["error"], "stream")
+        self.assertEqual(rows[ids["missing"][:12]]["hold"], "missing_tool_output")
+        self.assertEqual(rows[ids["mismatch"][:12]]["hold"], "estimates_disagree")
+        self.assertNotIn("private-detail", result.stdout + str(guard.load_scan_cache(str(self.home))))
+        self.assertNotIn(str(self.workdir), json.dumps(data["tail_report"]))
+        dump = self.workdir / "capture.json"
+        mock = self._create_mock_codex("ok", dump)
+        for name in ("empty", "auth", "open_text"):
+            res = run_cli(self.home, "resume", ids[name], "--codex-bin", str(mock), "--jitter", "0", "--prompt", "review")
+            self.assertEqual(res.returncode, 10, res.stdout + res.stderr)
         self.assertFalse(dump.exists())
 
     def test_conservative_tool_burst_round_counting_matches_pirten(self) -> None:

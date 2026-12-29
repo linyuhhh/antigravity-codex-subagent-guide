@@ -1786,6 +1786,45 @@ print("ok")
         self.assertLessEqual(peak, 2, f"峰值同时运行进程数超限: peak={peak}")
         self.assertEqual(guard.list_active_concurrency_slots(str(self.home)), [])
 
+    def test_enforce_min_rounds_25_with_fresh_window_protects_old_settled_and_rescues_fresh_short(self) -> None:
+        """加 10 轮安全冗余回归（15 -> 25 轮）：
+        - 开启 --enforce-min-rounds --enforce-window-min 25 时，刚结束的 19 轮短单必须判 NEED_RESUME 自动补到 25+；
+        - 超过 25 分钟的历史已合格 19 轮老单保持 OK 不误重跑；
+        - 超过 25 分钟但低于 15 轮硬底线的 13 轮老单仍必须判 NEED_RESUME 救回；
+        - 窗口=0 时全量按 25 轮判定。
+        """
+        tid_fresh_19 = "9f500001-0000-4000-8000-111111111111"
+        tid_old_19 = "9f500002-0000-4000-8000-111111111111"
+        tid_old_13 = "9f500003-0000-4000-8000-111111111111"
+        tid_fresh_26 = "9f500004-0000-4000-8000-111111111111"
+        write_jsonl(self.sessions / f"rollout-{tid_fresh_19}.jsonl", make_0180_session(tid_fresh_19, str(self.workdir), 2, 19), age_sec=120)
+        write_jsonl(self.sessions / f"rollout-{tid_old_19}.jsonl", make_0180_session(tid_old_19, str(self.workdir), 2, 19), age_sec=3600)
+        write_jsonl(self.sessions / f"rollout-{tid_old_13}.jsonl", make_0180_session(tid_old_13, str(self.workdir), 2, 13), age_sec=3600)
+        write_jsonl(self.sessions / f"rollout-{tid_fresh_26}.jsonl", make_0180_session(tid_fresh_26, str(self.workdir), 2, 26), age_sec=120)
+
+        # 带 25 分钟新鲜窗口：fresh 19 + old 13 进 NEED_RESUME；old 19 + fresh 26 为 OK
+        p_win = json.loads(
+            run_cli(
+                self.home, "--max-concurrency", "4",
+                "--min-assistant-rounds", "25", "--enforce-min-rounds", "--enforce-window-min", "25",
+                "plan", "--hours", "24", "--json",
+            ).stdout
+        )
+        self.assertEqual(p_win["effective_min_assistant_rounds"], 25)
+        self.assertEqual(p_win["breakdown_by_status"], {"OK": 2, "NEED_RESUME": 2})
+        self.assertEqual({x["thread_id"] for x in p_win["dispatch_resume_queue"]}, {tid_fresh_19, tid_old_13})
+
+        # 窗口=0（全量强校验 25 轮）：old 19 也会进入 NEED_RESUME
+        p_all = json.loads(
+            run_cli(
+                self.home, "--max-concurrency", "4",
+                "--min-assistant-rounds", "25", "--enforce-min-rounds", "--enforce-window-min", "0",
+                "plan", "--hours", "24", "--json",
+            ).stdout
+        )
+        self.assertEqual(p_all["breakdown_by_status"], {"OK": 1, "NEED_RESUME": 3})
+        self.assertEqual({x["thread_id"] for x in p_all["dispatch_resume_queue"]}, {tid_fresh_19, tid_old_19, tid_old_13})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -139,8 +139,10 @@ RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
 CACHE_SCHEMA_VERSION = 14
-# 高于站方建议下限的目标只用于报告，不可把已完成的会话重新变为待回补。
+# 站方硬底线为 15 轮；未开启 --enforce-min-rounds 时高于 15 的目标只用于统计报告，防误重跑历史已合格会话。
+# 开启 --enforce-min-rounds（如 --min-assistant-rounds 25，+10 轮安全冗余）后将真正按设定轮数判定合格。
 ASSISTANT_FLOOR = 15
+DEFAULT_SAFE_MIN_ROUNDS = 25
 DEFAULT_HANDOFF_ROUNDS = 78
 DEFAULT_HANDOFF_TOKENS = 180000
 REVIEWABLE_INTERRUPTED_TAIL_KINDS = ("completion_error", "error_event", "copy_conflict", "incomplete_reply", "open_turn", "open_after_message")
@@ -195,8 +197,12 @@ def _parse_toml_minimal(text: str) -> dict[str, Any]:
     return root
 
 
-def effective_min_rounds(requested: int) -> int:
-    return min(requested, ASSISTANT_FLOOR)
+def effective_min_rounds(requested: int, enforce_min_rounds: bool = False) -> int:
+    req = max(1, int(requested))
+    if enforce_min_rounds:
+        # 严格按目标轮数判合格（如 25 轮 = 15 + 10 安全冗余），上限安全封顶 95（低于站方 100 次硬上限）
+        return min(95, req)
+    return min(req, ASSISTANT_FLOOR)
 
 
 def find_missing_config_env_keys(codex_home: str | None, env: dict[str, str]) -> list[str]:
@@ -2046,6 +2052,8 @@ def inspect_rollout(
     cache_dirty_out: list[bool] | None = None,
     handoff_rounds: int = DEFAULT_HANDOFF_ROUNDS,
     handoff_tokens: int = DEFAULT_HANDOFF_TOKENS,
+    enforce_min_rounds: bool = False,
+    enforce_window_min: float = 0.0,
 ) -> dict[str, Any]:
     if active_procs is None:
         active_procs = get_active_codex_processes()
@@ -2104,7 +2112,17 @@ def inspect_rollout(
     unclosed = in_open_turn
     # 已达下限且仅末轮限流时沿用本地防重复策略，不推断站方是否豁免。
     requested_min_rounds = min_assistant_rounds
-    min_assistant_rounds = effective_min_rounds(requested_min_rounds)
+    requested_min_user_turns = max(1, int(min_user_turns))
+    strict_target = effective_min_rounds(requested_min_rounds, enforce_min_rounds=enforce_min_rounds)
+    idle_sec_now = max(0.0, time.time() - mtime)
+    if enforce_min_rounds and enforce_window_min > 0 and idle_sec_now > enforce_window_min * 60.0:
+        # 超过新鲜窗口的历史已结束会话仅按 15 轮 / 1 用户轮硬底线兜底，防切回老号时误重跑几百条历史已合格单；
+        # 窗口内刚结束的新会话强制按用户+1轮 & 助手+10轮(默认本地用户>=2即站方3~4轮、助手>=25轮)自动补满安全冗余。
+        min_assistant_rounds = min(strict_target, ASSISTANT_FLOOR)
+        min_user_turns = 1
+    else:
+        min_assistant_rounds = strict_target
+        min_user_turns = requested_min_user_turns
     exempt_429_qualified = bool(
         ended_on_429
         and not unclosed
@@ -2266,6 +2284,8 @@ def inspect_rollout(
         "handoff_recommended": handoff_recommended,
         "handoff_reason": handoff_reason,
         "ended_on_429": ended_on_429,
+        "requested_min_user_turns": requested_min_user_turns,
+        "effective_min_user_turns": min_user_turns,
         "requested_min_assistant_rounds": requested_min_rounds,
         "effective_min_assistant_rounds": min_assistant_rounds,
         "round_source": round_source,
@@ -2507,6 +2527,8 @@ def inspect_thread_paths(
     skip_subagent: bool = False,
     handoff_rounds: int = DEFAULT_HANDOFF_ROUNDS,
     handoff_tokens: int = DEFAULT_HANDOFF_TOKENS,
+    enforce_min_rounds: bool = False,
+    enforce_window_min: float = 0.0,
 ) -> dict[str, Any]:
     active_procs = get_active_codex_processes()
     unnamed_cnt = count_unnamed_exec_procs(active_procs)
@@ -2525,6 +2547,8 @@ def inspect_thread_paths(
             skip_subagent=skip_subagent,
             handoff_rounds=handoff_rounds,
             handoff_tokens=handoff_tokens,
+            enforce_min_rounds=enforce_min_rounds,
+            enforce_window_min=enforce_window_min,
         )
         for p in paths
     ]
@@ -2558,6 +2582,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
             cache_dirty_out=cache_dirty,
             handoff_rounds=args.handoff_rounds,
             handoff_tokens=args.handoff_tokens,
+            enforce_min_rounds=bool(getattr(args, "enforce_min_rounds", False)),
+            enforce_window_min=float(getattr(args, "enforce_window_min", 0.0) or 0.0),
         )
         for p in files
     ]
@@ -2978,19 +3004,24 @@ def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
     if record.get("handoff_recommended"):
         return "handoff_recommended"
     rounds = record["assistant_rounds"]
-    floor = effective_min_rounds(args.min_assistant_rounds)
+    floor = int(
+        record.get("effective_min_assistant_rounds")
+        or effective_min_rounds(args.min_assistant_rounds, enforce_min_rounds=bool(getattr(args, "enforce_min_rounds", False)))
+    )
+    user_floor = int(record.get("effective_min_user_turns") or 1)
+    under_user_floor = int(record.get("user_turns") or 0) < user_floor
     if args.interrupted_only and record["missing_tool_count"]:
         return "missing_tool_output"
     if args.interrupted_only and record.get("ended_on_429"):
         return "check_rate_limit"
     if args.verified_only and record["status"] in ("INTERRUPTED_RESUMABLE", "REVIEW_REQUIRED") and record.get("site_verdict") != "interrupted":
         return "no_verified_verdict"
-    if args.only_under_target and rounds >= floor:
+    if args.only_under_target and rounds >= floor and not under_user_floor:
         return "at_or_above_floor"
     if args.interrupted_only:
         if record["status"] != "INTERRUPTED_RESUMABLE" and not verified_review_ok:
             return "no_interruption"
-    if args.only_under_target and record["api_rounds"] >= floor:
+    if args.only_under_target and record["api_rounds"] >= floor and not under_user_floor:
         # 两种本地估计分居下限两侧，不能由工具批次数单方面决定自动续跑。
         return "estimates_disagree"
     return ""
@@ -3039,6 +3070,8 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
             cache_dirty_out=cache_dirty,
             handoff_rounds=args.handoff_rounds,
             handoff_tokens=args.handoff_tokens,
+            enforce_min_rounds=bool(getattr(args, "enforce_min_rounds", False)),
+            enforce_window_min=float(getattr(args, "enforce_window_min", 0.0) or 0.0),
         )
         for p in files
     ]
@@ -3081,7 +3114,10 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         # 云端重启刚恢复时采用保守冷启动并发（默认最多先放 5 路错峰探路，避免瞬间齐发 20 路撞 429）
         effective_cap = min(effective_cap, args.reboot_warmup_concurrency)
 
-    floor = effective_min_rounds(args.min_assistant_rounds)
+    floor = effective_min_rounds(
+        args.min_assistant_rounds,
+        enforce_min_rounds=bool(getattr(args, "enforce_min_rounds", False)),
+    )
     now_ts = time.time()
 
     def _deadline_sort_key(r: dict[str, Any]) -> tuple[int, int, int]:
@@ -3490,6 +3526,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         skip_subagent=args.skip_subagent,
         handoff_rounds=args.handoff_rounds,
         handoff_tokens=args.handoff_tokens,
+        enforce_min_rounds=bool(getattr(args, "enforce_min_rounds", False)),
+        enforce_window_min=float(getattr(args, "enforce_window_min", 0.0) or 0.0),
     )
     if args.json:
         print(json.dumps(r, ensure_ascii=False, indent=2))
@@ -3637,6 +3675,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
         skip_subagent=args.skip_subagent,
         handoff_rounds=args.handoff_rounds,
         handoff_tokens=args.handoff_tokens,
+        enforce_min_rounds=bool(getattr(args, "enforce_min_rounds", False)),
+        enforce_window_min=float(getattr(args, "enforce_window_min", 0.0) or 0.0),
     )
     if str(before.get("thread_id") or "").lower() != args.thread_id.strip().lower():
         print("SKIP: 记录内部 ID 与指定线程不一致，未启动 Codex。", file=sys.stderr)
@@ -3873,6 +3913,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
         min_user_turns=args.min_user_turns,
         min_assistant_rounds=args.min_assistant_rounds,
         active_grace_sec=args.active_grace_sec,
+        enforce_min_rounds=bool(getattr(args, "enforce_min_rounds", False)),
+        enforce_window_min=float(getattr(args, "enforce_window_min", 0.0) or 0.0),
     )
     print(
         f"\n[resume 完成] exit={proc.returncode} | 最新状态=[{after['status']}] "
@@ -3919,7 +3961,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--account", default=None, help="可选：指定已注册账号的 account_id 或 label（如 primary / acc2）")
     p.add_argument("--no-account-isolation", action="store_true", help="关闭按当前密钥指纹自动路由到隔离账号目录")
     p.add_argument("--min-user-turns", type=int, default=1, help="本地 Codex 回合下限（默认 1），不代表站方认定的用户消息数")
-    p.add_argument("--min-assistant-rounds", type=int, default=15, help="助手轮数目标（默认 15）；高于 15 的部分只用于统计，不触发回补")
+    p.add_argument("--min-assistant-rounds", type=int, default=15, help="助手轮数目标（默认 15；配合 --enforce-min-rounds 可强制按 25 轮等更高标准判定合格）")
+    p.add_argument("--enforce-min-rounds", action="store_true", help="真正强制按 --min-assistant-rounds（如 25 轮=+10 轮安全冗余）判定达标，不再封顶在 15 轮")
+    p.add_argument("--enforce-window-min", type=float, default=0.0, help="配合 --enforce-min-rounds：仅对最近 N 分钟内结束的会话强制按高门槛补齐（0=全部扫描窗口），防重跑历史旧已合格单")
     p.add_argument("--max-concurrency", type=int, default=20, help="总并发槽位上限（默认 20，回补与新开共享）")
     p.add_argument("--active-grace-sec", type=int, default=300, help="未名新建进程静默保护秒数（默认 300s）")
     p.add_argument("--handoff-rounds", type=int, default=DEFAULT_HANDOFF_ROUNDS, help="触发 HANDOFF.md 交接预警的 API 轮数阈值（默认 78，0 表示关闭）")

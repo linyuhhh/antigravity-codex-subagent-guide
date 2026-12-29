@@ -101,7 +101,9 @@ class TestCodexTaskRunner(unittest.TestCase):
             "    p = sdir / f'rollout-{tid}.jsonl'\n"
             "    if p.exists():\n"
             "        with p.open('a', encoding='utf-8') as fh:\n"
-            "            for i in range(6):\n"
+            "            fh.write(json.dumps({'type': 'turn_context', 'payload': {'turn': 2}}) + '\\n')\n"
+            "            fh.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'task_started'}}) + '\\n')\n"
+            "            for i in range(15):\n"
             "                fh.write(json.dumps({'type': 'token_usage_record', 'payload': {'total_tokens': 5000 + i}}) + '\\n')\n"
             "                fh.write(json.dumps({'type': 'response_item', 'payload': {'type': 'custom_tool_call', 'call_id': f'r_{i}'}}) + '\\n')\n"
             "                fh.write(json.dumps({'type': 'response_item', 'payload': {'type': 'custom_tool_call_output', 'call_id': f'r_{i}'}}) + '\\n')\n"
@@ -202,11 +204,12 @@ class TestCodexTaskRunner(unittest.TestCase):
         workers = self._wait_workers_done(3)
         self.assertEqual(sum(1 for w in workers if w.get("status") == "done"), 3, workers)
 
-        # Verify new tasks received 25-35 soft-closing contract
+        # Verify new tasks received 35-45 soft-closing contract (+10 safety rounds, >=25 min)
         caps = [json.loads(p.read_text(encoding="utf-8")) for p in self.capture_dir.glob("cap_*.json")]
         new_caps = [c for c in caps if "resume" not in c["args"]]
         self.assertEqual(len(new_caps), 2)
-        self.assertIn("25-35", new_caps[0]["args"][-1])
+        self.assertIn("35-45", new_caps[0]["args"][-1])
+        self.assertIn("25 轮以上", new_caps[0]["args"][-1])
         self.assertIn("HANDOFF.md", new_caps[0]["args"][-1])
         self.assertIn("spawn_agent", new_caps[0]["args"][-1])
         self.assertIn("pkill", new_caps[0]["args"][-1])
@@ -715,6 +718,51 @@ class TestCodexTaskRunner(unittest.TestCase):
             self.assertTrue(json.loads(r_dup.stdout)["already_running"])
         finally:
             runner._release_watch_lock(str(self.home))
+
+    def test_runner_default_25_round_floor_tops_up_fresh_18_round_session_and_forwards_to_resume(self) -> None:
+        """runner 默认开启用户+1轮(本地>=2≈站方3~4轮) & 助手+10轮(>=25轮)新鲜窗口补齐：
+        - 刚结束的 18 轮短单、以及刚结束的 28 轮但仅 1 个本地用户回合的会话均自动拉起回补并透传参数给 guard resume；
+        - 超过 25 分钟的历史老 18 轮单保持 OK 不误重跑。
+        """
+        tid_fresh_18 = "eeee0004-0000-4000-8000-555555555555"
+        tid_fresh_u1_28 = "eeee0006-0000-4000-8000-555555555555"
+        tid_old_18 = "eeee0005-0000-4000-8000-555555555555"
+
+        def make_closed_session(tid: str, user_turns: int, rounds: int) -> list[dict]:
+            rows: list[dict] = [
+                {"type": "session_meta", "payload": {"id": tid, "cwd": str(self.proj), "source": "exec"}},
+            ]
+            for ut in range(user_turns):
+                rows.append({"type": "turn_context", "payload": {"turn": ut}})
+            rows.append({"type": "event_msg", "payload": {"type": "task_started"}})
+            for i in range(rounds):
+                rows.append({"type": "token_usage_record", "payload": {"total_tokens": (i + 1) * 100}})
+                rows.append({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": f"c_{i}"}})
+                rows.append({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": f"c_{i}"}})
+            rows.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "done"}})
+            rows.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "done"}})
+            return rows
+
+        write_jsonl(self.sessions / f"rollout-{tid_fresh_18}.jsonl", make_closed_session(tid_fresh_18, 2, 18), age_sec=120)
+        write_jsonl(self.sessions / f"rollout-{tid_fresh_u1_28}.jsonl", make_closed_session(tid_fresh_u1_28, 1, 28), age_sec=120)
+        write_jsonl(self.sessions / f"rollout-{tid_old_18}.jsonl", make_closed_session(tid_old_18, 1, 18), age_sec=3600)
+        mock_ok = self._create_mock_codex("ok")
+
+        r = run_runner(
+            self.home, "--max-concurrency", "4", "tick",
+            "--rescue-only", "--hours", "24", "--max-resume-slots", "4",
+            "--stagger-sec", "0", "--jitter", "0", "--codex-bin", str(mock_ok), "--json",
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual({x["thread"] for x in data["dispatched_resumes"]}, {tid_fresh_18[:12], tid_fresh_u1_28[:12]})
+        self._wait_workers_done(2, codex_home=self.home)
+
+        # 验证两单都真正调用了 mock_codex resume（而不是被 guard 默认 1/15 轮拦截成 SKIP [OK]）
+        caps = [json.loads(p.read_text(encoding="utf-8")) for p in self.capture_dir.glob("cap_*.json")]
+        resumed_tids = {c["args"][c["args"].index("resume") + 1] for c in caps if "resume" in c["args"]}
+        self.assertEqual(resumed_tids, {tid_fresh_18, tid_fresh_u1_28}, caps)
+        self.assertTrue(all("35 轮左右" in c["args"][-1] for c in caps if "resume" in c["args"]))
 
 
 if __name__ == "__main__":

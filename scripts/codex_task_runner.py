@@ -35,16 +35,22 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import codex_relay_guard as guard  # noqa: E402
 
+DEFAULT_TARGET_ROUNDS = "35-45"
+DEFAULT_MIN_USER_TURNS = 2
+DEFAULT_MIN_ASSISTANT_ROUNDS = 25
+DEFAULT_ENFORCE_WINDOW_MIN = 25.0
+
 DEFAULT_RESUME_PROMPT = (
-    "继续完成原会话尚未收尾的实际代码实现、测试与验证工作。"
+    "继续完成原会话尚未收尾的实际代码实现、边界异常排查、补充测试与最终验收工作，"
+    "确保本会话助手真实工程交互累计达到 35 轮左右（最低不少于 25 轮安全冗余）后再正常收尾。"
     "禁止调用 spawn_agent，禁止读取/输出/硬编码任何密钥、Token、Cookie 或认证头代码，"
     "禁止使用 pkill/killall 停止其他 codex 进程，禁止机械凑轮数；完成后给出简洁验收结论。"
 )
 
 DEFAULT_CONTRACT_TEMPLATE = (
     " [执行规范（自动附加）] "
-    "1) 真实闭环：围绕当前子模块完成读代码、修改实现、补充并运行测试与最终验证，自然达成 15 轮以上真实工程交互，不草草收尾也不机械凑轮数；"
-    "2) 粒度与软收口：目标节奏 {target_rounds} 轮，只修改本任务范围内文件，严禁重构无关模块，完成子目标或临近 35~40 轮（最晚 78 轮 / 180K 上下文前）时将剩余步骤写入项目根目录 {handoff_file} 并正常总结收尾；"
+    "1) 真实闭环与安全轮数冗余：围绕当前子模块完成读代码、修改实现、边界异常排查、补充单测/集成测试与最终回归验证，自然达成 25 轮以上真实工程交互（高于站方 15 轮底线 +10 轮安全冗余），严禁在 25 轮前草草收尾，也不机械凑轮数；"
+    "2) 粒度与软收口：目标节奏 {target_rounds} 轮，只修改本任务范围内文件，严禁重构无关模块；完成主体实现后继续做边界测试、错误处理检查与全量验收，待达成 25+ 轮完整闭环或临近 45~55 轮（最晚 78 轮 / 180K 上下文前）时将剩余步骤写入项目根目录 {handoff_file} 并正常总结收尾；"
     "3) 严禁调用 spawn_agent；"
     "4) 严禁读取、打印或硬编码任何真实/示例密钥、Token、Cookie、认证头或敏感配置；"
     "5) 严禁执行 pkill/killall 或按进程名批量停止其他 codex 进程。"
@@ -364,7 +370,7 @@ def load_tasks_manifest(path_str: str) -> tuple[list[dict[str, Any]], list[dict[
         tid = str(item.get("id") or "").strip()
         cwd = str(item.get("cwd") or "").strip()
         prompt = str(item.get("prompt") or "").strip()
-        target_rounds = str(item.get("target_rounds") or "25-35").strip()
+        target_rounds = str(item.get("target_rounds") or DEFAULT_TARGET_ROUNDS).strip()
         handoff_file = str(item.get("handoff_file") or "HANDOFF.md").strip()
 
         if not tid or len(tid) > 80 or not re.fullmatch(r"[A-Za-z0-9._-]+", tid):
@@ -413,7 +419,7 @@ def wrap_task_prompt(task: dict[str, Any], raw_prompt: bool = False) -> str:
     if raw_prompt or "[执行规范（自动附加）]" in base:
         return base
     return base + DEFAULT_CONTRACT_TEMPLATE.format(
-        target_rounds=task.get("target_rounds") or "25-35",
+        target_rounds=task.get("target_rounds") or DEFAULT_TARGET_ROUNDS,
         handoff_file=task.get("handoff_file") or "HANDOFF.md",
     )
 
@@ -759,11 +765,15 @@ def cmd_tick(args: argparse.Namespace) -> int:
         sib_workers = _collect_sibling_workers(base_home, eff_home)
 
         # Build guard plan using the exact same concurrency/breaker/filter semantics as codex_relay_guard.py
+        enforce_min = not bool(getattr(args, "no_enforce_min_rounds", False))
+        enforce_win = float(getattr(args, "enforce_window_min", DEFAULT_ENFORCE_WINDOW_MIN) or 0.0)
         if eff_exists:
             plan_ns = argparse.Namespace(
                 codex_home=eff_home,
                 min_user_turns=args.min_user_turns,
                 min_assistant_rounds=args.min_assistant_rounds,
+                enforce_min_rounds=enforce_min,
+                enforce_window_min=enforce_win,
                 max_concurrency=args.max_concurrency,
                 active_grace_sec=args.active_grace_sec,
                 handoff_rounds=args.handoff_rounds,
@@ -942,11 +952,16 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "--worker-file", str(wpath),
                     "--guard-script", guard_script,
                     "--thread-id", tid,
+                    "--min-user-turns", str(args.min_user_turns),
+                    "--min-assistant-rounds", str(args.min_assistant_rounds),
+                    "--enforce-window-min", str(enforce_win),
                     "--max-resume-slots", str(args.max_resume_slots),
                     "--timeout", str(args.timeout),
                     "--delay", str(delay),
                     "--prompt", args.resume_prompt,
                 ])
+                if enforce_min:
+                    wcmd.append("--enforce-min-rounds")
                 if codex_bin:
                     wcmd.extend(["--codex-bin", codex_bin])
                 if args.verified_only:
@@ -1191,7 +1206,17 @@ def cmd_run_resume_worker(args: argparse.Namespace) -> int:
     cmd = [sys.executable, "-B", args.guard_script]
     if args.codex_home:
         cmd.extend(["--codex-home", args.codex_home, "--no-account-isolation"])
-    cmd.extend(["--max-concurrency", str(args.max_concurrency), "resume"])
+    cmd.extend([
+        "--max-concurrency", str(args.max_concurrency),
+        "--min-user-turns", str(getattr(args, "min_user_turns", DEFAULT_MIN_USER_TURNS)),
+        "--min-assistant-rounds", str(getattr(args, "min_assistant_rounds", DEFAULT_MIN_ASSISTANT_ROUNDS)),
+    ])
+    if getattr(args, "enforce_min_rounds", False):
+        cmd.append("--enforce-min-rounds")
+        ewin = float(getattr(args, "enforce_window_min", 0.0) or 0.0)
+        if ewin > 0:
+            cmd.extend(["--enforce-window-min", str(ewin)])
+    cmd.append("resume")
     if args.verified_only:
         cmd.append("--verified-only")
     if args.interrupted_only:
@@ -1215,7 +1240,7 @@ def cmd_run_resume_worker(args: argparse.Namespace) -> int:
     proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     rc = int(proc.returncode)
     resume_err_map = {
-        2: "timeout",
+        2: "needs_more_rounds_or_timeout",
         3: "unrecoverable",
         4: "not_found",
         5: "codex_not_found",
@@ -1363,9 +1388,13 @@ def cmd_watch(args: argparse.Namespace) -> int:
     try:
         while not stop_flag[0]:
             iteration += 1
-            if args.env_file:
-                _load_env_file_into_environ(args.env_file)
-            cmd_tick(args)
+            try:
+                if args.env_file:
+                    _load_env_file_into_environ(args.env_file)
+                cmd_tick(args)
+            except Exception as exc:
+                print(f"[watch] tick error={type(exc).__name__}", file=sys.stderr, flush=True)
+            sys.stdout.flush()
             if max_iters > 0 and iteration >= max_iters:
                 break
             deadline = time.time() + interval
@@ -1428,8 +1457,10 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--verified-only", action="store_true", help="日常安全锁：仅派发已通过 record-review 核实的中断单")
         parser.add_argument("--interrupted-only", action="store_true", help="仅回补无缺工具的中断会话")
         parser.add_argument("--only-under-target", action="store_true", help="仅回补低于 15 轮的候选")
-        parser.add_argument("--min-user-turns", type=int, default=1)
-        parser.add_argument("--min-assistant-rounds", type=int, default=15)
+        parser.add_argument("--min-user-turns", type=int, default=DEFAULT_MIN_USER_TURNS, help="本地用户有效回合安全门槛（默认 2，对应站方约 3~4 轮用户交互，告别 2 轮擦边）")
+        parser.add_argument("--min-assistant-rounds", type=int, default=DEFAULT_MIN_ASSISTANT_ROUNDS, help="助手合格轮数安全门槛（默认 25 = 站方 15 轮 + 10 轮冗余）")
+        parser.add_argument("--no-enforce-min-rounds", action="store_true", help="关闭 +10 轮安全冗余强制补齐，回退为仅按 15 轮硬底线")
+        parser.add_argument("--enforce-window-min", type=float, default=DEFAULT_ENFORCE_WINDOW_MIN, help="仅对最近 N 分钟内结束的新会话强制按 25 轮补齐（默认 25 分钟，0=全部窗口），防重跑历史旧已合格单")
         parser.add_argument("--active-grace-sec", type=int, default=300)
         parser.add_argument("--handoff-rounds", type=int, default=guard.DEFAULT_HANDOFF_ROUNDS)
         parser.add_argument("--handoff-tokens", type=int, default=guard.DEFAULT_HANDOFF_TOKENS)
@@ -1471,6 +1502,10 @@ def build_parser() -> argparse.ArgumentParser:
     prw.add_argument("--worker-file", required=True)
     prw.add_argument("--guard-script", required=True)
     prw.add_argument("--thread-id", required=True)
+    prw.add_argument("--min-user-turns", type=int, default=DEFAULT_MIN_USER_TURNS)
+    prw.add_argument("--min-assistant-rounds", type=int, default=DEFAULT_MIN_ASSISTANT_ROUNDS)
+    prw.add_argument("--enforce-min-rounds", action="store_true")
+    prw.add_argument("--enforce-window-min", type=float, default=0.0)
     prw.add_argument("--max-resume-slots", type=int, default=4)
     prw.add_argument("--timeout", type=int, default=1800)
     prw.add_argument("--delay", type=float, default=0.0)

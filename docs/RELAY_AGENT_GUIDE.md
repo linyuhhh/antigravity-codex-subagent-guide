@@ -286,7 +286,8 @@ python scripts/codex_relay_guard.py --max-concurrency 20 breaker --reset
    python3 -B scripts/codex_task_runner.py --codex-home "$CODEX_HOME" --max-concurrency 2 watch --tasks tasks.json --hours 24 --max-resume-slots 2 --env-file ~/.codex_env --interval 60
    ```
 3. **脚本自动完成的防翻车动作**：
-   - **OS 原子硬并发闸门（零超发）**：无论新任务 worker、回补 worker 还是直接调用 `codex_relay_guard.py resume`，启动 `codex` 前一律必须抢占 `relay_guard/concurrency_slots/slot_*.lock` 原子槽位并复核本机存活 `codex` 进程数，从内核原语杜绝并发超发；
+  - **用户+1轮 & 助手+10轮安全冗余（默认本地用户≥2≈站方3~4轮、助手≥25轮达标、目标35~45轮）**：`codex_task_runner.py` 默认将新任务目标拉高到 **35~45 轮（最低 25+ 轮）**，并在最近 25 分钟新鲜窗口内强制按 **本地用户≥2（站方3~4轮）且助手≥25轮**（`--min-user-turns 2 --min-assistant-rounds 25 --enforce-min-rounds --enforce-window-min 25`）把擦边短单自动补满，彻底告别 13~20 轮擦边与单轮提问风险，同时保留历史老已合格单不误重跑。
+  - **OS 原子硬并发闸门（零超发）**：无论新任务 worker、回补 worker 还是直接调用 `codex_relay_guard.py resume`，启动 `codex` 前一律必须抢占 `relay_guard/concurrency_slots/slot_*.lock` 原子槽位并复核本机存活 `codex` 进程数，从内核原语杜绝并发超发；
    - **429 精准分型与单路探路**：自动区分 `rate_limit_429_concurrency`（并发超限，短冷却 30s 起）与 `rate_limit_429_daily_quota`（日额用尽，60s 指数退避），且 2 并发账号撞 429 后降为 **1 并发单路探路**，成功后再自动回升；
    - **单向指纹识别（绝不落盘明文 Key）**：仅计算 `SHA-256` 12 位不可逆指纹 `acct_<12hex>`，所有日志与 `account_registry.json` 零密钥明文；
    - **独立子目录隔离**：新账号自动隔离到 `$CODEX_HOME/relay_guard/accounts/acct_<12hex>/`，仅复制干净的 `config.toml` 与 `AGENTS.md`，**绝不复制**旧账号的 `sessions/`、`state_*.sqlite`、`auth.json` 与 `circuit_breaker.json`；

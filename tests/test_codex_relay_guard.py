@@ -1674,6 +1674,22 @@ print("slow ok")
         order = [item["thread_id"] for item in plan["dispatch_resume_queue"]]
         self.assertEqual(order, [tid_expiring, tid_mid, tid_fresh, tid_expired])
 
+    def test_trip_429_drops_two_slot_account_to_single_slot_probe_and_matches_quota_text(self) -> None:
+        """实测回归：2 并发账号撞 429 后应降到 1 并发单路探路（避免冷却结束双路齐撞），成功一次后恢复 2 并发；且中文/英文限额文案也能命中 429 分类。"""
+        st = guard.trip_429(str(self.home), "daily quota", 2)
+        self.assertEqual(st["state"], "COOLDOWN_429")
+        self.assertEqual(st["recommended_max_concurrency"], 1)
+
+        # 冷却结束后成功一次自动回升到 2 并发
+        st["cooldown_until"] = time.time() - 5
+        guard.save_breaker(str(self.home), st)
+        recovered = guard.record_success(str(self.home), 2)
+        self.assertEqual(recovered["state"], "OPEN")
+        self.assertEqual(recovered["recommended_max_concurrency"], 2)
+
+        for sample in ("HTTP 429 Too Many Requests", "quota exceeded", "每日额度已用尽", "已达并发上限"):
+            self.assertEqual(guard._classify_cli_failure(sample), "rate_limit_429", sample)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

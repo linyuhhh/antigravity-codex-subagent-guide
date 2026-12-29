@@ -113,7 +113,11 @@ SECRET_PATTERNS = [
 
 
 # 429 / 403 / 401 / 不可恢复的工具断裂历史 错误特征
-RE_429 = re.compile(r"(?:http\s*429|\b429\b|too many requests|rate[_ -]?limit|response_too_many_failed_attempts)", re.IGNORECASE)
+RE_429 = re.compile(
+    r"(?:http\s*429|\b429\b|too many requests|rate[_ -]?limit|response_too_many_failed_attempts"
+    r"|quota[_ -]?exceeded|daily[_ -]?limit|concurrency[_ -]?limit|每日额度|额度已用尽|并发上限|并发已满|请求过于频繁)",
+    re.IGNORECASE,
+)
 RE_403_401 = re.compile(
     r"(?:http\s*40[13]|\b403\s*forbidden\b|\b401\s*unauthorized\b|永久停用|account.*disabled|invalid[_ ]api[_ ]key|authentication failed)",
     re.IGNORECASE,
@@ -1167,7 +1171,7 @@ def trip_429(codex_home: str | None, reason: str, base_max_concurrency: int = 20
     c = int(st.get("consecutive_429") or 0) + 1
     backoff = min(600, 60 * (2 ** (c - 1))) + random.randint(5, 15)
     cur_cap = int(st.get("recommended_max_concurrency") or base_max_concurrency)
-    new_cap = max(2, cur_cap // 2)
+    new_cap = max(1, cur_cap // 2)
     st.update(
         {
             "state": "COOLDOWN_429",

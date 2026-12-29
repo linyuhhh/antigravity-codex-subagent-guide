@@ -579,6 +579,29 @@ class TestCodexTaskRunner(unittest.TestCase):
         self.assertEqual(r_back.returncode, 0, r_back.stdout + r_back.stderr)
         self.assertTrue(json.loads(r_back.stdout)["paused"])
 
+    def test_resume_worker_records_rate_limit_429_error_kind_and_drops_to_one_slot(self) -> None:
+        """回补 worker 撞 429 退出时必须显式写入 error_kind=rate_limit_429，并把 2 并发账号推荐并发降至 1 路探路。"""
+        tid = "eeee0001-0000-4000-8000-555555555555"
+        write_jsonl(self.sessions / f"rollout-{tid}.jsonl", make_interrupted_session(tid, str(self.proj), 8), age_sec=600)
+        mock_429 = self._create_mock_codex("429")
+
+        r = run_runner(
+            self.home, "--max-concurrency", "2", "tick",
+            "--rescue-only", "--hours", "24", "--max-resume-slots", "2",
+            "--stagger-sec", "0", "--jitter", "0", "--codex-bin", str(mock_429), "--json",
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self._wait_workers_done(1, codex_home=self.home)
+
+        workers = [
+            json.loads(p.read_text(encoding="utf-8"))
+            for p in (self.home / "relay_guard" / "runner_workers").glob("resume_*.json")
+        ]
+        self.assertEqual(len(workers), 1)
+        self.assertEqual((workers[0]["status"], workers[0]["exit_code"], workers[0]["error_kind"]), ("failed", 7, "rate_limit_429"))
+        brk = guard.load_breaker(str(self.home), 2)
+        self.assertEqual((brk["state"], brk["recommended_max_concurrency"]), ("COOLDOWN_429", 1))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

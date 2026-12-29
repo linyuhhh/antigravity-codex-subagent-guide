@@ -1132,9 +1132,22 @@ def cmd_run_resume_worker(args: argparse.Namespace) -> int:
     rec["status"] = "running"
     _atomic_write_json(wpath, rec)
     proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rc = int(proc.returncode)
+    resume_err_map = {
+        2: "timeout",
+        3: "unrecoverable",
+        4: "not_found",
+        5: "codex_not_found",
+        6: "skipped_busy",
+        7: "rate_limit_429",
+        8: "auth_403_401",
+        9: "missing_env",
+        10: "review_hold",
+    }
     rec.update(
-        status="done" if proc.returncode == 0 else "failed",
-        exit_code=int(proc.returncode),
+        status="done" if rc == 0 else "failed",
+        exit_code=rc,
+        error_kind="" if rc == 0 else resume_err_map.get(rc, "cli_error"),
         finished_at=time.time(),
         finished_str=time.strftime("%Y-%m-%d %H:%M:%S"),
     )

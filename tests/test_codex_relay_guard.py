@@ -1348,6 +1348,87 @@ print("slow ok")
         self.assertEqual(run_cli(self.home, "record-review", "--verdict", "pass").returncode, 4)
         self.assertEqual(run_cli(self.home, "record-review", tid_a, "--response-id", rid_real, "--verdict", "pass").returncode, 4)
 
+    def test_doctor_checks_relay_config_websocket_approvals_env_and_agents(self) -> None:
+        # 1. Incomplete relay config -> missing approvals_reviewer, websockets, env_key, AGENTS.md
+        cfg = self.home / "config.toml"
+        cfg.write_text(
+            'model_provider = "pirten"\n\n'
+            '[model_providers.pirten]\n'
+            'wire_api = "responses"\n'
+            'requires_openai_auth = false\n'
+            'env_key = "TEST_DOCTOR_KEY_MISSING"\n',
+            encoding="utf-8",
+        )
+        r_bad = run_cli(self.home, "doctor", "--workdir", str(self.workdir), "--json")
+        self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+        d_bad = json.loads(r_bad.stdout)
+        self.assertEqual(d_bad["mode"], "relay")
+        err_codes = {e["code"] for e in d_bad["errors"]}
+        warn_codes = {w["code"] for w in d_bad["warnings"]}
+        self.assertIn("missing_env_key", err_codes)
+        self.assertIn("websockets_disabled", warn_codes)
+        self.assertIn("websockets_v2_disabled", warn_codes)
+        self.assertIn("missing_approvals_reviewer", warn_codes)
+        self.assertIn("missing_handoff_agents", warn_codes)
+
+        # 2. Full official Pirten best-practice config + env var + HANDOFF AGENTS.md -> strict pass (0)
+        cfg.write_text(
+            'approvals_reviewer = "user"\n'
+            'model_provider = "pirten"\n\n'
+            '[model_providers.pirten]\n'
+            'wire_api = "responses"\n'
+            'supports_websockets = true\n'
+            'requires_openai_auth = false\n'
+            'env_key = "TEST_DOCTOR_KEY_OK"\n\n'
+            '[features]\n'
+            'responses_websockets_v2 = true\n',
+            encoding="utf-8",
+        )
+        (self.home / "AGENTS.md").write_text("# Relay Rules\nWrite HANDOFF.md near 78-80 rounds.\n", encoding="utf-8")
+        secret_val = "dummy-doctor-env-val-999999"
+        env = os.environ.copy()
+        env["TEST_DOCTOR_KEY_OK"] = secret_val
+        r_ok = subprocess.run(
+            [sys.executable, str(SCRIPT), "--codex-home", str(self.home), "doctor", "--strict", "--json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        d_ok = json.loads(r_ok.stdout)
+        self.assertTrue(d_ok["strict_ok"])
+        self.assertEqual(d_ok["errors"], [])
+        self.assertEqual(d_ok["warnings"], [])
+        self.assertNotIn(secret_val, r_ok.stdout + r_ok.stderr)
+
+    def test_handoff_recommended_blocks_resume_near_100_cap_and_250k_wall(self) -> None:
+        tid_rounds = "9c000000-0000-4000-8000-111111111111"
+        tid_tokens = "9c000000-0000-4000-8000-222222222222"
+
+        # Near 100-call cap (79 api_rounds)
+        rows_r = make_0180_session(tid_rounds, str(self.workdir), 2, 79, unclosed=True)
+        write_jsonl(self.sessions / f"rollout-{tid_rounds}.jsonl", rows_r)
+
+        # Near 250K context wall (190K input_tokens despite only 10 rounds)
+        rows_t = make_0180_session(tid_tokens, str(self.workdir), 2, 10, unclosed=True)
+        rows_t.append({"type": "token_usage_record", "payload": {"usage": {"input_tokens": 190000, "output_tokens": 500}}})
+        write_jsonl(self.sessions / f"rollout-{tid_tokens}.jsonl", rows_t)
+
+        plan = json.loads(run_cli(self.home, "plan", "--hours", "0", "--json").stdout)
+        self.assertEqual(plan["handoff_recommended_count"], 2)
+        self.assertEqual(plan["dispatch_resume_queue"], [])
+        self.assertEqual(plan["review_counts"].get("handoff_recommended"), 2)
+
+        for tid in (tid_rounds, tid_tokens):
+            chk = json.loads(run_cli(self.home, "check", tid, "--json").stdout)
+            self.assertTrue(chk["handoff_recommended"])
+            self.assertEqual(
+                run_cli(self.home, "record-review", tid, "--verdict", "interrupted", "--unfinished").returncode,
+                10,
+            )
+            self.assertEqual(
+                run_cli(self.home, "resume", tid, "--codex-bin", "must-not-run", "--prompt", "review").returncode,
+                10,
+            )
+
     def test_conservative_tool_burst_round_counting_matches_pirten(self) -> None:
         """实测回归：tur=15~17 但有效工具调用轮 bursts=12~13 时，站方实际判 12~13 轮未通过；脚本必须按 min(api_rounds, tool_bursts) 判 NEED_RESUME 不再漏补。"""
         t_12 = "50505050-1111-1111-1111-111111111111"

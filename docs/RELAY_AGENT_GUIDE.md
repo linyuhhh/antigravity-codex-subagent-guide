@@ -59,6 +59,17 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --max-concur
 
 本机记录保存在 `CODEX_HOME/relay_guard/reviews`，只含完整线程号、枚举结论、是否有待办、记录时间和副本元数据指纹。仅允许对同一份快照尝试一次，24 小时后过期。记录变化、审批损坏或已尝试时返回 10，禁止在巡检里重复签发。普通进程和已抢锁但尚未启动的恢复任务共同占用总配额，同一恢复进程与其锁只计算一次。启动前再次核对进程、配额、熔断、文件及复核结果。已使用的快照再次申请也返回 10。核实模式沿用 Codex 客户端原权限，不额外开启沙箱绕过选项。子进程日志不会原样转发。
 
+### 配置体检与 78~80 轮 / 180K Token 交接护栏（缓存 v13）
+
+从源头减少长会话中途断流和撞 100 轮 / 250K 压缩墙，建议每次上线或改配置后先跑一次只读体检（绝不回显任何环境变量密钥值）：
+
+```bash
+python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" doctor --workdir . --json
+```
+
+- 体检项涵盖：`wire_api = "responses"`、`supports_websockets = true`、`[features] responses_websockets_v2 = true`、顶层 `approvals_reviewer = "user"`、`env_key` 环境变量就绪状态、是否误开自动压缩，以及是否已安装包含 `HANDOFF.md` 规范的 `AGENTS.md`（可直接参考 [templates/AGENTS.pirten.md](../templates/AGENTS.pirten.md) 与 [templates/codex-config.example.toml](../templates/codex-config.example.toml)）。
+- 当某条会话 `api_rounds >= 78`（`--handoff-rounds`）或最新 `input_tokens >= 180000`（`--handoff-tokens`）时，`check` / `plan` 会标记 `handoff_recommended: true`，`plan` / `resume` / `record-review --unfinished` 会以 `handoff_recommended` 拦截继续硬续，避免直接撞死在 100 次上限或 250K 压缩墙上。
+
 ### 每 8 分钟规划一次
 
 ```bash

@@ -110,6 +110,9 @@ experimental_bearer_token = ""  # 在本地填入你的中转站 API Key
 如果你在多台设备或其他 AI / Runner 中以高并发（如 20 并发）调用本地 Codex CLI，可直接搭配本仓库自带的零依赖脚本 [scripts/codex_relay_guard.py](scripts/codex_relay_guard.py)、完整手册 [docs/RELAY_AGENT_GUIDE.md](docs/RELAY_AGENT_GUIDE.md) 及测试套件 [tests/test_codex_relay_guard.py](tests/test_codex_relay_guard.py)：
 
 ```bash
+# 0. 只读配置体检（核对 WebSocket、approvals_reviewer、env_key 与 HANDOFF AGENTS.md，绝不输出密钥值）
+python scripts/codex_relay_guard.py doctor --workdir . --json
+
 # 1. 高并发槽位规划（自动检查 429/403 熔断、扣除 RUNNING 占槽、优先排回补，剩余给新开）
 python scripts/codex_relay_guard.py --max-concurrency 20 plan --hours 24 --json
 
@@ -150,7 +153,8 @@ python -m unittest -v tests/test_codex_relay_guard.py
 ├── tests/
 │   └── test_codex_relay_guard.py          # 自动化单元测试（含 20 路抢锁与多进程互锁）
 ├── templates/
-│   └── codex-config.example.toml          # 脱敏版 Codex 中转站配置模板
+│   ├── codex-config.example.toml          # 脱敏版 Codex 中转站配置模板（含 WebSocket 与 approvals_reviewer）
+│   └── AGENTS.pirten.md                   # Pirten 官方 6 条守则 + 78~80 轮 HANDOFF.md 交接模板
 ├── rules/
 │   └── codex-relay-hygiene.md             # Antigravity 全局规则（always_on）
 ├── patches/

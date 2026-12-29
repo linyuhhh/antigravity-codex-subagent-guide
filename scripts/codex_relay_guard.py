@@ -130,9 +130,60 @@ RE_RELAY_SECRET_ERROR = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 12
+CACHE_SCHEMA_VERSION = 13
 # 高于站方建议下限的目标只用于报告，不可把已完成的会话重新变为待回补。
 ASSISTANT_FLOOR = 15
+DEFAULT_HANDOFF_ROUNDS = 78
+DEFAULT_HANDOFF_TOKENS = 180000
+
+
+def _parse_toml_minimal(text: str) -> dict[str, Any]:
+    """Zero-dependency TOML parser (uses stdlib tomllib on Python 3.11+, safe subset fallback on 3.10)."""
+    try:
+        import tomllib  # type: ignore[import-not-found]
+        return tomllib.loads(text)
+    except Exception:
+        pass
+    root: dict[str, Any] = {}
+    cur = root
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and "]" in line:
+            sec = line[1:line.index("]")].strip()
+            parts = [p.strip().strip('"').strip("'") for p in sec.split(".") if p.strip()]
+            cur = root
+            for part in parts:
+                nxt = cur.get(part)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    cur[part] = nxt
+                cur = nxt
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip().strip('"').strip("'")
+        v = v.strip()
+        if v.startswith('"') and '"' in v[1:]:
+            val: Any = v[1:v.index('"', 1)]
+        elif v.startswith("'") and "'" in v[1:]:
+            val = v[1:v.index("'", 1)]
+        else:
+            v = v.split("#", 1)[0].strip()
+            low = v.lower()
+            if low == "true":
+                val = True
+            elif low == "false":
+                val = False
+            else:
+                try:
+                    val = int(v)
+                except ValueError:
+                    val = v
+        cur[k] = val
+    return root
 
 
 def effective_min_rounds(requested: int) -> int:
@@ -755,6 +806,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     top_token_usage_count = 0
     event_token_count_unique = 0
     last_total_tokens: int | None = None
+    last_input_tokens = 0
     fallback_tool_rounds = 0
     in_tool_burst = False
     last_was_assistant_text = False
@@ -822,6 +874,10 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                 elif t == "token_usage_record":
                     top_token_usage_count += 1
                     rounds_in_current_turn += 1
+                    usage_obj = p.get("usage") if isinstance(p.get("usage"), dict) else {}
+                    inp = usage_obj.get("input_tokens")
+                    if isinstance(inp, int) and inp > 0:
+                        last_input_tokens = inp
                 elif t == "event_msg":
                     if pt == "task_started":
                         task_started += 1
@@ -918,6 +974,10 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                     elif pt == "token_count":
                         info = p.get("info")
                         if isinstance(info, dict):
+                            last_u = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
+                            inp = last_u.get("input_tokens")
+                            if isinstance(inp, int) and inp > 0:
+                                last_input_tokens = inp
                             total_usage = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
                             tt = total_usage.get("total_tokens")
                             if isinstance(tt, int) and tt > 0 and tt != last_total_tokens:
@@ -1025,6 +1085,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         "assistant_rounds": assistant_rounds,
         "api_rounds": api_rounds,
         "tool_burst_rounds": fallback_tool_rounds,
+        "last_input_tokens": last_input_tokens,
         "round_source": round_source,
         "task_started": task_started,
         "task_complete": task_complete,
@@ -1064,6 +1125,8 @@ def inspect_rollout(
     skip_subagent: bool = False,
     scan_cache: dict[str, Any] | None = None,
     cache_dirty_out: list[bool] | None = None,
+    handoff_rounds: int = DEFAULT_HANDOFF_ROUNDS,
+    handoff_tokens: int = DEFAULT_HANDOFF_TOKENS,
 ) -> dict[str, Any]:
     if active_procs is None:
         active_procs = get_active_codex_processes()
@@ -1093,6 +1156,14 @@ def inspect_rollout(
     assistant_rounds = int(static_rec["assistant_rounds"])
     api_rounds = int(static_rec.get("api_rounds", assistant_rounds))
     tool_burst_rounds = int(static_rec.get("tool_burst_rounds", 0))
+    last_input_tokens = int(static_rec.get("last_input_tokens") or 0)
+    handoff_reasons: list[str] = []
+    if handoff_rounds > 0 and api_rounds >= handoff_rounds:
+        handoff_reasons.append(f"api_rounds>={handoff_rounds}")
+    if handoff_tokens > 0 and last_input_tokens >= handoff_tokens:
+        handoff_reasons.append(f"input_tokens>={handoff_tokens}")
+    handoff_recommended = bool(handoff_reasons)
+    handoff_reason = "+".join(handoff_reasons)
     round_source = static_rec["round_source"]
     task_started = int(static_rec["task_started"])
     task_complete = int(static_rec["task_complete"])
@@ -1252,6 +1323,9 @@ def inspect_rollout(
         "assistant_rounds": assistant_rounds,
         "api_rounds": api_rounds,
         "tool_burst_rounds": tool_burst_rounds,
+        "last_input_tokens": last_input_tokens,
+        "handoff_recommended": handoff_recommended,
+        "handoff_reason": handoff_reason,
         "ended_on_429": ended_on_429,
         "requested_min_assistant_rounds": requested_min_rounds,
         "effective_min_assistant_rounds": min_assistant_rounds,
@@ -1477,6 +1551,8 @@ def inspect_thread_paths(
     active_grace_sec: int = 300,
     after_reboot: bool = False,
     skip_subagent: bool = False,
+    handoff_rounds: int = DEFAULT_HANDOFF_ROUNDS,
+    handoff_tokens: int = DEFAULT_HANDOFF_TOKENS,
 ) -> dict[str, Any]:
     active_procs = get_active_codex_processes()
     unnamed_cnt = count_unnamed_exec_procs(active_procs)
@@ -1493,6 +1569,8 @@ def inspect_thread_paths(
             active_grace_sec=active_grace_sec,
             after_reboot=after_reboot,
             skip_subagent=skip_subagent,
+            handoff_rounds=handoff_rounds,
+            handoff_tokens=handoff_tokens,
         )
         for p in paths
     ]
@@ -1524,6 +1602,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
             skip_subagent=args.skip_subagent,
             scan_cache=scan_cache,
             cache_dirty_out=cache_dirty,
+            handoff_rounds=args.handoff_rounds,
+            handoff_tokens=args.handoff_tokens,
         )
         for p in files
     ]
@@ -1853,7 +1933,12 @@ def cmd_record_review(args: argparse.Namespace) -> int:
     paths = find_all_by_thread_id(resolve_sessions_dir(home), tid)
     if not paths:
         return 4
-    rec = inspect_thread_paths(paths, codex_home=home)
+    rec = inspect_thread_paths(
+        paths,
+        codex_home=home,
+        handoff_rounds=getattr(args, "handoff_rounds", DEFAULT_HANDOFF_ROUNDS),
+        handoff_tokens=getattr(args, "handoff_tokens", DEFAULT_HANDOFF_TOKENS),
+    )
     if (str(rec.get("thread_id", "")).lower() != tid or rec.get("duplicate_files") != len(paths)
             or not rec.get("review_revision")):
         print("线程副本不一致或不可读，未记录。", file=sys.stderr)
@@ -1864,8 +1949,9 @@ def cmd_record_review(args: argparse.Namespace) -> int:
         print("已确认的终态不能通过此命令重新开放。", file=sys.stderr)
         return 10
     if args.unfinished and (rec["status"] != "INTERRUPTED_RESUMABLE" or rec["missing_tool_count"]
-                            or rec["ended_on_429"] or rec["tail_error"] in ("auth", "cancelled", "missing_env")):
-        print("没有可安全继续的中断记录，未创建恢复许可。", file=sys.stderr)
+                            or rec["ended_on_429"] or rec["tail_error"] in ("auth", "cancelled", "missing_env")
+                            or rec.get("handoff_recommended")):
+        print("没有可安全继续的中断记录（或已接近 100 轮/250K 墙，建议写 HANDOFF.md 开新会话），未创建恢复许可。", file=sys.stderr)
         return 10
     locked, _ = acquire_thread_lock(home, tid)
     if not locked:
@@ -1906,6 +1992,8 @@ def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
         return record["tail_kind"]
     if not record.get("resumable") or not record.get("thread_id"):
         return "not_resumable"
+    if record.get("handoff_recommended"):
+        return "handoff_recommended"
     rounds = record["assistant_rounds"]
     floor = effective_min_rounds(args.min_assistant_rounds)
     if args.interrupted_only and record["missing_tool_count"]:
@@ -1966,6 +2054,8 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
             skip_subagent=args.skip_subagent,
             scan_cache=scan_cache,
             cache_dirty_out=cache_dirty,
+            handoff_rounds=args.handoff_rounds,
+            handoff_tokens=args.handoff_tokens,
         )
         for p in files
     ]
@@ -2121,6 +2211,7 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         "audit_only": args.audit_only,
         "verified_only": args.verified_only,
         "site_verdict_counts": verdict_counts,
+        "handoff_recommended_count": sum(1 for r in records if r.get("handoff_recommended")),
         "interrupted_only": args.interrupted_only,
         "only_under_target": args.only_under_target,
         "review_counts": review_counts,
@@ -2157,7 +2248,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
         keys = ("scanned_total_sessions", "outside_window_copies", "window_tail_counts",
                 "tail_counts", "closed_copy_count", "copy_conflict_counts",
                 "breakdown_by_status", "eligible_resume_count", "dispatch_batch_size",
-                "verified_only", "site_verdict_counts", "review_counts", "copy_changes", "tail_report")
+                "verified_only", "site_verdict_counts", "handoff_recommended_count",
+                "review_counts", "copy_changes", "tail_report")
         print(json.dumps({k: payload[k] for k in keys}, ensure_ascii=False, separators=(",", ":")))
     elif args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -2208,6 +2300,110 @@ def cmd_recover(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Read-only configuration & environment health check for Pirten / relay Codex setups (never prints secret values)."""
+    home = resolve_codex_home(args.codex_home)
+    cfg_path = home / "config.toml"
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+    info: list[dict[str, str]] = []
+
+    cfg: dict[str, Any] = {}
+    config_exists = cfg_path.is_file()
+    if not config_exists:
+        errors.append({"code": "missing_config", "message": "未找到 CODEX_HOME/config.toml，请先参考 templates/codex-config.example.toml 配置。"})
+    else:
+        try:
+            cfg = _parse_toml_minimal(cfg_path.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            errors.append({"code": "unreadable_config", "message": "无法读取 CODEX_HOME/config.toml。"})
+
+    provider = str(cfg.get("model_provider") or "").strip()
+    is_relay = bool(provider and provider.lower() != "openai")
+    mode = "relay" if is_relay else "official_account"
+
+    provider_cfg: dict[str, Any] = {}
+    if is_relay:
+        providers_map = cfg.get("model_providers") if isinstance(cfg.get("model_providers"), dict) else {}
+        raw_pcfg = providers_map.get(provider)
+        if isinstance(raw_pcfg, dict):
+            provider_cfg = raw_pcfg
+        else:
+            errors.append({"code": "missing_provider_section", "message": f"未找到 [model_providers.{provider}] 配置节。"})
+
+        wire_api = str(provider_cfg.get("wire_api") or "").strip()
+        if wire_api != "responses":
+            errors.append({"code": "wire_api_not_responses", "message": f"[model_providers.{provider}] 必须设置 wire_api = \"responses\"（当前: {wire_api or '未设置'}）。"})
+
+        if provider_cfg.get("supports_websockets") is not True:
+            warnings.append({"code": "websockets_disabled", "message": f"建议在 [model_providers.{provider}] 开启 supports_websockets = true（Pirten 官方推荐，降低长会话延迟与断流风险）。"})
+
+        features = cfg.get("features") if isinstance(cfg.get("features"), dict) else {}
+        if features.get("responses_websockets_v2") is not True:
+            warnings.append({"code": "websockets_v2_disabled", "message": "建议在 [features] 中开启 responses_websockets_v2 = true 以兼容 WebSocket v2。"})
+
+        if str(cfg.get("approvals_reviewer") or "").strip() != "user":
+            warnings.append({"code": "missing_approvals_reviewer", "message": "建议在 config.toml 顶层设置 approvals_reviewer = \"user\"，避免新版 Codex CLI 调用不受支持的 codex-auto-review。"})
+
+        if cfg.get("model_auto_compact_token_limit") or features.get("auto_compact") is True:
+            warnings.append({"code": "compaction_enabled", "message": "中转站不支持上下文压缩，建议移除自动压缩配置并改用 78~80 轮 HANDOFF.md 交接。"})
+
+        env_key = str(provider_cfg.get("env_key") or "").strip()
+        has_inline_bearer = bool(str(provider_cfg.get("experimental_bearer_token") or "").strip())
+        if env_key:
+            if not os.environ.get(env_key):
+                errors.append({"code": "missing_env_key", "message": f"当前环境变量缺少 {env_key}（绝不打印密钥值），启动或恢复前请先在环境中注入。"})
+            else:
+                info.append({"code": "env_key_present", "message": f"环境变量 {env_key} 已就绪（值已隐藏）。"})
+        elif has_inline_bearer:
+            warnings.append({"code": "inline_bearer_token", "message": "检测到明文 experimental_bearer_token，建议改用 env_key 环境变量注入以防误提交或泄露。"})
+        elif provider_cfg.get("requires_openai_auth") is False:
+            errors.append({"code": "no_relay_credential", "message": f"[model_providers.{provider}] 未配置 env_key。"})
+    elif config_exists:
+        info.append({"code": "official_mode", "message": "当前 config.toml 未启用第三方 model_provider，处于官方账号模式（无需中转站 WebSocket/env_key 项）。"})
+
+    agents_candidates = [home / "AGENTS.md"]
+    if getattr(args, "workdir", None):
+        agents_candidates.append(pathlib.Path(args.workdir).expanduser().resolve() / "AGENTS.md")
+    agents_handoff_installed = False
+    for cand in agents_candidates:
+        try:
+            if cand.is_file() and "handoff.md" in cand.read_text(encoding="utf-8", errors="ignore").lower():
+                agents_handoff_installed = True
+                break
+        except OSError:
+            continue
+    if is_relay and not agents_handoff_installed:
+        warnings.append({"code": "missing_handoff_agents", "message": "未在 CODEX_HOME 或工作目录检测到包含 HANDOFF.md 交接规范的 AGENTS.md，建议参考 templates/AGENTS.pirten.md 安装。"})
+
+    payload = {
+        "mode": mode,
+        "config_exists": config_exists,
+        "model_provider": provider or "openai",
+        "agents_handoff_installed": agents_handoff_installed,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "ok": len(errors) == 0,
+        "strict_ok": len(errors) == 0 and len(warnings) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "info": info,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"[DOCTOR] mode={mode} | provider={payload['model_provider']} | errors={len(errors)} | warnings={len(warnings)} | handoff_agents={agents_handoff_installed}")
+        for item in errors:
+            print(f"  [ERROR] {item['code']}: {item['message']}")
+        for item in warnings:
+            print(f"  [WARN]  {item['code']}: {item['message']}")
+        for item in info:
+            print(f"  [INFO]  {item['code']}: {item['message']}")
+    if errors or (getattr(args, "strict", False) and warnings):
+        return 2
+    return 0
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     sessions_dir = resolve_sessions_dir(args.codex_home)
     paths = find_all_by_thread_id(sessions_dir, args.thread_id)
@@ -2223,6 +2419,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         min_assistant_rounds=args.min_assistant_rounds,
         active_grace_sec=args.active_grace_sec,
         skip_subagent=args.skip_subagent,
+        handoff_rounds=args.handoff_rounds,
+        handoff_tokens=args.handoff_tokens,
     )
     if args.json:
         print(json.dumps(r, ensure_ascii=False, indent=2))
@@ -2301,6 +2499,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
         active_grace_sec=args.active_grace_sec,
         after_reboot=args.after_reboot,
         skip_subagent=args.skip_subagent,
+        handoff_rounds=args.handoff_rounds,
+        handoff_tokens=args.handoff_tokens,
     )
     if str(before.get("thread_id") or "").lower() != args.thread_id.strip().lower():
         print("SKIP: 记录内部 ID 与指定线程不一致，未启动 Codex。", file=sys.stderr)
@@ -2508,6 +2708,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-assistant-rounds", type=int, default=15, help="助手轮数目标（默认 15）；高于 15 的部分只用于统计，不触发回补")
     p.add_argument("--max-concurrency", type=int, default=20, help="总并发槽位上限（默认 20，回补与新开共享）")
     p.add_argument("--active-grace-sec", type=int, default=300, help="未名新建进程静默保护秒数（默认 300s）")
+    p.add_argument("--handoff-rounds", type=int, default=DEFAULT_HANDOFF_ROUNDS, help="触发 HANDOFF.md 交接预警的 API 轮数阈值（默认 78，0 表示关闭）")
+    p.add_argument("--handoff-tokens", type=int, default=DEFAULT_HANDOFF_TOKENS, help="触发 HANDOFF.md 交接预警的输入上下文 Token 阈值（默认 180000，0 表示关闭）")
     p.add_argument("--skip-subagent", action="store_true", help="可选：跳过纯 subagent 线程（默认关闭，因中转站同样对子代理 thread_id 判分且可 resume 救活）")
 
     sub = p.add_subparsers(dest="command", required=True)
@@ -2548,6 +2750,12 @@ def build_parser() -> argparse.ArgumentParser:
     pfr.add_argument("--json", action="store_true", help="输出脱敏结构化 JSON")
     pfr.set_defaults(func=cmd_find_response)
 
+    pdoc = sub.add_parser("doctor", help="只读体检 config.toml（WebSocket / approvals_reviewer / env_key / HANDOFF AGENTS.md）")
+    pdoc.add_argument("--workdir", default=None, help="可选：同时检查项目根目录下的 AGENTS.md")
+    pdoc.add_argument("--strict", action="store_true", help="严格模式：存在告警项时也返回退出码 2")
+    pdoc.add_argument("--json", action="store_true", help="输出结构化 JSON（绝不回显密钥值）")
+    pdoc.set_defaults(func=cmd_doctor)
+
     pc = sub.add_parser("check", help="检查单个 thread_id（0=合格 2=需回补 3=染毒/不可恢复 4=未找到 6=运行中）")
     pc.add_argument("thread_id", help="目标 Codex 会话的 thread_id")
     pc.add_argument("--json", action="store_true", help="输出结构化 JSON")
@@ -2584,6 +2792,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.min_assistant_rounds < 1:
         parser.error("--min-assistant-rounds 必须为正整数")
+    if args.handoff_rounds < 0 or args.handoff_tokens < 0:
+        parser.error("--handoff-rounds 与 --handoff-tokens 不能为负数")
     if getattr(args, "verified_only", False):
         args.interrupted_only = True
         if args.max_concurrency < 1 or args.max_resume_slots < 0:

@@ -7,8 +7,10 @@ description: 调用中转站 Codex 子代理（agy-powertools_external）的全�
 
 通过 `agy-powertools_external` 调用本地 Codex 子代理时，必须严格遵守以下规则：
 
-1. **严格只走中转站（禁用官方账号）**
-   - 每次新对话首次调用 Codex 前，先核对 `~/.codex/config.toml` 确认 `model_provider = "custom"`，绝不切换到官方 OpenAI / ChatGPT Codex 账号。
+1. **先识别账号模式，绝不擅自切换账号**
+   - 每次新对话首次调用 Codex 前，只读核对 `~/.codex/config.toml`（绝不打印密钥值）：
+     - 若顶层设置了中转站 `model_provider`（如 `"custom"` / `"pirten"`），必须严格遵守本文件全部中转站铁律，推荐同时开启 `approvals_reviewer = "user"`、`supports_websockets = true`、`[features] responses_websockets_v2 = true` 并用 `env_key` 注入凭据。
+     - 若处于官方账号模式（未设置第三方 `model_provider`），不私自改回中转站配置。
    - 遇到 `403 / 401` 或账号停用直接停止并报告；遇到 `429 Too Many Requests` 停止等待，不循环重试。
 
 2. **固定权限与推理档位**
@@ -26,11 +28,11 @@ description: 调用中转站 Codex 子代理（agy-powertools_external）的全�
      - 注意：不可直接把 Powertools 的 `steps` 总数等同于中转站助手轮数（`steps` 包含中间说明文本，通常虚高 30%–45%）；应按“含 `toolCalls` 的 step 数 + 每轮末尾纯文本总结”核对真实助手轮数。
      - 若一轮结束后实算助手轮数仍 `< 15`（或仅 1 轮用户提问），必须立即在同一 `sessionId` 内继续派发真实有价值的测试/审计/验收任务补足，不留冷静期未达标会话。
      - **已达标即封存，新改动开新会话**：一旦某个会话已经满足 **用户 ≥ 2 轮且实算助手 ≥ 15 轮** 并完成当前闭环，再有新的独立功能或新一轮改动时，直接开启**新的 Codex 会话**（既能多攒合格会话记录，也能保持短上下文与更快速度），不再往已达标的旧会话里继续叠新需求。
-   - **严防触及 100 次上限**：提示词中始终给出精确文件与编译器路径，明确禁止全盘扫盘（如 `Get-ChildItem -Recurse`）、禁止 Codex 内部再派生子代理、禁止读取图片/视频。
+   - **严防触及 100 次上限与 250K 压缩墙**：提示词中始终给出精确文件与编译器路径，明确禁止全盘扫盘、禁止 Codex 内部再派生 `spawn_agent` 子代理、禁止开启上下文压缩；长任务接近 **78~80 轮** 或 **180K~200K token** 时先写五段式 `HANDOFF.md` 并开新会话接力（可配合 `templates/AGENTS.pirten.md` 与 `codex_relay_guard.py doctor` 检查）。
 
-5. **绝不中途打断或撤回**
+5. **绝不中途打断或误撤回**
    - 后台运行且 `wakeArmed: true` 时立即结束回合等待自动唤醒，绝不中途终止/取消正在执行的 Codex 流（避免“工具执行结果缺失”或“助手回复中途结束”）。
-   - 如遇冷静期未达标会话，只能通过 `resume` 同一 `sessionId` 补完真实任务，绝不点“撤回”。
+   - 如遇冷静期未达标会话，只能通过 `resume` 同一 `sessionId` 补完真实任务，绝不随意撤回普通合格/待定会话（官方例外：标记为「不重复计奖」的会话撤回不扣通过率）。
 
 6. **Windows 执行卫生与效率**
    - 派单时提醒 Codex：在 Windows 下优先编写简短 `.py` 脚本执行，避免在 PowerShell 中写复杂多层引号内联命令（减少无谓语法 `exit 1` 重试）。

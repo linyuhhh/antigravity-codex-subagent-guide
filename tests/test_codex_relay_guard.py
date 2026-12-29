@@ -535,6 +535,43 @@ print("slow ok")
         self.assertEqual(run_cli(self.home, "resume", conflict, "--prompt", "review",
                                  "--codex-bin", "must-not-run").returncode, 10)
 
+    def test_short_finished_copy_requires_both_history_and_clean_end(self) -> None:
+        names = ["finished", "aborted", "rate_limit", "no_history", "no_message", "same_time", "later_success"]
+        ids = {name: f"8200000{i}-0000-4000-8000-111111111111" for i, name in enumerate(names)}
+        for name, tid in ids.items():
+            if name != "no_history":
+                old = make_0180_session(tid, str(self.workdir), 2, 28, unclosed=name == "later_success")
+                write_jsonl(self.sessions / f"rollout-old-{tid}.jsonl", old, age_sec=2400)
+            rec = make_0180_session(tid, str(self.workdir), 1, 18 if name == "later_success" else 2, unclosed=True)
+            if name == "aborted":
+                event = {"type": "turn_aborted"}
+            elif name == "rate_limit":
+                event = {"type": "task_complete", "error": "HTTP 429 Too Many Requests"}
+            elif name == "no_message":
+                event = {"type": "task_complete"}
+            else:
+                event = {"type": "task_complete", "last_agent_message": "done"}
+            rec.append({"type": "event_msg", "payload": event})
+            latest = write_jsonl(self.sessions / f"rollout-latest-{tid}.jsonl", rec, age_sec=900)
+            if name == "same_time":
+                tied = make_0180_session(tid, str(self.workdir), 2, 6, unclosed=True, missing_tool=True)
+                extra = write_jsonl(self.sessions / f"rollout-tied-{tid}.jsonl", tied)
+                stamp = latest.stat().st_mtime_ns
+                os.utime(extra, ns=(stamp, stamp))
+        r = run_cli(self.home, "plan", "--hours", "0", "--audit-summary", "--only-under-target", "--interrupted-only")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["closed_copy_count"], 1)
+        self.assertEqual(data["copy_conflict_counts"], {"aborted": 1, "rate_limit": 1, "unresolved": 1, "open": 1})
+        self.assertEqual(data["breakdown_by_status"], {"OK": 2, "REVIEW_REQUIRED": 4, "NEED_RESUME": 1})
+        self.assertEqual(data["eligible_resume_count"], 0)
+        checked = json.loads(run_cli(self.home, "check", ids["finished"], "--json").stdout)
+        self.assertEqual((checked["status"], checked["assistant_rounds"], checked["latest_copy_rounds"]), ("OK", 28, 2))
+        self.assertTrue(checked["closed_copy_resolved"])
+        skipped = run_cli(self.home, "resume", ids["finished"], "--codex-bin", "must-not-run", "--prompt", "review")
+        self.assertEqual(skipped.returncode, 0, skipped.stderr)
+        self.assertIn("SKIP [OK]", skipped.stdout + skipped.stderr)
+
     def test_audit_summary_is_uncached_and_never_dispatches(self) -> None:
         tid = "80000000-0000-4000-8000-444444444444"
         path = self.sessions / f"rollout-{tid}.jsonl"

@@ -28,7 +28,7 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --max-concur
 
 1. `scan`、`plan`、`recover` 用时间窗口选出相关线程，再合并相同完整 ID 的历史 rollout 副本，与 `check` 和 `resume` 使用一致的副本范围。没有近期记录的旧线程不会因此加入。使用标准 `rollout-*.jsonl` 文件，保留原生完整 ID。不要使用线程前缀执行命令。
 2. `outside_window_copies` 统计多读了多少份历史文件。`window_tail_counts` 只统计窗口内记录，`tail_counts` 统计合并后的结果。`copy_changes` 仅列出两种范围中状态、末事件、工具缺失或末轮闭合等证据变化的记录。比较基于本次文件集合，不能还原以前某个时刻的快照。
-3. `copy_conflict` 表示旧副本本地检查通过，较新或同时写入的副本仍有异常。按 `REVIEW_REQUIRED` 隔离，不据旧副本认定后续工作已完成。旧副本中断而新副本完整通过的情况按合并结果处理。
+3. `closed_copy_count` 统计同一线程已有本地 `OK` 且最新短副本以助手答复和 `task_complete` 正常结束、没有错误或未返回工具的情况。保留已达标副本的本地轮数，不把各副本相加。单独的短会话不会因此变成 `OK`。如果最新写入时间相同且存在未解决异常，优先复核异常。`copy_conflict_counts` 对仍需复核的冲突按中止、限流、未闭合等原因分组。`copy_changes` 只比较时间窗口范围，同一窗口内也可能存在冲突。上述字段均不代表站方判卷。
 4. `tail_report` 的 `last` 是已知末事件名，`open` 表示末轮是否未闭合，`missing` 为未匹配的工具结果数，`copies` 为副本数量。如果 `copy_changes` 为空，本次汇总未发现由扩大时间范围引起的判定变化。不要据此猜测此前判卷，也不要批量重放工具操作。
 
 `tail_counts` 按末轮证据分组。`tail_report` 列出中断和单独复核的候选，不含工作目录、消息或原始报错。`thread` 仅供人工对照，不能把前缀交给 `resume`。`kind` 说明发生了什么，`hold` 说明为什么本轮没有派发。同一条可以同时出现工具结果缺失和轮数达标，缺失工具会优先显示。

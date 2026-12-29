@@ -1256,6 +1256,24 @@ def inspect_rollout(
     }
 
 
+def copy_end_kind(record: dict[str, Any]) -> str:
+    """Classify the end of one copy independently of local round estimates."""
+    last = record.get("last_event", "").split(":")[-1]
+    if last == "turn_aborted":
+        return "aborted"
+    if record.get("tail_error") == "rate_limit":
+        return "rate_limit"
+    if record.get("in_open_turn"):
+        return "open"
+    if record.get("missing_tool_count"):
+        return "missing_tool_output"
+    if (last == "task_complete" and record.get("in_open_turn") is False
+            and record.get("missing_tool_count") == 0 and record.get("tail_error") == ""
+            and record.get("last_meaningful_kind") == "assistant_message"):
+        return "clean_finish"
+    return "unresolved"
+
+
 def dedupe_records_by_thread(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """按 thread_id 合并同一会话的多份 rollout 副本（0.177.4 每次 resume 都会生成新副本）：
     - 任一副本为 SECRET_TAINTED -> 整个 thread_id 永久染毒禁跑
@@ -1317,16 +1335,32 @@ def dedupe_records_by_thread(records: list[dict[str, Any]]) -> list[dict[str, An
             best["advice"] = unrec_copy.get("advice", best.get("advice", ""))
 
         elif best.get("status") not in ("UNRECOVERABLE", "SUBAGENT_SKIP"):
-            # An older, longer rollout cannot establish that a more recent attempt finished.
-            # Keep the latest incomplete evidence visible, without replaying its actions.
-            newest = max(grp, key=lambda x: (x["mtime"], x["status"] != "OK"))
-            if (newest["status"] in ("NEED_RESUME", "INTERRUPTED_RESUMABLE", "REVIEW_REQUIRED")
-                    and any(x["status"] == "OK" for x in grp)):
+            # Never add counts across copies. An older OK is useful evidence only if the
+            # latest short copy actually closed. On equal mtimes, unresolved evidence wins.
+            def latest_key(x: dict[str, Any]) -> tuple[float, bool, bool]:
+                needs_check = x["status"] in ("NEED_RESUME", "INTERRUPTED_RESUMABLE", "REVIEW_REQUIRED")
+                unresolved = needs_check and not (
+                    x["status"] == "NEED_RESUME" and copy_end_kind(x) == "clean_finish"
+                )
+                return (x["mtime"], unresolved, needs_check)
+
+            newest = max(grp, key=latest_key)
+            passed = [x for x in grp if x["status"] == "OK"]
+            if newest["status"] == "OK" and best["status"] != "OK":
                 best = dict(newest)
-                best.update(status="REVIEW_REQUIRED", qualified=False, resumable=False,
-                            tail_kind="copy_conflict", interrupted=False,
-                            reasons=["较早副本已通过本地检查，较新或同时写入的副本未通过"],
-                            advice="核对最新任务的实际结果，禁止根据旧副本自动重跑。")
+            elif passed and newest["status"] in ("NEED_RESUME", "INTERRUPTED_RESUMABLE", "REVIEW_REQUIRED"):
+                end_kind = copy_end_kind(newest)
+                if newest["status"] == "NEED_RESUME" and end_kind == "clean_finish":
+                    best = dict(max(passed, key=_completeness))
+                    best.update(closed_copy_resolved=True,
+                                latest_copy_rounds=newest["assistant_rounds"],
+                                advice="同线程已有本地达标副本，最新短副本已正常收尾。未合计轮数，不自动续跑。")
+                else:
+                    best = dict(newest)
+                    best.update(status="REVIEW_REQUIRED", qualified=False, resumable=False,
+                                tail_kind="copy_conflict", interrupted=False,
+                                reasons=["同线程存在本地达标副本，但最近的记录含未解决异常"],
+                                advice="核对最新任务的实际结果，禁止根据旧副本自动重跑。")
 
         best["duplicate_files"] = len(grp)
         merged.append(best)
@@ -1630,6 +1664,7 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
     review_queue = []
     review_counts: dict[str, int] = {}
     tail_counts: dict[str, int] = {}
+    conflict_counts: dict[str, int] = {}
     tail_report = []
     review_only = [r for r in records if r["status"] == "REVIEW_REQUIRED"]
     eligible_count = 0
@@ -1642,6 +1677,9 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         if r["tail_kind"]:
             kind = r["tail_kind"]
             tail_counts[kind] = tail_counts.get(kind, 0) + 1
+            if kind == "copy_conflict":
+                end_kind = copy_end_kind(r)
+                conflict_counts[end_kind] = conflict_counts.get(end_kind, 0) + 1
             # 独立脱敏摘要不携带 cwd、完整线程号、消息、命令或报错原文。
             tid = r["thread_id"]
             tail_report.append({
@@ -1694,6 +1732,8 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         "outside_window_copies": len(files) - len(window_paths),
         "window_tail_counts": window_tail_counts,
         "copy_changes": copy_changes,
+        "closed_copy_count": sum(1 for r in records if r.get("closed_copy_resolved")),
+        "copy_conflict_counts": conflict_counts,
         "scanned_total_sessions": len(records),
         "duplicate_files_collapsed": max(0, len(files) - len(records)),
         "breakdown_by_status": breakdown,
@@ -1747,7 +1787,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
     payload, exit_code = _build_plan_payload(args, after_reboot=False, purged_locks=0)
     if args.audit_summary:
         keys = ("scanned_total_sessions", "outside_window_copies", "window_tail_counts",
-                "tail_counts", "breakdown_by_status", "eligible_resume_count", "dispatch_batch_size",
+                "tail_counts", "closed_copy_count", "copy_conflict_counts",
+                "breakdown_by_status", "eligible_resume_count", "dispatch_batch_size",
                 "copy_changes", "tail_report")
         print(json.dumps({k: payload[k] for k in keys}, ensure_ascii=False, separators=(",", ":")))
     elif args.json:

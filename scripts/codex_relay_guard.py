@@ -128,7 +128,7 @@ RE_RELAY_SECRET_ERROR = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 9
+CACHE_SCHEMA_VERSION = 10
 
 
 def find_missing_config_env_keys(codex_home: str | None, env: dict[str, str]) -> list[str]:
@@ -905,14 +905,24 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     # 扣除末尾 0 轮空失败 turn（如缺 env_key / 429 未发出），避免把空失败误算作有效用户轮
     user_turns = max(0, raw_user_turns - failed_empty_turns) if failed_empty_turns > 0 else raw_user_turns
     if top_token_usage_count > 0:
-        assistant_rounds = top_token_usage_count
+        api_rounds = top_token_usage_count
         round_source = "token_usage_record"
     elif event_token_count_unique > 0:
-        assistant_rounds = event_token_count_unique
+        api_rounds = event_token_count_unique
         round_source = "event_msg:token_count"
     else:
-        assistant_rounds = fallback_tool_rounds + (1 if last_was_assistant_text else 0)
+        api_rounds = fallback_tool_rounds + (1 if last_was_assistant_text else 0)
         round_source = "response_item_fallback"
+
+    # 线上实测对齐：每轮纯文本总结也会写 token_usage_record，导致 api_rounds 常比中转站有效助手轮虚高 2~5 轮
+    # （如 api_rounds=15~17、tool_bursts=12~13 时站方实际判 12~13 轮未通过）。
+    # 当会话存在真实工具调用时，取 min(api_rounds, tool_burst_rounds) 作为保守有效轮数，彻底消灭“虚高漏补”。
+    if fallback_tool_rounds > 0:
+        assistant_rounds = min(api_rounds, fallback_tool_rounds)
+        if assistant_rounds < api_rounds:
+            round_source = f"{round_source}+tool_bursts"
+    else:
+        assistant_rounds = api_rounds
 
     # 若末轮为空失败尝试(如 429/缺 env，没产生任何助手输出)，且前序已完成则不算中途断流，交由轮数判定是否达标
     transient_empty_fail = bool(
@@ -952,6 +962,8 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         "is_subagent": is_subagent,
         "user_turns": user_turns,
         "assistant_rounds": assistant_rounds,
+        "api_rounds": api_rounds,
+        "tool_burst_rounds": fallback_tool_rounds,
         "round_source": round_source,
         "task_started": task_started,
         "task_complete": task_complete,
@@ -1013,6 +1025,8 @@ def inspect_rollout(
     file_size = int(static_rec.get("size") or 0)
     user_turns = int(static_rec["user_turns"])
     assistant_rounds = int(static_rec["assistant_rounds"])
+    api_rounds = int(static_rec.get("api_rounds", assistant_rounds))
+    tool_burst_rounds = int(static_rec.get("tool_burst_rounds", 0))
     round_source = static_rec["round_source"]
     task_started = int(static_rec["task_started"])
     task_complete = int(static_rec["task_complete"])
@@ -1144,6 +1158,8 @@ def inspect_rollout(
         "cwd": cwd,
         "user_turns": user_turns,
         "assistant_rounds": assistant_rounds,
+        "api_rounds": api_rounds,
+        "tool_burst_rounds": tool_burst_rounds,
         "round_source": round_source,
         "task_started": task_started,
         "task_complete": task_complete,

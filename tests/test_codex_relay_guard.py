@@ -115,7 +115,15 @@ if mode == "ok":
     extra = [
         {{"type": "turn_context", "payload": {{"turn": 99}}}},
         {{"type": "event_msg", "payload": {{"type": "task_started"}}}},
-    ] + [{{"type": "token_usage_record", "payload": {{"total_tokens": 9000 + i}}}} for i in range(8)] + [
+    ] + [
+        item
+        for i in range(8)
+        for item in (
+            {{"type": "token_usage_record", "payload": {{"total_tokens": 9000 + i}}}},
+            {{"type": "response_item", "payload": {{"type": "custom_tool_call", "call_id": f"mk_{{i}}"}}}},
+            {{"type": "response_item", "payload": {{"type": "custom_tool_call_output", "call_id": f"mk_{{i}}"}}}},
+        )
+    ] + [
         {{"type": "response_item", "payload": {{"type": "message", "role": "assistant", "content": "resume done"}}}},
         {{"type": "event_msg", "payload": {{"type": "task_complete"}}}},
     ]
@@ -367,7 +375,15 @@ p = pathlib.Path({str(rollout)!r})
 extra = [
     {{"type": "turn_context", "payload": {{"turn": 2}}}},
     {{"type": "event_msg", "payload": {{"type": "task_started"}}}},
-] + [{{"type": "token_usage_record", "payload": {{"total_tokens": 5000 + i}}}} for i in range(6)] + [
+] + [
+    item
+    for i in range(6)
+    for item in (
+        {{"type": "token_usage_record", "payload": {{"total_tokens": 5000 + i}}}},
+        {{"type": "response_item", "payload": {{"type": "custom_tool_call", "call_id": f"sl_{{i}}"}}}},
+        {{"type": "response_item", "payload": {{"type": "custom_tool_call_output", "call_id": f"sl_{{i}}"}}}},
+    )
+] + [
     {{"type": "response_item", "payload": {{"type": "message", "role": "assistant", "content": "slow done"}}}},
     {{"type": "event_msg", "payload": {{"type": "task_complete"}}}},
 ]
@@ -514,6 +530,8 @@ print("slow ok")
         with target_path.open("a", encoding="utf-8") as f:
             for k in range(8):
                 f.write(json.dumps({"type": "token_usage_record", "payload": {"total_tokens": 9000 + k}}) + "\n")
+                f.write(json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": f"ap_{k}"}}) + "\n")
+                f.write(json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": f"ap_{k}"}}) + "\n")
             f.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "finished"}}) + "\n")
         r3 = run_cli(self.home, "--max-concurrency", "6", "plan", "--hours", "24", "--json")
         self.assertEqual(r3.returncode, 0)
@@ -689,7 +707,15 @@ print("slow ok")
             {"type": "event_msg", "payload": {"type": "turn_aborted"}},
             {"type": "turn_context", "payload": {"turn": 1}},
             {"type": "event_msg", "payload": {"type": "task_started"}},
-        ] + [{"type": "token_usage_record", "payload": {"total_tokens": (i + 1) * 200}} for i in range(18)] + [
+        ] + [
+            item
+            for i in range(18)
+            for item in (
+                {"type": "token_usage_record", "payload": {"total_tokens": (i + 1) * 200}},
+                {"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": f"sp_ok_{i}"}},
+                {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": f"sp_ok_{i}"}},
+            )
+        ] + [
             {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "finished cleanly"}},
             {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "finished cleanly", "error": {}}},
         ]
@@ -877,6 +903,36 @@ print("slow ok")
         r_cap = run_cli(self.home, "resume", t_cap_rt, "--codex-bin", str(mock_cap), "--jitter", "0", "--prompt", "try")
         self.assertEqual(r_cap.returncode, 0, r_cap.stdout + r_cap.stderr)
         self.assertEqual(json.loads(run_cli(self.home, "check", t_cap_rt, "--json").stdout)["status"], "UNRECOVERABLE")
+
+    def test_conservative_tool_burst_round_counting_matches_pirten(self) -> None:
+        """实测回归：tur=15~17 但有效工具调用轮 bursts=12~13 时，站方实际判 12~13 轮未通过；脚本必须按 min(api_rounds, tool_bursts) 判 NEED_RESUME 不再漏补。"""
+        t_12 = "50505050-1111-1111-1111-111111111111"
+        t_29 = "50505050-2222-2222-2222-222222222222"
+
+        # 构造 12 次工具调用 + 3 次纯文本总结（tur=15, bursts=12 -> 站方实判 12 轮未通过）
+        recs_12 = make_0180_session(t_12, str(self.workdir), 4, 12)
+        for extra_i in range(3):
+            recs_12.append({"type": "token_usage_record", "payload": {"total_tokens": 9000 + extra_i}})
+            recs_12.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "summary"}})
+        recs_12.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "summary"}})
+        write_jsonl(self.sessions / f"rollout-2026-12-29T04-33-00-{t_12}.jsonl", recs_12, age_sec=600)
+
+        # 构造 29 次工具调用 + 2 次纯文本总结（tur=31, bursts=29 -> 稳稳 OK）
+        recs_29 = make_0180_session(t_29, str(self.workdir), 3, 29)
+        for extra_i in range(2):
+            recs_29.append({"type": "token_usage_record", "payload": {"total_tokens": 9500 + extra_i}})
+            recs_29.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "summary"}})
+        write_jsonl(self.sessions / f"rollout-2026-12-29T01-55-00-{t_29}.jsonl", recs_29, age_sec=600)
+
+        r12 = run_cli(self.home, "check", t_12, "--json")
+        self.assertEqual(r12.returncode, 2, r12.stdout + r12.stderr)
+        d12 = json.loads(r12.stdout)
+        self.assertEqual((d12["status"], d12["assistant_rounds"], d12["api_rounds"], d12["tool_burst_rounds"]), ("NEED_RESUME", 12, 15, 12))
+
+        r29 = run_cli(self.home, "check", t_29, "--json")
+        self.assertEqual(r29.returncode, 0, r29.stdout + r29.stderr)
+        d29 = json.loads(r29.stdout)
+        self.assertEqual((d29["status"], d29["assistant_rounds"], d29["api_rounds"], d29["tool_burst_rounds"]), ("OK", 29, 31, 29))
 
 
 if __name__ == "__main__":

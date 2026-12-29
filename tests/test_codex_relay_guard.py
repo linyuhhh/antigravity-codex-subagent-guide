@@ -499,6 +499,54 @@ print("slow ok")
         q_ids = [x["thread_id"] for x in json.loads(r_plan.stdout)["dispatch_resume_queue"]]
         self.assertEqual(q_ids, [t_now], f"Expired copied rollout should be skipped, got {q_ids}")
 
+    def test_window_selects_threads_and_compares_outside_copies(self) -> None:
+        conflict = "80000000-0000-4000-8000-111111111111"
+        resolved = "80000000-0000-4000-8000-222222222222"
+        expired = "80000000-0000-4000-8000-333333333333"
+        for tid, old, broken in [(conflict, True, False), (conflict, False, True),
+                                 (resolved, True, True), (resolved, False, False), (expired, True, True)]:
+            part = "old" if old else "new"
+            data = make_0180_session(tid, str(self.workdir), 2, 3 if broken else 24,
+                                     unclosed=broken, missing_tool=broken)
+            write_jsonl(self.sessions / f"rollout-{part}-{tid}.jsonl", data, age_sec=91000 if old else 7200)
+        audit = run_cli(self.home, "plan", "--hours", "24", "--audit-summary")
+        self.assertEqual(audit.returncode, 0, audit.stderr)
+        data = json.loads(audit.stdout)
+        self.assertEqual(data["scanned_total_sessions"], 2)
+        self.assertEqual(data["outside_window_copies"], 2)
+        self.assertEqual(data["window_tail_counts"], {"missing_tool_output": 1})
+        self.assertEqual(data["tail_counts"], {"copy_conflict": 1})
+        self.assertEqual(data["copy_changes"][0]["window"]["missing"], 1)
+        self.assertEqual(data["copy_changes"][0]["merged"]["status"], "REVIEW_REQUIRED")
+        self.assertNotIn(conflict, audit.stdout)
+        self.assertNotIn(str(self.workdir), audit.stdout)
+        self.assertEqual(data["dispatch_batch_size"], 0)
+        self.assertFalse(guard.scan_cache_path(str(self.home)).exists())
+        for action in ("plan", "recover"):
+            result = json.loads(run_cli(self.home, action, "--hours", "24", "--json").stdout)
+            self.assertEqual(result["breakdown_by_status"], {"REVIEW_REQUIRED": 1, "OK": 1})
+            self.assertEqual(result["dispatch_resume_queue"], [])
+        scan = json.loads(run_cli(self.home, "scan", "--hours", "24", "--json").stdout)
+        self.assertEqual({r["thread_id"]: r["status"] for r in scan["records"]},
+                         {conflict: "REVIEW_REQUIRED", resolved: "OK"})
+        check = json.loads(run_cli(self.home, "check", conflict, "--json").stdout)
+        self.assertEqual((check["status"], check["duplicate_files"]), ("REVIEW_REQUIRED", 2))
+        self.assertEqual(run_cli(self.home, "check", conflict[:12], "--json").returncode, 4)
+        self.assertEqual(run_cli(self.home, "resume", conflict, "--prompt", "review",
+                                 "--codex-bin", "must-not-run").returncode, 10)
+
+    def test_audit_summary_is_uncached_and_never_dispatches(self) -> None:
+        tid = "80000000-0000-4000-8000-444444444444"
+        path = self.sessions / f"rollout-{tid}.jsonl"
+        write_jsonl(path, make_0180_session(tid, str(self.workdir), 2, 7, unclosed=True))
+        args = ("plan", "--hours", "24", "--interrupted-only", "--only-under-target")
+        regular = json.loads(run_cli(self.home, *args, "--json").stdout)
+        self.assertEqual(regular["dispatch_batch_size"], 1)
+        audit = json.loads(run_cli(self.home, *args, "--audit-summary").stdout)
+        self.assertEqual((audit["eligible_resume_count"], audit["dispatch_batch_size"]), (1, 0))
+        self.assertTrue(audit["tail_report"][0]["open"])
+        self.assertEqual(audit["tail_report"][0]["missing"], 0)
+
     def test_incremental_cache_speed_and_invalidation(self) -> None:
         """300 个含超大 world_state 行的会话文件：首次冷扫快、二次命中增量缓存极快，且文件追加后精准失效重算。"""
         big_ws = {"type": "world_state", "payload": {"blob": "x" * 20000}}

@@ -1316,6 +1316,18 @@ def dedupe_records_by_thread(records: list[dict[str, Any]]) -> list[dict[str, An
             best["reasons"] = list(unrec_copy.get("reasons") or ["不可恢复会话"])
             best["advice"] = unrec_copy.get("advice", best.get("advice", ""))
 
+        elif best.get("status") not in ("UNRECOVERABLE", "SUBAGENT_SKIP"):
+            # An older, longer rollout cannot establish that a more recent attempt finished.
+            # Keep the latest incomplete evidence visible, without replaying its actions.
+            newest = max(grp, key=lambda x: (x["mtime"], x["status"] != "OK"))
+            if (newest["status"] in ("NEED_RESUME", "INTERRUPTED_RESUMABLE", "REVIEW_REQUIRED")
+                    and any(x["status"] == "OK" for x in grp)):
+                best = dict(newest)
+                best.update(status="REVIEW_REQUIRED", qualified=False, resumable=False,
+                            tail_kind="copy_conflict", interrupted=False,
+                            reasons=["较早副本已通过本地检查，较新或同时写入的副本未通过"],
+                            advice="核对最新任务的实际结果，禁止根据旧副本自动重跑。")
+
         best["duplicate_files"] = len(grp)
         merged.append(best)
 
@@ -1338,42 +1350,60 @@ def parse_rollout_filename_ts(path: pathlib.Path) -> float | None:
         return None
 
 
-def find_rollouts(sessions_dir: pathlib.Path, hours: float) -> list[pathlib.Path]:
+ROLLOUT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+
+
+def _rollout_key(path: pathlib.Path) -> str:
+    # Native CLI names contain a full UUID. Renamed copies normally start with session_meta.
+    match = ROLLOUT_ID.search(path.name)
+    if match:
+        return match.group().lower()
+    try:
+        with path.open("rb") as stream:
+            first = json.loads(stream.readline(1024 * 1024))
+        if isinstance(first, dict) and first.get("type") == "session_meta":
+            return str(first["payload"]["id"]).strip().lower()
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return ""
+
+
+def find_rollouts(sessions_dir: pathlib.Path, hours: float, *,
+                  window_paths: set[pathlib.Path] | None = None,
+                  thread_id: str | None = None) -> list[pathlib.Path]:
+    """Window selects threads. Once selected, use the same copies as check and resume."""
     if not sessions_dir.exists():
         return []
     now = time.time()
-    cutoff = now - hours * 3600.0 if hours > 0 else 0.0
-    # 若文件创建时间早于 (hours + 24h) 前，即便刚被 cp 拷贝刷新了 mtime 也属于已过冷静期的陈年旧会话，直接跳过
-    fn_cutoff = now - (hours + 24.0) * 3600.0 if hours > 0 else 0.0
-    files: list[pathlib.Path] = []
-    for p in sessions_dir.rglob("rollout-*.jsonl"):
-        if not p.is_file():
+    cutoff = now - hours * 3600.0
+    fn_cutoff = cutoff - 86400.0
+    target = thread_id.strip().lower() if thread_id is not None else None
+    if target == "":
+        return []
+    direct = window_paths if window_paths is not None else set()
+    chosen = set()
+    index = []
+    for path in sessions_dir.rglob("rollout-*.jsonl"):
+        key = _rollout_key(path)
+        if target is not None and key != target:
             continue
-        if hours > 0:
-            fn_ts = parse_rollout_filename_ts(p)
-            if fn_ts is not None and fn_ts < fn_cutoff:
+        try:
+            if not path.is_file():
                 continue
-            if p.stat().st_mtime < cutoff:
-                continue
-        files.append(p)
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return files
+            mtime = path.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        fn_ts = parse_rollout_filename_ts(path)
+        if hours <= 0 or (mtime >= cutoff and (fn_ts is None or fn_ts >= fn_cutoff)):
+            direct.add(path)
+            if key:
+                chosen.add(key)
+        index.append((mtime, path, key))
+    return [p for _, p, key in sorted(index, reverse=True) if p in direct or key in chosen]
 
 
 def find_all_by_thread_id(sessions_dir: pathlib.Path, thread_id: str) -> list[pathlib.Path]:
-    if not sessions_dir.exists():
-        return []
-    needle = thread_id.strip().lower()
-    direct = [p for p in sessions_dir.rglob(f"*{needle}*.jsonl") if p.is_file()]
-    if direct:
-        direct.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        return direct
-    matches: list[pathlib.Path] = []
-    for p in find_rollouts(sessions_dir, hours=72):
-        info = inspect_rollout(p, active_procs=[], unnamed_exec_count=0, unrecoverable_map={})
-        if info.get("thread_id", "").lower() == needle:
-            matches.append(p)
-    return matches
+    return find_rollouts(sessions_dir, 0, thread_id=thread_id)
 
 
 def find_by_thread_id(sessions_dir: pathlib.Path, thread_id: str) -> pathlib.Path | None:
@@ -1502,15 +1532,33 @@ def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
     return ""
 
 
+def _short_thread(tid: str) -> str:
+    return tid[:12] if ROLLOUT_ID.fullmatch(tid) else "unknown"
+
+
+def _tail_evidence(r: dict[str, Any]) -> dict[str, Any]:
+    # Whitelist the names exported in the shareable report, never arbitrary event data.
+    last = r.get("last_event", "").split(":")[-1]
+    if last not in {"task_complete", "task_started", "turn_aborted", "task_failed", "error",
+                    "stream_error", "token_count", "token_usage_record", "agent_message",
+                    "message", "reasoning", "function_call", "function_call_output",
+                    "custom_tool_call", "custom_tool_call_output", "item_completed"}:
+        last = "other"
+    return {"status": r["status"], "kind": r.get("tail_kind", ""), "last": last,
+            "open": r.get("in_open_turn"), "missing": r.get("missing_tool_count"),
+            "copies": r.get("duplicate_files", 1)}
+
+
 def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, purged_locks: int = 0) -> tuple[dict[str, Any], int]:
     sessions_dir = resolve_sessions_dir(args.codex_home)
     brk = load_breaker(args.codex_home, args.max_concurrency)
     active_procs = get_active_codex_processes()
     unnamed_cnt = count_unnamed_exec_procs(active_procs)
     unrec_map = load_unrecoverable(args.codex_home)
-    scan_cache = load_scan_cache(args.codex_home)
+    scan_cache = None if getattr(args, "audit_summary", False) else load_scan_cache(args.codex_home)
     cache_dirty = [False]
-    files = find_rollouts(sessions_dir, args.hours)
+    window_paths: set[pathlib.Path] = set()
+    files = find_rollouts(sessions_dir, args.hours, window_paths=window_paths)
     raw_records = [
         inspect_rollout(
             p,
@@ -1531,6 +1579,25 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
     if cache_dirty[0]:
         save_scan_cache(args.codex_home, scan_cache)
     records = dedupe_records_by_thread(raw_records)
+
+    # Compare both views from the same parse, so an in-flight write cannot skew the comparison.
+    window_records = dedupe_records_by_thread([
+        rec for path, rec in zip(files, raw_records) if path in window_paths
+    ])
+    by_id = {r["thread_id"]: r for r in records if r.get("thread_id")}
+    window_tail_counts: dict[str, int] = {}
+    copy_changes = []
+    for previous in window_records:
+        if previous["status"] in ("INTERRUPTED_RESUMABLE", "REVIEW_REQUIRED"):
+            kind = previous["tail_kind"]
+            window_tail_counts[kind] = window_tail_counts.get(kind, 0) + 1
+        tid = previous.get("thread_id")
+        current = by_id.get(tid)
+        if not current or current["duplicate_files"] == previous["duplicate_files"]:
+            continue
+        old, new = _tail_evidence(previous), _tail_evidence(current)
+        if any(old[k] != new[k] for k in old if k != "copies"):
+            copy_changes.append({"thread": _short_thread(tid), "window": old, "merged": new})
 
     running_list = [r for r in records if r["status"] == "RUNNING"]
     active_resume_slots = count_active_resume_locks(args.codex_home)
@@ -1578,11 +1645,10 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
             # 独立脱敏摘要不携带 cwd、完整线程号、消息、命令或报错原文。
             tid = r["thread_id"]
             tail_report.append({
-                "thread": tid[:12] if re.fullmatch(r"[0-9a-fA-F-]{36}", tid) else "unknown",
-                "status": r["status"], "kind": kind, "error": r["tail_error"],
+                "thread": _short_thread(tid), **_tail_evidence(r), "error": r["tail_error"],
                 "last_action": r["last_meaningful_kind"], "turn_has_output": r["turn_has_output"],
                 "usage_events": r["last_turn_usage_events"], "empty_failures": r["failed_empty_turns"],
-                "missing": r["missing_tool_count"], "hold": reason,
+                "hold": reason,
             })
         if not reason:
             dispatch_pool.append(r)
@@ -1625,6 +1691,9 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         "after_reboot_mode": after_reboot,
         "purged_stale_locks": purged_locks,
         "scanned_total_files": len(files),
+        "outside_window_copies": len(files) - len(window_paths),
+        "window_tail_counts": window_tail_counts,
+        "copy_changes": copy_changes,
         "scanned_total_sessions": len(records),
         "duplicate_files_collapsed": max(0, len(files) - len(records)),
         "breakdown_by_status": breakdown,
@@ -1673,8 +1742,15 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
+    if args.audit_summary:
+        args.audit_only = True
     payload, exit_code = _build_plan_payload(args, after_reboot=False, purged_locks=0)
-    if args.json:
+    if args.audit_summary:
+        keys = ("scanned_total_sessions", "outside_window_copies", "window_tail_counts",
+                "tail_counts", "breakdown_by_status", "eligible_resume_count", "dispatch_batch_size",
+                "copy_changes", "tail_report")
+        print(json.dumps({k: payload[k] for k in keys}, ensure_ascii=False, separators=(",", ":")))
+    elif args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         brk = payload["breaker"]
@@ -1815,6 +1891,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
         after_reboot=args.after_reboot,
         skip_subagent=args.skip_subagent,
     )
+    if str(before.get("thread_id") or "").lower() != args.thread_id.strip().lower():
+        print("SKIP: 记录内部 ID 与指定线程不一致，未启动 Codex。", file=sys.stderr)
+        return 4
     if before["status"] == "RUNNING":
         print(f"ABORT [RUNNING]: thread_id={args.thread_id} 正在运行中（{before['running_reason']}），拒绝并发 resume！", file=sys.stderr)
         return 6
@@ -2003,6 +2082,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_resume_filters(pp, planning=True)
     pp.add_argument("--max-resume-slots", type=int, default=0, help="回补最大并行槽位数（0=不限；设为 2~4 可保证高/低并发下正常新任务与回补稳定并行，互不饿死）")
     pp.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    pp.add_argument("--audit-summary", action="store_true",
+                    help="仅诊断，跳过解析缓存，返回脱敏 JSON 及窗口内外副本差异，不分配回补")
     pp.set_defaults(func=cmd_plan)
 
     prec = sub.add_parser("recover", help="云端电脑重启后一键灾后恢复：清理旧 boot_id 僵尸锁并输出保守冷启动救活队列")

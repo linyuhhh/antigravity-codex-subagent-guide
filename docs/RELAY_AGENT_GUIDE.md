@@ -18,13 +18,18 @@ git rev-parse --short HEAD &&
 python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?需指向原有的持久化目录}" --min-assistant-rounds 15 --max-concurrency 20 plan --hours 24 --only-under-target --interrupted-only --max-resume-slots 4 --audit-only --json
 ```
 
-### 核对中断记录（缓存 v11）
+### 核对中断记录与副本差异
 
-以下命令只检查记录，在本机筛出可分享的统计和末轮摘要。不会启动模型，也不需要添加登录凭据。首次运行自动重建本地解析缓存。扫描仍以原 `CODEX_HOME`、时间窗口和本机可见文件为准。
+用同一组记录比较窗口内判定和合并后判定。仅检查，跳过解析缓存，自动输出脱敏 JSON，实际派发量固定为 0。请使用原持久化目录。此命令不调用模型、不修改会话内容、不读取站方账号。
 
 ```bash
-python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --min-assistant-rounds 15 --max-concurrency 20 plan --hours 24 --only-under-target --interrupted-only --max-resume-slots 4 --audit-only --json | python3 -c 'import json,sys; p=json.load(sys.stdin); print(json.dumps({k:p[k] for k in ("breakdown_by_status","eligible_resume_count","dispatch_batch_size","tail_counts","tail_report")},ensure_ascii=False,indent=2))'
+python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --max-concurrency 20 plan --hours 24 --only-under-target --interrupted-only --max-resume-slots 4 --audit-summary
 ```
+
+1. `scan`、`plan`、`recover` 用时间窗口选出相关线程，再合并相同完整 ID 的历史 rollout 副本，与 `check` 和 `resume` 使用一致的副本范围。没有近期记录的旧线程不会因此加入。使用标准 `rollout-*.jsonl` 文件，保留原生完整 ID。不要使用线程前缀执行命令。
+2. `outside_window_copies` 统计多读了多少份历史文件。`window_tail_counts` 只统计窗口内记录，`tail_counts` 统计合并后的结果。`copy_changes` 仅列出两种范围中状态、末事件、工具缺失或末轮闭合等证据变化的记录。比较基于本次文件集合，不能还原以前某个时刻的快照。
+3. `copy_conflict` 表示旧副本本地检查通过，较新或同时写入的副本仍有异常。按 `REVIEW_REQUIRED` 隔离，不据旧副本认定后续工作已完成。旧副本中断而新副本完整通过的情况按合并结果处理。
+4. `tail_report` 的 `last` 是已知末事件名，`open` 表示末轮是否未闭合，`missing` 为未匹配的工具结果数，`copies` 为副本数量。如果 `copy_changes` 为空，本次汇总未发现由扩大时间范围引起的判定变化。不要据此猜测此前判卷，也不要批量重放工具操作。
 
 `tail_counts` 按末轮证据分组。`tail_report` 列出中断和单独复核的候选，不含工作目录、消息或原始报错。`thread` 仅供人工对照，不能把前缀交给 `resume`。`kind` 说明发生了什么，`hold` 说明为什么本轮没有派发。同一条可以同时出现工具结果缺失和轮数达标，缺失工具会优先显示。
 

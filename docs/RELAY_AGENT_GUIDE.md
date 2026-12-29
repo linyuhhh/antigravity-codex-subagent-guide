@@ -51,6 +51,11 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --max-concur
 
 - 对已确认通过的记录，单独执行 `python3 scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" record-review "$THREAD_ID" --verdict pass`。可选 `pass`（通过）、`excluded`（不计入）、`exempt`（豁免）、`pending`（待定）、`fail`（其他失败）。这些结论只拦截，不能授权恢复。前三类不会因日志变化自动解除。
 - 仅当站方明确判为中断、原任务确有未完成工作、外部操作已核实且可继续时，执行 `python3 scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" record-review "$THREAD_ID" --verdict interrupted --unfinished`。此命令本身不启动模型。没有 `--unfinished` 仍会拦截。进程占用、凭据风险、冲突副本、缺失工具结果、限流、不可恢复或已完成的任务都不能靠此命令强制启动。
+- **按 `response_id` 精确反查本地线程（当前站方现状与预留入口）**：实测核对显示，Codex rollout 日志的 `token_usage_record.payload` 中同时存有 `response_id` 与 `thread_id`，但 Pirten 当前的 `/quality` 判卷明细、`/usage` 页面及导出的 `usage_*.csv` 表头均**尚未展示** `response_id` 或 `thread_id`。若后续站方开放该字段，或你从可信来源/本地网关拿到了精确 `response_id`，可直接执行只读反查或精确绑定（严格校验 `token_usage_record.payload.response_id` 全等且只匹配唯一 36 位线程，拒绝前缀、消息文本伪造、多线程歧义与元信息不一致；未找到返回 `4`，歧义/不一致返回 `10`）：
+  ```bash
+  python3 scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" find-response "$RESPONSE_ID" --json
+  python3 scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" record-review --response-id "$RESPONSE_ID" --verdict pass
+  ```
 
 本机记录保存在 `CODEX_HOME/relay_guard/reviews`，只含完整线程号、枚举结论、是否有待办、记录时间和副本元数据指纹。仅允许对同一份快照尝试一次，24 小时后过期。记录变化、审批损坏或已尝试时返回 10，禁止在巡检里重复签发。普通进程和已抢锁但尚未启动的恢复任务共同占用总配额，同一恢复进程与其锁只计算一次。启动前再次核对进程、配额、熔断、文件及复核结果。已使用的快照再次申请也返回 10。核实模式沿用 Codex 客户端原权限，不额外开启沙箱绕过选项。子进程日志不会原样转发。
 

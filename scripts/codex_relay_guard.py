@@ -1572,6 +1572,187 @@ def cmd_scan(args: argparse.Namespace) -> int:
 # Site verdicts supplied by an operator with an exact binding. The scanner never
 # obtains browser sessions, infers a verdict from counters, or matches on time.
 VERDICTS = ("pass", "excluded", "exempt", "pending", "fail", "interrupted")
+RESPONSE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{7,127}$")
+
+
+def lookup_response_id(sessions_dir: pathlib.Path, response_id: str) -> dict[str, Any]:
+    """Exact reverse lookup from token_usage_record.payload.response_id to a unique 36-char thread_id."""
+    rid = str(response_id or "").strip()
+    if not RESPONSE_ID_RE.fullmatch(rid) or detect_secret_hits(rid) > 0:
+        return {
+            "valid": False,
+            "matched": False,
+            "ambiguous": False,
+            "inconsistent": False,
+            "thread_id": "",
+            "unique_thread_count": 0,
+            "matched_files": 0,
+            "matched_records": 0,
+        }
+    if not sessions_dir.exists():
+        return {
+            "valid": True,
+            "matched": False,
+            "ambiguous": False,
+            "inconsistent": False,
+            "thread_id": "",
+            "unique_thread_count": 0,
+            "matched_files": 0,
+            "matched_records": 0,
+        }
+
+    needle = rid.encode("utf-8")
+    marker = b'"token_usage_record"'
+    matched_tids: set[str] = set()
+    matched_paths: set[pathlib.Path] = set()
+    matched_records = 0
+    inconsistent = False
+
+    for path in sorted(sessions_dir.rglob("rollout-*.jsonl")):
+        try:
+            if not path.is_file():
+                continue
+        except OSError:
+            continue
+        file_tid: str | None = None
+        try:
+            with path.open("rb") as stream:
+                for raw_line in stream:
+                    if needle not in raw_line or marker not in raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("type") != "token_usage_record":
+                        continue
+                    payload = obj.get("payload")
+                    if not isinstance(payload, dict) or payload.get("response_id") != rid:
+                        continue
+                    matched_records += 1
+                    matched_paths.add(path)
+                    if file_tid is None:
+                        file_tid = _rollout_key(path)
+                    rec_tids: set[str] = set()
+                    for field in ("thread_id", "session_id"):
+                        raw_val = payload.get(field)
+                        if raw_val is not None and str(raw_val).strip():
+                            val = str(raw_val).strip().lower()
+                            if not ROLLOUT_ID.fullmatch(val):
+                                inconsistent = True
+                            else:
+                                rec_tids.add(val)
+                    if file_tid:
+                        if not ROLLOUT_ID.fullmatch(file_tid):
+                            inconsistent = True
+                        else:
+                            rec_tids.add(file_tid)
+                    if len(rec_tids) != 1:
+                        inconsistent = True
+                    else:
+                        matched_tids.add(next(iter(rec_tids)))
+        except OSError:
+            continue
+
+    unique_tids = sorted(matched_tids)
+    ambiguous = len(unique_tids) > 1
+    matched = len(unique_tids) == 1 and not inconsistent
+    return {
+        "valid": True,
+        "matched": matched,
+        "ambiguous": ambiguous,
+        "inconsistent": inconsistent,
+        "thread_id": unique_tids[0] if matched else "",
+        "unique_thread_count": len(unique_tids),
+        "matched_files": len(matched_paths),
+        "matched_records": matched_records,
+    }
+
+
+def cmd_find_response(args: argparse.Namespace) -> int:
+    """Resolve an exact token_usage_record.payload.response_id to a unique local thread_id (read-only)."""
+    sessions_dir = resolve_sessions_dir(args.codex_home)
+    lookup = lookup_response_id(sessions_dir, args.response_id)
+    if not lookup["valid"]:
+        print("ERROR: 无效的 response_id（需 8~128 位精确响应号，且不可包含密钥特征）。", file=sys.stderr)
+        return 4
+
+    if lookup["ambiguous"] or lookup["inconsistent"]:
+        out = {
+            "matched": False,
+            "ambiguous": lookup["ambiguous"],
+            "inconsistent": lookup["inconsistent"],
+            "unique_thread_count": lookup["unique_thread_count"],
+            "matched_files": lookup["matched_files"],
+            "matched_records": lookup["matched_records"],
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"AMBIGUOUS/INCONSISTENT: 匹配到 {lookup['unique_thread_count']} 个线程"
+                f"（inconsistent={lookup['inconsistent']}，文件={lookup['matched_files']}），拒绝自动配对。",
+                file=sys.stderr,
+            )
+        return 10
+
+    if not lookup["matched"]:
+        out = {
+            "matched": False,
+            "ambiguous": False,
+            "inconsistent": False,
+            "unique_thread_count": 0,
+            "matched_files": 0,
+            "matched_records": 0,
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print("NOT FOUND: 当前 CODEX_HOME 下未找到包含该精确 response_id 的 token_usage_record。", file=sys.stderr)
+        return 4
+
+    tid = lookup["thread_id"]
+    paths = find_all_by_thread_id(sessions_dir, tid)
+    if not paths:
+        print("ERROR: 反查到线程号但未找到对应 rollout 文件。", file=sys.stderr)
+        return 4
+    rec = inspect_thread_paths(
+        paths,
+        codex_home=args.codex_home,
+        min_user_turns=args.min_user_turns,
+        min_assistant_rounds=args.min_assistant_rounds,
+        active_grace_sec=args.active_grace_sec,
+        skip_subagent=args.skip_subagent,
+    )
+    if str(rec.get("thread_id", "")).lower() != tid or rec.get("duplicate_files") != len(paths):
+        print("INCONSISTENT: 反查线程的副本元信息不一致，拒绝自动配对。", file=sys.stderr)
+        return 10
+
+    out = {
+        "matched": True,
+        "ambiguous": False,
+        "inconsistent": False,
+        "thread_id": tid,
+        "matched_files": lookup["matched_files"],
+        "matched_records": lookup["matched_records"],
+        "duplicate_files": rec.get("duplicate_files", 1),
+        "status": rec["status"],
+        "site_verdict": rec["site_verdict"],
+        "review_hold": rec.get("review_hold", ""),
+        "assistant_rounds": rec["assistant_rounds"],
+        "api_rounds": rec["api_rounds"],
+        "tail_kind": rec.get("tail_kind", ""),
+        "missing_tool_count": rec["missing_tool_count"],
+        "running": rec["running"],
+    }
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[MATCHED] thread_id={tid} | status={rec['status']} | site_verdict={rec['site_verdict']} | "
+            f"a={rec['assistant_rounds']} api={rec['api_rounds']} | 命中副本={lookup['matched_files']}/{rec.get('duplicate_files', 1)}"
+        )
+    return 0
 
 
 def review_path(home: str | None, tid: str) -> pathlib.Path:
@@ -1642,11 +1823,33 @@ def apply_reviews(records: list[dict[str, Any]], raw: list[dict[str, Any]], home
 
 def cmd_record_review(args: argparse.Namespace) -> int:
     """Record an independently verified pairing. Never execute work here."""
-    tid = args.thread_id.strip().lower()
-    if not ROLLOUT_ID.fullmatch(tid) or (args.unfinished and args.verdict != "interrupted"):
-        print("需要完整线程号；仅明确中断可标记未完工。", file=sys.stderr)
+    raw_tid = (getattr(args, "thread_id", None) or "").strip()
+    raw_rid = (getattr(args, "response_id", None) or "").strip()
+    if bool(raw_tid) == bool(raw_rid):
+        print("必须二选一提供完整线程号或 --response-id。", file=sys.stderr)
         return 4
+    if args.unfinished and args.verdict != "interrupted":
+        print("仅明确中断可标记未完工。", file=sys.stderr)
+        return 4
+
     home = args.codex_home
+    if raw_rid:
+        lookup = lookup_response_id(resolve_sessions_dir(home), raw_rid)
+        if not lookup["valid"]:
+            print("无效的 response_id（需 8~128 位精确响应号，且不可包含密钥特征）。", file=sys.stderr)
+            return 4
+        if lookup["ambiguous"] or lookup["inconsistent"]:
+            print("response_id 对应多个线程或副本元信息不一致，拒绝自动绑定。", file=sys.stderr)
+            return 10
+        if not lookup["matched"]:
+            print("未在本地 token_usage_record 中找到该精确 response_id，未记录。", file=sys.stderr)
+            return 4
+        tid = lookup["thread_id"]
+    else:
+        tid = raw_tid.lower()
+        if not ROLLOUT_ID.fullmatch(tid):
+            print("需要完整线程号；仅明确中断可标记未完工。", file=sys.stderr)
+            return 4
     paths = find_all_by_thread_id(resolve_sessions_dir(home), tid)
     if not paths:
         return 4
@@ -2333,11 +2536,17 @@ def build_parser() -> argparse.ArgumentParser:
     prec.add_argument("--json", action="store_true", help="输出结构化 JSON")
     prec.set_defaults(func=cmd_recover)
 
-    review = sub.add_parser("record-review", help="按完整线程号记录已核对的站方结论，不发起回补")
-    review.add_argument("thread_id")
+    review = sub.add_parser("record-review", help="按完整线程号或精确 response_id 记录已核对的站方结论，不发起回补")
+    review.add_argument("thread_id", nargs="?", default=None, help="完整 36 位线程号（与 --response-id 二选一）")
+    review.add_argument("--response-id", default=None, help="按 token_usage_record.payload.response_id 精确反查唯一完整线程号（与 thread_id 二选一）")
     review.add_argument("--verdict", choices=VERDICTS, required=True)
     review.add_argument("--unfinished", action="store_true", help="原任务确有待办，且已核实中断及操作安全")
     review.set_defaults(func=cmd_record_review)
+
+    pfr = sub.add_parser("find-response", help="按 token_usage_record.payload.response_id 精确反查本地唯一完整线程号（只读）")
+    pfr.add_argument("response_id", help="精确 response_id（不支持前缀匹配）")
+    pfr.add_argument("--json", action="store_true", help="输出脱敏结构化 JSON")
+    pfr.set_defaults(func=cmd_find_response)
 
     pc = sub.add_parser("check", help="检查单个 thread_id（0=合格 2=需回补 3=染毒/不可恢复 4=未找到 6=运行中）")
     pc.add_argument("thread_id", help="目标 Codex 会话的 thread_id")

@@ -119,8 +119,12 @@ python scripts/codex_relay_guard.py --codex-home "$CODEX_HOME" --max-concurrency
 # 2. 扫描最近 24 小时所有未满 15 轮、用户不足 2 轮、被掐断或疑似泄露密钥的旧会话（自动跳过进行中）
 python scripts/codex_relay_guard.py scan --hours 24 --only-unqualified --skip-running --json
 
-# 3. 验收指定 thread_id（0=本地通过, 2=需检查, 3=不可续跑, 4=未找到, 6=运行中）
+# 3. 验收指定 thread_id（0=本地通过, 2=需检查, 3=不可续跑, 4=未找到, 6=运行中, 10=需复核/受限）
 python scripts/codex_relay_guard.py check <thread_id> --json
+
+# 3b. 若从可信来源拿到精确 response_id，可只读反查唯一本地 thread_id 或直接精确记录核对结论
+python scripts/codex_relay_guard.py find-response <response_id> --json
+python scripts/codex_relay_guard.py record-review --response-id <response_id> --verdict pass
 
 # 4. 原子锁 + 熔断校验 + 0.177.4 兼容原地续跑（杜绝误新开与并发撞流，内置 1800s 长超时与错峰抖动）
 python scripts/codex_relay_guard.py --max-concurrency 20 resume <thread_id> --timeout 1800 --jitter 2.5 --prompt "继续完成真实的测试与验证任务"

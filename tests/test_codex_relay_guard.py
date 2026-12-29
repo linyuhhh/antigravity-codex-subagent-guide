@@ -1259,6 +1259,95 @@ print("slow ok")
         self.assertEqual(run_cli(self.home, "resume", tid, "--verified-only", "--prompt", "review",
                                  "--codex-bin", "must-not-run").returncode, 10)
 
+    def test_find_response_exact_unique_multi_copy_and_record_review(self) -> None:
+        tid_int = "9a000000-0000-4000-8000-111111111111"
+        tid_pass = "9a000000-0000-4000-8000-222222222222"
+        rid_int = "resp_test_unique_interrupted_0001"
+        rid_pass = "resp_test_unique_passed_0002"
+
+        rows_int = make_0180_session(tid_int, str(self.workdir), 2, 18, unclosed=True)
+        rows_int.append({
+            "type": "token_usage_record",
+            "payload": {"response_id": rid_int, "thread_id": tid_int, "session_id": tid_int},
+        })
+        write_jsonl(self.sessions / f"rollout-2026-12-28T10-00-00-{tid_int}.jsonl", rows_int, age_sec=7200)
+        write_jsonl(self.sessions / f"rollout-2026-12-28T11-00-00-{tid_int}.jsonl", rows_int, age_sec=3600)
+
+        rows_pass = make_0180_session(tid_pass, str(self.workdir), 2, 10, unclosed=True)
+        rows_pass.append({
+            "type": "token_usage_record",
+            "payload": {"response_id": rid_pass, "thread_id": tid_pass, "session_id": tid_pass},
+        })
+        write_jsonl(self.sessions / f"rollout-2026-12-28T12-00-00-{tid_pass}.jsonl", rows_pass, age_sec=1800)
+
+        found = run_cli(self.home, "find-response", rid_int, "--json")
+        self.assertEqual(found.returncode, 0, found.stderr)
+        data = json.loads(found.stdout)
+        self.assertTrue(data["matched"])
+        self.assertEqual(data["thread_id"], tid_int)
+        self.assertEqual(data["matched_files"], 2)
+        self.assertEqual(data["duplicate_files"], 2)
+        self.assertNotIn(str(self.workdir), found.stdout)
+        self.assertNotIn(rid_int, found.stdout)
+
+        rec_int = run_cli(self.home, "record-review", "--response-id", rid_int, "--verdict", "interrupted", "--unfinished")
+        self.assertEqual(rec_int.returncode, 0, rec_int.stderr)
+        rec_pass = run_cli(self.home, "record-review", "--response-id", rid_pass, "--verdict", "pass")
+        self.assertEqual(rec_pass.returncode, 0, rec_pass.stderr)
+
+        plan = json.loads(run_cli(self.home, "plan", "--hours", "0", "--verified-only", "--json").stdout)
+        self.assertEqual([x["thread_id"] for x in plan["dispatch_resume_queue"]], [tid_int])
+        self.assertEqual(plan["review_counts"].get("site_pass"), 1)
+
+    def test_find_response_rejects_prefix_prompt_spoof_ambiguous_inconsistent_and_secrets(self) -> None:
+        tid_a = "9b000000-0000-4000-8000-111111111111"
+        tid_b = "9b000000-0000-4000-8000-222222222222"
+        tid_c = "9b000000-0000-4000-8000-333333333333"
+        rid_real = "resp_test_strict_exact_0001"
+        rid_ambig = "resp_test_shared_ambiguous_0002"
+        rid_spoof = "resp_test_prompt_spoof_0003"
+        rid_bad_meta = "resp_test_inconsistent_meta_0004"
+
+        rows_a = make_0180_session(tid_a, str(self.workdir), 2, 16, unclosed=True)
+        rows_a.append({"type": "token_usage_record", "payload": {"response_id": rid_real, "thread_id": tid_a}})
+        rows_a.append({"type": "token_usage_record", "payload": {"response_id": rid_ambig, "thread_id": tid_a}})
+        rows_a.append({
+            "type": "response_item",
+            "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f'"token_usage_record" "response_id": "{rid_spoof}"'}]},
+        })
+        write_jsonl(self.sessions / f"rollout-{tid_a}.jsonl", rows_a)
+
+        rows_b = make_0180_session(tid_b, str(self.workdir), 2, 16, unclosed=True)
+        rows_b.append({"type": "token_usage_record", "payload": {"response_id": rid_ambig, "thread_id": tid_b}})
+        write_jsonl(self.sessions / f"rollout-{tid_b}.jsonl", rows_b)
+
+        rows_c = make_0180_session(tid_c, str(self.workdir), 2, 16, unclosed=True)
+        rows_c.append({"type": "token_usage_record", "payload": {"response_id": rid_bad_meta, "thread_id": tid_a}})
+        write_jsonl(self.sessions / f"rollout-{tid_c}.jsonl", rows_c)
+
+        # Prefix must never match
+        self.assertEqual(run_cli(self.home, "find-response", rid_real[:16], "--json").returncode, 4)
+        # Prompt/message text spoofing must never match
+        self.assertEqual(run_cli(self.home, "find-response", rid_spoof, "--json").returncode, 4)
+        # Ambiguous response_id across two distinct threads -> exit 10
+        amb = run_cli(self.home, "find-response", rid_ambig, "--json")
+        self.assertEqual(amb.returncode, 10, amb.stderr)
+        self.assertTrue(json.loads(amb.stdout)["ambiguous"])
+        self.assertEqual(run_cli(self.home, "record-review", "--response-id", rid_ambig, "--verdict", "pass").returncode, 10)
+        # Inconsistent payload.thread_id vs file UUID -> exit 10
+        inc = run_cli(self.home, "find-response", rid_bad_meta, "--json")
+        self.assertEqual(inc.returncode, 10, inc.stderr)
+        self.assertTrue(json.loads(inc.stdout)["inconsistent"])
+        self.assertEqual(run_cli(self.home, "record-review", "--response-id", rid_bad_meta, "--verdict", "pass").returncode, 10)
+        # Secret-like input must be rejected (4) and never echoed
+        fake_key = "sk-" + "proj-" + "A" * 24
+        sec = run_cli(self.home, "find-response", fake_key, "--json")
+        self.assertEqual(sec.returncode, 4)
+        self.assertNotIn(fake_key, sec.stdout + sec.stderr)
+        # Mutual exclusion of positional thread_id and --response-id
+        self.assertEqual(run_cli(self.home, "record-review", "--verdict", "pass").returncode, 4)
+        self.assertEqual(run_cli(self.home, "record-review", tid_a, "--response-id", rid_real, "--verdict", "pass").returncode, 4)
+
     def test_conservative_tool_burst_round_counting_matches_pirten(self) -> None:
         """实测回归：tur=15~17 但有效工具调用轮 bursts=12~13 时，站方实际判 12~13 轮未通过；脚本必须按 min(api_rounds, tool_bursts) 判 NEED_RESUME 不再漏补。"""
         t_12 = "50505050-1111-1111-1111-111111111111"

@@ -128,7 +128,7 @@ RE_RELAY_SECRET_ERROR = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 8
+CACHE_SCHEMA_VERSION = 9
 
 
 def find_missing_config_env_keys(codex_home: str | None, env: dict[str, str]) -> list[str]:
@@ -856,17 +856,14 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                         last_meaningful_kind = "user_message"
                         turn_aborted_at_end = False
                     elif pt == "token_count":
-                        info = p.get("info") if isinstance(p.get("info"), dict) else {}
-                        total_usage = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
-                        tt = total_usage.get("total_tokens")
-                        if isinstance(tt, int):
-                            if tt != last_total_tokens:
+                        info = p.get("info")
+                        if isinstance(info, dict):
+                            total_usage = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
+                            tt = total_usage.get("total_tokens")
+                            if isinstance(tt, int) and tt > 0 and tt != last_total_tokens:
                                 event_token_count_unique += 1
                                 last_total_tokens = tt
                                 rounds_in_current_turn += 1
-                        else:
-                            event_token_count_unique += 1
-                            rounds_in_current_turn += 1
                 elif t == "response_item":
                     cid = p.get("call_id")
                     if pt in ("function_call", "custom_tool_call") and cid:
@@ -1731,6 +1728,10 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 mark_unrecoverable(args.codex_home, before["thread_id"], "中转站密钥/认证头拦截，永久禁止续跑")
                 print(f"\n[SECRET_TAINTED] thread={before['thread_id']} 被中转站密钥/认证头拦截，已永久封禁跳过。", file=sys.stderr)
                 return 3
+            if RE_CAPPED_100.search(combined):
+                mark_unrecoverable(args.codex_home, before["thread_id"], "已达中转站 100 次累计调用上限，永久封存跳过")
+                print(f"\n[CAPPED_100] thread={before['thread_id']} 已达中转站 100 次累计调用上限，已永久封存跳过。", file=sys.stderr)
+                return 0 if before["assistant_rounds"] >= args.min_assistant_rounds else 3
             if RE_UNRECOVERABLE_HISTORY.search(combined):
                 mark_unrecoverable(args.codex_home, before["thread_id"], "中转站拒收不闭合工具调用历史")
                 print(f"\n[UNRECOVERABLE] thread={before['thread_id']} 工具历史断裂不可续跑，已加入黑名单跳过。", file=sys.stderr)

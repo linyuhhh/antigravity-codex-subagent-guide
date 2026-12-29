@@ -161,6 +161,17 @@ elif mode == "403":
         d2 = json.loads(r2.stdout)
         self.assertEqual((d2["user_turns"], d2["assistant_rounds"], d2["round_source"]), (2, 15, "event_msg:token_count"))
 
+        # 0.177.4 token_count 带 info:null 空心跳绝不能虚增轮数（12 轮 + 6 条 info:null 仍必须是 12 轮 NEED_RESUME）
+        t177_null = "34343434-3434-3434-3434-343434343434"
+        null_recs = make_0177_session(t177_null, str(self.workdir), 5, 12, duplicate_heartbeats=2)
+        for _ in range(6):
+            null_recs.append({"type": "event_msg", "payload": {"type": "token_count", "info": None, "rate_limits": {"remaining": 10}}})
+        write_jsonl(self.sessions / f"rollout-{t177_null}.jsonl", null_recs)
+        r_null = run_cli(self.home, "check", t177_null, "--json")
+        self.assertEqual(r_null.returncode, 2)
+        d_null = json.loads(r_null.stdout)
+        self.assertEqual((d_null["status"], d_null["assistant_rounds"]), ("NEED_RESUME", 12))
+
         r3 = run_cli(self.home, "check", t177_short, "--json")
         self.assertEqual(r3.returncode, 2)
         d3 = json.loads(r3.stdout)
@@ -850,6 +861,22 @@ print("slow ok")
         self.assertEqual(plo["dispatch_batch_size"], 1)
         self.assertEqual(plo["allow_new_session_slots"], 4)
         self.assertEqual(plo["active_slots"] + plo["dispatch_batch_size"] + plo["allow_new_session_slots"], 6)
+
+        # 3) resume 过程中若 stderr 返回“100 次上限”，必须立刻永久封存进 UNRECOVERABLE，避免反复派单
+        t_cap_rt = "40404040-9999-0000-0000-000000000000"
+        write_jsonl(self.sessions / f"rollout-2026-12-28T16-00-00-{t_cap_rt}.jsonl", make_0180_session(t_cap_rt, str(self.workdir), 2, 28, unclosed=True), age_sec=600)
+        py_cap = pathlib.Path(self._tmp.name) / "mock_codex_cap100.py"
+        py_cap.write_text('import sys\nprint("本会话累计调用已达 100 次上限", file=sys.stderr)\nsys.exit(1)\n', encoding="utf-8")
+        if os.name == "nt":
+            mock_cap = pathlib.Path(self._tmp.name) / "mock_codex_cap100.cmd"
+            mock_cap.write_text(f'@echo off\r\n"{sys.executable}" "{py_cap}" %*\r\n', encoding="utf-8")
+        else:
+            mock_cap = pathlib.Path(self._tmp.name) / "mock_codex_cap100.sh"
+            mock_cap.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_cap}" "$@"\n', encoding="utf-8")
+            mock_cap.chmod(0o755)
+        r_cap = run_cli(self.home, "resume", t_cap_rt, "--codex-bin", str(mock_cap), "--jitter", "0", "--prompt", "try")
+        self.assertEqual(r_cap.returncode, 0, r_cap.stdout + r_cap.stderr)
+        self.assertEqual(json.loads(run_cli(self.home, "check", t_cap_rt, "--json").stdout)["status"], "UNRECOVERABLE")
 
 
 if __name__ == "__main__":

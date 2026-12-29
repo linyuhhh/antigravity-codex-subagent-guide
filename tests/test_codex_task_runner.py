@@ -79,14 +79,14 @@ class TestCodexTaskRunner(unittest.TestCase):
     def _create_mock_codex(self, mode: str = "ok", sleep_sec: float = 0.0) -> pathlib.Path:
         py = self.root / f"mock_codex_{mode}.py"
         code = (
-            "import json, pathlib, sys, time\n"
+            "import json, os, pathlib, sys, time\n"
             f"cap_dir = pathlib.Path({str(self.capture_dir)!r})\n"
             f"mode = {mode!r}\n"
             f"sleep_sec = {sleep_sec!r}\n"
             "args = sys.argv[1:]\n"
             "if sleep_sec > 0:\n"
             "    time.sleep(sleep_sec)\n"
-            "rec = {'args': args, 'time': time.time()}\n"
+            "rec = {'args': args, 'codex_home': os.environ.get('CODEX_HOME', ''), 'time': time.time()}\n"
             "idx = len(list(cap_dir.glob('cap_*.json')))\n"
             "(cap_dir / f'cap_{idx}_{int(time.time()*1000)}.json').write_text(json.dumps(rec, ensure_ascii=False), encoding='utf-8')\n"
             "if mode == '429':\n"
@@ -120,15 +120,16 @@ class TestCodexTaskRunner(unittest.TestCase):
         wrapper.chmod(0o755)
         return wrapper
 
-    def _wait_workers_done(self, expected_count: int, timeout: float = 15.0) -> list[dict]:
+    def _wait_workers_done(self, expected_count: int, timeout: float = 15.0, codex_home: pathlib.Path | None = None) -> list[dict]:
+        target_home = str(codex_home or self.home)
         deadline = time.time() + timeout
         while time.time() < deadline:
-            workers = runner.reconcile_workers(str(self.home))
+            workers = runner.reconcile_workers(target_home)
             finished = [w for w in workers if w.get("status") in ("done", "failed")]
             if len(finished) >= expected_count:
                 return workers
             time.sleep(0.15)
-        return runner.reconcile_workers(str(self.home))
+        return runner.reconcile_workers(target_home)
 
     def test_validate_blocks_secrets_duplicates_and_missing_cwd(self) -> None:
         fake_tok = "Authori" + "zation: Bea" + "rer testTok987654"
@@ -337,7 +338,7 @@ class TestCodexTaskRunner(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        mock_slow = self._create_mock_codex("ok", sleep_sec=2.0)
+        mock_slow = self._create_mock_codex("ok", sleep_sec=4.0)
 
         r1 = run_runner(
             self.home, "--max-concurrency", "1",
@@ -364,6 +365,219 @@ class TestCodexTaskRunner(unittest.TestCase):
         self.assertEqual(st["manifest"]["pending_count"], 1)
 
         self._wait_workers_done(1, timeout=15.0)
+
+    def _write_clean_relay_config(self, env_key: str = "TEST_ACCT_KEY") -> None:
+        (self.home / "config.toml").write_text(
+            'approvals_reviewer = "user"\n'
+            'model_provider = "pirten"\n'
+            '[model_providers.pirten]\n'
+            'wire_api = "responses"\n'
+            'supports_websockets = true\n'
+            'requires_openai_auth = false\n'
+            'base_url = "https://relay.example.test/v1"\n'
+            f'env_key = "{env_key}"\n'
+            '[features]\n'
+            'responses_websockets_v2 = true\n',
+            encoding="utf-8",
+        )
+        (self.home / "AGENTS.md").write_text(
+            "# Rules\n接近 78 轮写入 HANDOFF.md 交接，严禁 pkill。\n",
+            encoding="utf-8",
+        )
+
+    def test_auto_isolate_on_key_swap_isolates_sessions_breaker_and_dedups_tasks(self) -> None:
+        self._write_clean_relay_config("TEST_ACCT_KEY")
+        # Sensitive auth.json in Account A must NEVER be copied into Account B
+        (self.home / "auth.json").write_text('{"note": "do_not_copy_me"}', encoding="utf-8")
+
+        t_old = "bbbb0001-0000-4000-8000-222222222222"
+        write_jsonl(self.sessions / f"rollout-{t_old}.jsonl", make_interrupted_session(t_old, str(self.proj), 9), age_sec=600)
+
+        manifest = self.root / "tasks_multi.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {"id": "task-a-done", "cwd": str(self.proj), "prompt": "在项目里完善模块 A 校验逻辑并补充单元测试验收。"},
+                        {"id": "task-b-retry", "cwd": str(self.proj), "prompt": "在项目里完善模块 B 边界处理并运行完整回归测试。"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        mock_ok = self._create_mock_codex("ok")
+        mock_429 = self._create_mock_codex("429")
+        env_a = {"TEST_ACCT_KEY": "alpha_account_val"}
+        env_b = {"TEST_ACCT_KEY": "beta_account_val"}
+
+        # 1) Account A binds as primary and finishes task-a-done (using --verified-only so t_old stays waiting)
+        r_a1 = run_runner(
+            self.home, "--max-concurrency", "2",
+            "tick", "--tasks", str(manifest), "--verified-only", "--max-launch-per-tick", "1",
+            "--stagger-sec", "0", "--jitter", "0", "--codex-bin", str(mock_ok), "--json",
+            extra_env=env_a,
+        )
+        self.assertEqual(r_a1.returncode, 0, r_a1.stdout + r_a1.stderr)
+        da1 = json.loads(r_a1.stdout)
+        self.assertFalse(da1["account"]["isolated"])
+        self.assertEqual([x["id"] for x in da1["dispatched_new_tasks"]], ["task-a-done"])
+        self._wait_workers_done(1, codex_home=self.home)
+
+        # 2) Account A attempts task-b-retry and hits 429 -> Account A enters COOLDOWN_429
+        r_a2 = run_runner(
+            self.home, "--max-concurrency", "2",
+            "tick", "--tasks", str(manifest), "--verified-only",
+            "--stagger-sec", "0", "--jitter", "0", "--codex-bin", str(mock_429), "--json",
+            extra_env=env_a,
+        )
+        self.assertEqual(r_a2.returncode, 0, r_a2.stdout + r_a2.stderr)
+        self._wait_workers_done(2, codex_home=self.home)
+        self.assertEqual(guard.load_breaker(str(self.home), 2)["state"], "COOLDOWN_429")
+
+        # 3) User swaps ONLY the env var to Account B and runs the EXACT same tick command (even without --verified-only!)
+        r_b = run_runner(
+            self.home, "--max-concurrency", "2",
+            "tick", "--tasks", str(manifest), "--hours", "24", "--max-resume-slots", "2",
+            "--stagger-sec", "0", "--jitter", "0", "--codex-bin", str(mock_ok), "--json",
+            extra_env=env_b,
+        )
+        self.assertEqual(r_b.returncode, 0, r_b.stdout + r_b.stderr)
+        db = json.loads(r_b.stdout)
+        self.assertTrue(db["account"]["isolated"])
+        self.assertTrue(db["account"]["created"])
+        self.assertTrue(db["account"]["switched"])
+        self.assertEqual(db["breaker_state"], "OPEN")
+        # Account B MUST NOT touch Account A's interrupted session!
+        self.assertEqual(db["dispatched_resumes"], [])
+        # Account B skips task-a-done (done on A) and seamlessly picks up task-b-retry (failed 429 on A)!
+        self.assertEqual([x["id"] for x in db["dispatched_new_tasks"]], ["task-b-retry"])
+
+        iso_b = pathlib.Path(db["account"]["effective_home"])
+        self.assertTrue((iso_b / "config.toml").is_file())
+        self.assertTrue((iso_b / "AGENTS.md").is_file())
+        self.assertFalse((iso_b / "auth.json").exists())
+        self.assertEqual(list((iso_b / "sessions").rglob("*.jsonl")), [])
+        self._wait_workers_done(1, codex_home=iso_b)
+
+        # Verify spawned codex for task-b-retry received isolated CODEX_HOME
+        caps = [json.loads(p.read_text(encoding="utf-8")) for p in self.capture_dir.glob("cap_*.json")]
+        b_caps = [c for c in caps if pathlib.Path(c["codex_home"]).resolve() == iso_b.resolve()]
+        self.assertEqual(len(b_caps), 1)
+
+        # Account A was auto-paused on switch (never killed)
+        ctrl_a = runner.load_control(str(self.home))
+        self.assertTrue(ctrl_a["paused"])
+        self.assertTrue(ctrl_a["auto_paused_on_switch"])
+
+        # 4) Switching BACK to Account A restores Account A's home, clears switch-pause, and sees t_old intact!
+        guard.reset_breaker(str(self.home), 2)
+        r_back = run_runner(
+            self.home, "--max-concurrency", "2",
+            "tick", "--tasks", str(manifest), "--hours", "24", "--interrupted-only", "--max-resume-slots", "2",
+            "--stagger-sec", "0", "--jitter", "0", "--codex-bin", str(mock_ok), "--json",
+            extra_env=env_a,
+        )
+        self.assertEqual(r_back.returncode, 0, r_back.stdout + r_back.stderr)
+        d_back = json.loads(r_back.stdout)
+        self.assertFalse(d_back["account"]["isolated"])
+        self.assertTrue(d_back["account"]["switched"])
+        self.assertFalse(d_back["paused"])
+        self.assertEqual([x["thread"] for x in d_back["dispatched_resumes"]], [t_old[:12]])
+        # Both tasks already completed across A+B -> 0 pending new tasks
+        self.assertEqual(d_back["dispatched_new_tasks"], [])
+        self._wait_workers_done(3, codex_home=self.home)
+
+        # 5) Zero secret leakage in registry or outputs
+        reg_text = guard.account_registry_path(self.home).read_text(encoding="utf-8")
+        for blob in (reg_text, r_a1.stdout, r_b.stdout, r_back.stdout):
+            self.assertNotIn("alpha_account_val", blob)
+            self.assertNotIn("beta_account_val", blob)
+            self.assertEqual(guard.detect_secret_hits(blob), 0)
+
+    def test_switch_account_preserves_legacy_primary_when_sessions_already_exist(self) -> None:
+        self._write_clean_relay_config("TEST_ACCT_KEY")
+        t_legacy = "cccc0001-0000-4000-8000-333333333333"
+        write_jsonl(self.sessions / f"rollout-{t_legacy}.jsonl", make_interrupted_session(t_legacy, str(self.proj), 8), age_sec=600)
+
+        # Even before accounts was ever initialized, switch-account preserves legacy sessions in base_home!
+        res = run_runner(
+            self.home, "switch-account", "--label", "acc2", "--json",
+            extra_env={"TEST_ACCT_KEY": "brand_new_account_val"},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["doctor_strict_ok"])
+        self.assertEqual(data["killed_processes"], 0)
+        self.assertTrue(data["account"]["isolated"])
+        self.assertTrue(data["account"]["created"])
+        self.assertEqual(data["account"]["previous_account_id"], "legacy_primary")
+
+        # Accounts listing shows both legacy_primary (with 1 session) and acc2 (with 0 sessions)
+        acc_list = json.loads(
+            run_runner(self.home, "accounts", "--json", extra_env={"TEST_ACCT_KEY": "brand_new_account_val"}).stdout
+        )
+        by_label = {a["label"]: a for a in acc_list["accounts"]}
+        self.assertEqual(by_label["legacy_primary"]["session_files_count"], 1)
+        self.assertTrue(by_label["legacy_primary"]["paused"])
+        self.assertEqual(by_label["acc2"]["session_files_count"], 0)
+        self.assertTrue(by_label["acc2"]["is_active"])
+
+    def test_switch_account_alt_env_key_and_direct_guard_isolation(self) -> None:
+        self._write_clean_relay_config("TEST_ACCT_KEY")
+        t_a = "dddd0001-0000-4000-8000-444444444444"
+        write_jsonl(self.sessions / f"rollout-{t_a}.jsonl", make_interrupted_session(t_a, str(self.proj), 7), age_sec=600)
+
+        # Bind primary A first
+        r_bind = run_runner(self.home, "accounts", "--bind-primary", "--json", extra_env={"TEST_ACCT_KEY": "primary_val_a"})
+        self.assertEqual(r_bind.returncode, 0, r_bind.stdout + r_bind.stderr)
+
+        # Missing alt env_key returns exit 9
+        r_miss = run_runner(self.home, "switch-account", "--env-key", "ALT_ACCT_KEY", "--label", "backup", "--json")
+        self.assertEqual(r_miss.returncode, 9)
+
+        # Providing ALT_ACCT_KEY creates isolated config pointing to ALT_ACCT_KEY while leaving base config untouched
+        r_sw = run_runner(
+            self.home, "switch-account", "--env-key", "ALT_ACCT_KEY", "--label", "backup", "--json",
+            extra_env={"ALT_ACCT_KEY": "backup_val_b"},
+        )
+        self.assertEqual(r_sw.returncode, 0, r_sw.stdout + r_sw.stderr)
+        dsw = json.loads(r_sw.stdout)
+        iso_cfg = (pathlib.Path(dsw["account"]["effective_home"]) / "config.toml").read_text(encoding="utf-8")
+        base_cfg = (self.home / "config.toml").read_text(encoding="utf-8")
+        self.assertIn('env_key = "ALT_ACCT_KEY"', iso_cfg)
+        self.assertIn('env_key = "TEST_ACCT_KEY"', base_cfg)
+
+        # Calling status with ONLY ALT_ACCT_KEY set automatically resolves to backup
+        r_st = run_runner(self.home, "status", "--json", extra_env={"ALT_ACCT_KEY": "backup_val_b"})
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+        self.assertEqual(json.loads(r_st.stdout)["account"]["label"], "backup")
+
+        # Calling codex_relay_guard.py directly with a DIFFERENT key NEVER leaks Account A's sessions
+        guard_script = SCRIPTS_DIR / "codex_relay_guard.py"
+        env_guard = os.environ.copy()
+        env_guard["TEST_ACCT_KEY"] = "unregistered_third_val"
+        r_guard = subprocess.run(
+            [sys.executable, "-B", str(guard_script), "--codex-home", str(self.home), "plan", "--hours", "24", "--json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env_guard, timeout=20,
+        )
+        self.assertEqual(r_guard.returncode, 0, r_guard.stdout + r_guard.stderr)
+        self.assertEqual(json.loads(r_guard.stdout)["scanned_total_sessions"], 0)
+
+    def test_manual_pause_preserved_across_account_switch_back(self) -> None:
+        self._write_clean_relay_config("TEST_ACCT_KEY")
+        env_a = {"TEST_ACCT_KEY": "acct_one_val"}
+        env_b = {"TEST_ACCT_KEY": "acct_two_val"}
+
+        self.assertEqual(run_runner(self.home, "accounts", "--bind-primary", "--json", extra_env=env_a).returncode, 0)
+        self.assertEqual(run_runner(self.home, "pause", "--reason", "manual_hold", "--json", extra_env=env_a).returncode, 0)
+        mock_ok = self._create_mock_codex("ok")
+        # Switch to B, then back to A via tick -> A's manual pause MUST stay respected
+        self.assertEqual(run_runner(self.home, "switch-account", "--label", "b", "--json", extra_env=env_b).returncode, 0)
+        r_back = run_runner(self.home, "tick", "--codex-bin", str(mock_ok), "--json", extra_env=env_a)
+        self.assertEqual(r_back.returncode, 0, r_back.stdout + r_back.stderr)
+        self.assertTrue(json.loads(r_back.stdout)["paused"])
 
 
 if __name__ == "__main__":

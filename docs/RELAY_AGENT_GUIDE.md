@@ -263,3 +263,29 @@ python scripts/codex_relay_guard.py --max-concurrency 20 breaker --reset
    - 对应中转站后台“不计入 / 太短不计”，不影响通过率；脚本已自动跳过，避免浪费并发槽位。
 3. **同一会话多份 rollout 副本自动按 `thread_id` 去重**：
    - Codex CLI `0.177.4` 每次 `resume` 会写新 rollout 文件；脚本自动聚合所有副本（任一副本命中密钥/认证头则整体永久标为 `SECRET_TAINTED` 禁跑）。
+
+---
+
+## 七、多账号自动隔离与一键切号（换 Key 不串号、零手动建目录）
+
+当某个账号触发 `429` 限流/每日额度耗尽需要临时换号继续跑任务时，**只需更新环境中的新 API Key，无需手动建目录、改路径或删除旧账号会话**：
+
+1. **首次初始化（在原账号仍生效时执行一次，或首次 `tick` 自动完成）**：
+   ```bash
+   python3 -B scripts/codex_task_runner.py --codex-home "$CODEX_HOME" accounts --bind-primary --json
+   ```
+2. **换新账号 Key 后直接切号或直接跑 `tick`（全自动隔离）**：
+   ```bash
+   # 方式 A：更新原环境变量为新 Key 后一键校验切号（推荐）
+   python3 -B scripts/codex_task_runner.py --codex-home "$CODEX_HOME" switch-account --label acc2 --json
+
+   # 方式 B：甚至不跑 switch-account，直接用新 Key 跑 tick，脚本也会自动识别新密钥指纹并自动隔离
+   python3 -B scripts/codex_task_runner.py --codex-home "$CODEX_HOME" --max-concurrency 2 tick --tasks tasks.json --max-resume-slots 2 --json
+   ```
+3. **脚本自动完成的 6 项防翻车动作**：
+   - **单向指纹识别（绝不落盘明文 Key）**：仅计算 `SHA-256` 12 位不可逆指纹 `acct_<12hex>`，所有日志与 `account_registry.json` 零密钥明文；
+   - **独立子目录隔离**：新账号自动隔离到 `$CODEX_HOME/relay_guard/accounts/acct_<12hex>/`，仅复制干净的 `config.toml` 与 `AGENTS.md`，**绝不复制**旧账号的 `sessions/`、`state_*.sqlite`、`auth.json` 与 `circuit_breaker.json`；
+   - **独立熔断与回补队列**：旧账号的 `429` 冷却和待回补会话绝不会串到新账号上；
+   - **安全冻结旧账号（零 `pkill`）**：自动把旧账号标记为切换暂停，等待旧账号仍在运行的 `codex` 自然收尾，绝不杀进程；
+   - **跨账号任务清单去重**：同一份 `tasks.json` 里旧账号已完成或正在跑的任务自动跳过，因 `429` 失败的任务新账号自动接力完成；
+   - **无损切回原账号**：额度恢复后把环境变量换回原账号 Key，脚本自动匹配回原 `$CODEX_HOME` 并解除切换暂停，原账号未补完的会话毫发无损。

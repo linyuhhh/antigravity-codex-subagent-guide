@@ -291,6 +291,474 @@ def resolve_guard_dir(codex_home: str | None) -> pathlib.Path:
     return d
 
 
+ACCOUNT_REGISTRY_VERSION = 1
+_RE_VALID_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RE_ENV_KEY_LINE = re.compile(r'^(\s*env_key\s*=\s*)(["\'])([A-Za-z_][A-Za-z0-9_]*)\2(.*)$', re.MULTILINE)
+
+
+def _is_isolated_account_home(home: pathlib.Path) -> bool:
+    try:
+        resolved = home.resolve()
+        return resolved.parent.name == "accounts" and resolved.parent.parent.name == "relay_guard"
+    except OSError:
+        return False
+
+
+def account_registry_path(base_home: str | pathlib.Path | None) -> pathlib.Path:
+    return resolve_codex_home(str(base_home) if base_home is not None else None) / "relay_guard" / "account_registry.json"
+
+
+def _atomic_write_json_safe(path: pathlib.Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        for attempt in range(12):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 11:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        pathlib.Path(tmp).unlink(missing_ok=True)
+
+
+def _read_active_provider_details(codex_home: str | pathlib.Path | None) -> dict[str, Any]:
+    """Read active provider metadata from config.toml (returns env_key name only; inline bearer never persisted/logged)."""
+    home = resolve_codex_home(str(codex_home) if codex_home is not None else None)
+    cfg_path = home / "config.toml"
+    if not cfg_path.is_file():
+        return {"provider": "", "base_url": "", "env_key": "", "inline_bearer": ""}
+    try:
+        cfg = _parse_toml_minimal(cfg_path.read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        return {"provider": "", "base_url": "", "env_key": "", "inline_bearer": ""}
+
+    provider = str(cfg.get("model_provider") or "").strip()
+    providers_map = cfg.get("model_providers") if isinstance(cfg.get("model_providers"), dict) else {}
+    pcfg: dict[str, Any] = {}
+    if provider and isinstance(providers_map.get(provider), dict):
+        pcfg = providers_map[provider]
+    elif providers_map:
+        for pname, cand in providers_map.items():
+            if isinstance(cand, dict) and (cand.get("env_key") or cand.get("experimental_bearer_token")):
+                provider = str(pname).strip()
+                pcfg = cand
+                break
+
+    return {
+        "provider": provider,
+        "base_url": str(pcfg.get("base_url") or "").strip(),
+        "env_key": str(pcfg.get("env_key") or "").strip(),
+        "inline_bearer": str(pcfg.get("experimental_bearer_token") or "").strip(),
+    }
+
+
+def read_active_provider_config(codex_home: str | pathlib.Path | None) -> dict[str, str]:
+    """Sanitized active provider metadata (never includes any credential value)."""
+    raw = _read_active_provider_details(codex_home)
+    return {
+        "provider": raw["provider"],
+        "base_url": raw["base_url"],
+        "env_key": raw["env_key"],
+    }
+
+
+def compute_account_id(provider: str, base_url: str, key_value: str) -> str:
+    """One-way short account fingerprint (never reversible, never collides with secret patterns)."""
+    material = f"codex-acct-v1\0{provider.strip().lower()}\0{base_url.strip().lower()}\0{key_value.strip()}"
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:12]
+    return f"acct_{digest}"
+
+
+def _has_existing_rollouts(home: pathlib.Path) -> bool:
+    sdir = home / "sessions"
+    if not sdir.is_dir():
+        return False
+    try:
+        return next(sdir.rglob("*.jsonl"), None) is not None
+    except OSError:
+        return False
+
+
+def load_account_registry(base_home: str | pathlib.Path | None) -> dict[str, Any]:
+    rp = account_registry_path(base_home)
+    if not rp.is_file():
+        return {"version": ACCOUNT_REGISTRY_VERSION, "primary_account_id": "", "active_account_id": "", "accounts": {}}
+    try:
+        data = json.loads(rp.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("accounts"), dict):
+            data.setdefault("version", ACCOUNT_REGISTRY_VERSION)
+            data.setdefault("primary_account_id", "")
+            data.setdefault("active_account_id", "")
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"version": ACCOUNT_REGISTRY_VERSION, "primary_account_id": "", "active_account_id": "", "accounts": {}}
+
+
+def save_account_registry(base_home: str | pathlib.Path | None, reg: dict[str, Any]) -> None:
+    rp = account_registry_path(base_home)
+    reg["version"] = ACCOUNT_REGISTRY_VERSION
+    _atomic_write_json_safe(rp, reg)
+
+
+def _rewrite_config_env_key(cfg_text: str, new_env_key: str) -> str:
+    if not _RE_VALID_ENV_NAME.fullmatch(new_env_key):
+        raise ValueError(f"非法环境变量名: {new_env_key}")
+    if _RE_ENV_KEY_LINE.search(cfg_text):
+        return _RE_ENV_KEY_LINE.sub(rf'\g<1>"{new_env_key}"\g<4>', cfg_text, count=1)
+    return cfg_text
+
+
+def _sync_account_templates(
+    src_home: pathlib.Path,
+    dst_home: pathlib.Path,
+    *,
+    env_key_override: str | None = None,
+) -> list[str]:
+    """Copy ONLY clean config/rule templates (config.toml & AGENTS.md); NEVER sessions/sqlite/auth/relay_guard."""
+    dst_home.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(dst_home, 0o700)
+        except OSError:
+            pass
+    (dst_home / "sessions").mkdir(parents=True, exist_ok=True)
+
+    synced: list[str] = []
+    src_cfg = src_home / "config.toml"
+    dst_cfg = dst_home / "config.toml"
+    if src_cfg.is_file():
+        need_cfg = (not dst_cfg.is_file()) or bool(env_key_override)
+        if not need_cfg:
+            try:
+                src_env = read_active_provider_config(src_home).get("env_key", "")
+                dst_env = read_active_provider_config(dst_home).get("env_key", "")
+                if src_env == dst_env and src_cfg.stat().st_mtime > dst_cfg.stat().st_mtime + 1.0:
+                    need_cfg = True
+            except OSError:
+                pass
+        if need_cfg:
+            text = src_cfg.read_text(encoding="utf-8", errors="ignore")
+            if env_key_override:
+                text = _rewrite_config_env_key(text, env_key_override)
+            dst_cfg.write_text(text, encoding="utf-8")
+            if os.name != "nt":
+                try:
+                    os.chmod(dst_cfg, 0o600)
+                except OSError:
+                    pass
+            synced.append("config.toml")
+
+    src_agents = src_home / "AGENTS.md"
+    dst_agents = dst_home / "AGENTS.md"
+    if src_agents.is_file():
+        try:
+            if (not dst_agents.is_file()) or (src_agents.stat().st_mtime > dst_agents.stat().st_mtime + 1.0):
+                shutil.copy2(src_agents, dst_agents)
+                synced.append("AGENTS.md")
+        except OSError:
+            pass
+
+    return synced
+
+
+def list_registered_account_homes(base_home: str | pathlib.Path | None) -> list[dict[str, Any]]:
+    reg = load_account_registry(base_home)
+    out: list[dict[str, Any]] = []
+    active_id = str(reg.get("active_account_id") or "")
+    for aid, info in reg.get("accounts", {}).items():
+        if not isinstance(info, dict):
+            continue
+        item = dict(info)
+        item["account_id"] = aid
+        item["is_active"] = (aid == active_id)
+        out.append(item)
+    return out
+
+
+def resolve_effective_codex_home(
+    base_codex_home: str | pathlib.Path | None,
+    env: dict[str, str] | None = None,
+    *,
+    auto_create: bool = False,
+    force_new_if_unregistered_and_nonempty: bool = False,
+    label: str = "",
+    env_key_override: str | None = None,
+    account_selector: str | None = None,
+    disable_isolation: bool = False,
+) -> dict[str, Any]:
+    """
+    Resolve the effective isolated CODEX_HOME for the currently active API key fingerprint.
+    - Guarantees zero raw secret persistence/logging.
+    - Keeps primary/existing account on base_codex_home; any new key automatically gets an isolated
+      <base>/relay_guard/accounts/acct_<12hex>/ directory with clean config.toml + AGENTS.md and empty sessions/.
+    - Switching back to a previously seen key seamlessly resolves back to its original CODEX_HOME.
+    """
+    env_map = env if env is not None else os.environ
+    base = resolve_codex_home(str(base_codex_home) if base_codex_home is not None else None).resolve()
+
+    if disable_isolation or _is_isolated_account_home(base):
+        is_iso = _is_isolated_account_home(base)
+        return {
+            "effective_home": str(base),
+            "base_home": str(base),
+            "isolated": is_iso,
+            "account_id": base.name if is_iso else "",
+            "label": base.name if is_iso else "",
+            "switched": False,
+            "created": False,
+            "previous_account_id": "",
+            "previous_home": "",
+            "env_key": read_active_provider_config(base).get("env_key", ""),
+            "synced_files": [],
+            "reason": "already_isolated" if is_iso else "isolation_disabled",
+        }
+
+    reg = load_account_registry(base)
+    accounts: dict[str, Any] = reg["accounts"]
+
+    if account_selector:
+        sel = account_selector.strip()
+        matched_id = ""
+        if sel in accounts:
+            matched_id = sel
+        else:
+            for aid, info in accounts.items():
+                if isinstance(info, dict) and str(info.get("label") or "").strip().lower() == sel.lower():
+                    matched_id = aid
+                    break
+            if not matched_id and sel.lower() == "primary" and reg.get("primary_account_id") in accounts:
+                matched_id = str(reg["primary_account_id"])
+        if not matched_id:
+            raise KeyError(f"未找到已注册账号: {sel}")
+        rec = accounts[matched_id]
+        target = pathlib.Path(rec["codex_home"]).resolve()
+        synced: list[str] = []
+        if auto_create and target != base:
+            synced = _sync_account_templates(base, target)
+        return {
+            "effective_home": str(target),
+            "base_home": str(base),
+            "isolated": target != base,
+            "account_id": matched_id,
+            "label": str(rec.get("label") or matched_id),
+            "switched": False,
+            "created": False,
+            "previous_account_id": "",
+            "previous_home": "",
+            "env_key": str(rec.get("env_key") or ""),
+            "synced_files": synced,
+            "reason": "explicit_account_selector",
+        }
+
+    pinfo = _read_active_provider_details(base)
+    provider = pinfo["provider"]
+    base_url = pinfo["base_url"]
+    cfg_env_key = pinfo["env_key"]
+    effective_env_key = (env_key_override or "").strip() or cfg_env_key
+    if env_key_override and not _RE_VALID_ENV_NAME.fullmatch(effective_env_key):
+        raise ValueError(f"非法环境变量名: {effective_env_key}")
+
+    key_material = ""
+    if effective_env_key:
+        key_material = str(env_map.get(effective_env_key) or "").strip()
+    if not key_material and not env_key_override and accounts:
+        # Support accounts registered with distinct env_key names (check active account first)
+        cand_ids = ([str(reg.get("active_account_id"))] if reg.get("active_account_id") in accounts else []) + [
+            aid for aid in accounts if aid != reg.get("active_account_id")
+        ]
+        for aid in cand_ids:
+            aenv = str(accounts[aid].get("env_key") or "").strip()
+            if aenv and aenv != effective_env_key and str(env_map.get(aenv) or "").strip():
+                effective_env_key = aenv
+                key_material = str(env_map.get(aenv) or "").strip()
+                break
+    if not key_material and not effective_env_key and pinfo["inline_bearer"]:
+        key_material = pinfo["inline_bearer"]
+
+    if not key_material:
+        return {
+            "effective_home": str(base),
+            "base_home": str(base),
+            "isolated": False,
+            "account_id": "",
+            "label": "",
+            "switched": False,
+            "created": False,
+            "previous_account_id": "",
+            "previous_home": "",
+            "env_key": effective_env_key,
+            "synced_files": [],
+            "reason": "no_key_in_env",
+        }
+
+    acct_id = compute_account_id(provider, base_url, key_material)
+    key_material = ""  # Drop reference immediately
+
+    now = time.time()
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    prev_id = str(reg.get("active_account_id") or "")
+    prev_home = str(accounts.get(prev_id, {}).get("codex_home") or "") if prev_id in accounts else ""
+
+    # Case 1: Already registered account (same account or switching back to an earlier account)
+    if acct_id in accounts:
+        rec = accounts[acct_id]
+        target = pathlib.Path(rec["codex_home"]).resolve()
+        switched = bool(prev_id and prev_id != acct_id)
+        synced = []
+        if auto_create:
+            if target != base:
+                synced = _sync_account_templates(base, target, env_key_override=env_key_override)
+            rec["last_seen_at"] = now
+            rec["last_seen_str"] = now_str
+            if label and label.strip():
+                rec["label"] = label.strip()[:48]
+            if effective_env_key:
+                rec["env_key"] = effective_env_key
+            reg["active_account_id"] = acct_id
+            save_account_registry(base, reg)
+        return {
+            "effective_home": str(target),
+            "base_home": str(base),
+            "isolated": target != base,
+            "account_id": acct_id,
+            "label": str(rec.get("label") or acct_id),
+            "switched": switched,
+            "created": False,
+            "previous_account_id": prev_id if switched else "",
+            "previous_home": prev_home if switched else "",
+            "env_key": effective_env_key,
+            "synced_files": synced,
+            "reason": "switched_to_existing" if switched else "matched_existing",
+        }
+
+    # Case 2: Unregistered key in read-only mode
+    if not auto_create:
+        if not accounts:
+            return {
+                "effective_home": str(base),
+                "base_home": str(base),
+                "isolated": False,
+                "account_id": acct_id,
+                "label": "",
+                "switched": False,
+                "created": False,
+                "previous_account_id": "",
+                "previous_home": "",
+                "env_key": effective_env_key,
+                "synced_files": [],
+                "reason": "uninitialized_readonly",
+            }
+        # Registry already belongs to another account: NEVER expose base_home sessions to a different key!
+        iso_preview = (base / "relay_guard" / "accounts" / acct_id).resolve()
+        return {
+            "effective_home": str(iso_preview),
+            "base_home": str(base),
+            "isolated": True,
+            "account_id": acct_id,
+            "label": acct_id,
+            "switched": bool(prev_id and prev_id != acct_id),
+            "created": False,
+            "previous_account_id": prev_id,
+            "previous_home": prev_home,
+            "env_key": effective_env_key,
+            "synced_files": [],
+            "reason": "unregistered_key_isolated_readonly",
+        }
+
+    # Case 3: Unregistered key in writable / auto-create mode
+    if not accounts:
+        if force_new_if_unregistered_and_nonempty and _has_existing_rollouts(base):
+            # Preserve existing base_home sessions as legacy_primary and isolate the newly provided key immediately
+            legacy_id = "legacy_primary"
+            accounts[legacy_id] = {
+                "codex_home": str(base),
+                "label": "legacy_primary",
+                "is_primary": True,
+                "provider": provider,
+                "env_key": cfg_env_key,
+                "first_seen_at": now,
+                "first_seen_str": now_str,
+                "last_seen_at": now,
+                "last_seen_str": now_str,
+            }
+            reg["primary_account_id"] = legacy_id
+            prev_id = legacy_id
+            prev_home = str(base)
+        else:
+            # First-time binding of current account to base_home
+            accounts[acct_id] = {
+                "codex_home": str(base),
+                "label": (label.strip()[:48] if label and label.strip() else "primary"),
+                "is_primary": True,
+                "provider": provider,
+                "env_key": effective_env_key,
+                "first_seen_at": now,
+                "first_seen_str": now_str,
+                "last_seen_at": now,
+                "last_seen_str": now_str,
+            }
+            reg["primary_account_id"] = acct_id
+            reg["active_account_id"] = acct_id
+            save_account_registry(base, reg)
+            return {
+                "effective_home": str(base),
+                "base_home": str(base),
+                "isolated": False,
+                "account_id": acct_id,
+                "label": accounts[acct_id]["label"],
+                "switched": False,
+                "created": False,
+                "previous_account_id": "",
+                "previous_home": "",
+                "env_key": effective_env_key,
+                "synced_files": [],
+                "reason": "bound_primary",
+            }
+
+    # Create brand-new isolated CODEX_HOME for the new key
+    iso_home = (base / "relay_guard" / "accounts" / acct_id).resolve()
+    synced = _sync_account_templates(base, iso_home, env_key_override=env_key_override)
+    new_label = label.strip()[:48] if (label and label.strip()) else f"acc{len(accounts) + 1}"
+    accounts[acct_id] = {
+        "codex_home": str(iso_home),
+        "label": new_label,
+        "is_primary": False,
+        "provider": provider,
+        "env_key": effective_env_key,
+        "first_seen_at": now,
+        "first_seen_str": now_str,
+        "last_seen_at": now,
+        "last_seen_str": now_str,
+    }
+    reg["active_account_id"] = acct_id
+    save_account_registry(base, reg)
+    return {
+        "effective_home": str(iso_home),
+        "base_home": str(base),
+        "isolated": True,
+        "account_id": acct_id,
+        "label": new_label,
+        "switched": True,
+        "created": True,
+        "previous_account_id": prev_id,
+        "previous_home": prev_home,
+        "env_key": effective_env_key,
+        "synced_files": synced,
+        "reason": "auto_isolated_new_account",
+    }
+
+
 def breaker_path(codex_home: str | None) -> pathlib.Path:
     return resolve_guard_dir(codex_home) / "circuit_breaker.json"
 
@@ -2482,9 +2950,9 @@ def cmd_recover(args: argparse.Namespace) -> int:
     return exit_code
 
 
-def cmd_doctor(args: argparse.Namespace) -> int:
+def run_doctor_report(codex_home: str | pathlib.Path | None, *, workdir: str | None = None) -> dict[str, Any]:
     """Read-only configuration & environment health check for Pirten / relay Codex setups (never prints secret values)."""
-    home = resolve_codex_home(args.codex_home)
+    home = resolve_codex_home(str(codex_home) if codex_home is not None else None)
     cfg_path = home / "config.toml"
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
@@ -2545,8 +3013,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         info.append({"code": "official_mode", "message": "当前 config.toml 未启用第三方 model_provider，处于官方账号模式（无需中转站 WebSocket/env_key 项）。"})
 
     agents_candidates = [home / "AGENTS.md"]
-    if getattr(args, "workdir", None):
-        agents_candidates.append(pathlib.Path(args.workdir).expanduser().resolve() / "AGENTS.md")
+    if workdir:
+        agents_candidates.append(pathlib.Path(workdir).expanduser().resolve() / "AGENTS.md")
     agents_handoff_installed = False
     for cand in agents_candidates:
         try:
@@ -2558,7 +3026,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if is_relay and not agents_handoff_installed:
         warnings.append({"code": "missing_handoff_agents", "message": "未在 CODEX_HOME 或工作目录检测到包含 HANDOFF.md 交接规范的 AGENTS.md，建议参考 templates/AGENTS.pirten.md 安装。"})
 
-    payload = {
+    return {
         "mode": mode,
         "config_exists": config_exists,
         "model_provider": provider or "openai",
@@ -2571,10 +3039,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "warnings": warnings,
         "info": info,
     }
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Read-only configuration & environment health check for Pirten / relay Codex setups (never prints secret values)."""
+    payload = run_doctor_report(args.codex_home, workdir=getattr(args, "workdir", None))
+    errors = payload["errors"]
+    warnings = payload["warnings"]
+    info = payload["info"]
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print(f"[DOCTOR] mode={mode} | provider={payload['model_provider']} | errors={len(errors)} | warnings={len(warnings)} | handoff_agents={agents_handoff_installed}")
+        print(f"[DOCTOR] mode={payload['mode']} | provider={payload['model_provider']} | errors={len(errors)} | warnings={len(warnings)} | handoff_agents={payload['agents_handoff_installed']}")
         for item in errors:
             print(f"  [ERROR] {item['code']}: {item['message']}")
         for item in warnings:
@@ -2967,6 +3443,8 @@ def add_resume_filters(parser: argparse.ArgumentParser, *, planning: bool) -> No
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="中转站 Codex CLI (0.177.4+) 高并发 & 云端重启自愈守护脚本")
     p.add_argument("--codex-home", default=None, help="指定持久化 CODEX_HOME 目录（云端强烈建议放持久化挂载卷）")
+    p.add_argument("--account", default=None, help="可选：指定已注册账号的 account_id 或 label（如 primary / acc2）")
+    p.add_argument("--no-account-isolation", action="store_true", help="关闭按当前密钥指纹自动路由到隔离账号目录")
     p.add_argument("--min-user-turns", type=int, default=1, help="本地 Codex 回合下限（默认 1），不代表站方认定的用户消息数")
     p.add_argument("--min-assistant-rounds", type=int, default=15, help="助手轮数目标（默认 15）；高于 15 的部分只用于统计，不触发回补")
     p.add_argument("--max-concurrency", type=int, default=20, help="总并发槽位上限（默认 20，回补与新开共享）")
@@ -3075,6 +3553,18 @@ def main() -> int:
             parser.error("总并发需大于 0，回补槽位上限不能为负")
     if getattr(args, "force", False) and (args.only_under_target or args.interrupted_only):
         parser.error("队列过滤模式不可与 --force 同时使用")
+    try:
+        acct = resolve_effective_codex_home(
+            args.codex_home,
+            os.environ,
+            auto_create=False,
+            account_selector=getattr(args, "account", None),
+            disable_isolation=getattr(args, "no_account_isolation", False),
+        )
+    except (KeyError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 4
+    args.codex_home = acct["effective_home"]
     return args.func(args)
 
 

@@ -137,8 +137,10 @@ python scripts/codex_relay_guard.py --max-concurrency 20 breaker --reset
 python scripts/codex_relay_guard.py unrecoverable list --json
 python scripts/codex_relay_guard.py unrecoverable clear-retry-caps --json
 
-# 6. 统一新任务 & 回补调度器（彻底替代临时拼脚本，零 pkill，共享总并发与 429/403 熔断）
+# 6. 统一新任务 & 回补调度器（彻底替代临时拼脚本，零 pkill，共享总并发与 429/403 熔断，换 Key 自动隔离账号）
 python scripts/codex_task_runner.py validate --tasks templates/tasks.example.json --json
+python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" accounts --bind-primary --json      # 首次绑定原账号目录
+python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" switch-account --label acc2 --json  # 换新 Key 后一键隔离切号（零 pkill）
 python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" --max-concurrency 22 tick --tasks tasks.json --max-resume-slots 4 --verified-only --json
 python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" pause --reason "switch_project"   # 只停新派发，绝不杀运行中的 codex
 python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" status --tasks tasks.json --json
@@ -161,7 +163,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 │   └── codex_task_runner.py               # 统一新任务 + 回补调度器（共享熔断/去重/防泄密/零 pkill/25-35轮软收口）
 ├── tests/
 │   ├── test_codex_relay_guard.py          # 守护脚本 38 项自动化单元测试
-│   └── test_codex_task_runner.py          # 统一调度器 5 项自动化单元测试
+│   └── test_codex_task_runner.py          # 统一调度器 9 项自动化单元测试
 ├── templates/
 │   ├── codex-config.example.toml          # 脱敏版 Codex 中转站配置模板（含 WebSocket 与 approvals_reviewer）
 │   ├── AGENTS.pirten.md                   # Pirten 官方守则 + 25~35 轮软收口 + 78~80 轮 HANDOFF.md + 禁 pkill

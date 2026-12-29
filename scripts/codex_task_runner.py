@@ -108,20 +108,102 @@ def load_control(codex_home: str | None) -> dict[str, Any]:
     return {
         "paused": bool(data.get("paused", False)),
         "reason": str(data.get("reason") or ""),
+        "auto_paused_on_switch": bool(data.get("auto_paused_on_switch", False)),
         "updated_at": float(data.get("updated_at") or 0.0),
         "updated_str": str(data.get("updated_str") or ""),
     }
 
 
-def save_control(codex_home: str | None, *, paused: bool, reason: str = "") -> dict[str, Any]:
+def save_control(
+    codex_home: str | None,
+    *,
+    paused: bool,
+    reason: str = "",
+    auto_paused_on_switch: bool = False,
+) -> dict[str, Any]:
     payload = {
         "paused": bool(paused),
         "reason": str(reason or "")[:200],
+        "auto_paused_on_switch": bool(auto_paused_on_switch) if paused else False,
         "updated_at": time.time(),
         "updated_str": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     _atomic_write_json(runner_control_path(codex_home), payload)
     return payload
+
+
+def _account_summary(acct: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "account_id": acct.get("account_id", ""),
+        "label": acct.get("label", ""),
+        "effective_home": acct.get("effective_home", ""),
+        "isolated": bool(acct.get("isolated", False)),
+        "switched": bool(acct.get("switched", False)),
+        "created": bool(acct.get("created", False)),
+        "previous_account_id": acct.get("previous_account_id", ""),
+        "env_key": acct.get("env_key", ""),
+        "synced_files": list(acct.get("synced_files") or []),
+        "reason": acct.get("reason", ""),
+    }
+
+
+def _resolve_runner_account(
+    args: argparse.Namespace,
+    *,
+    auto_create: bool,
+    force_new_if_unregistered_and_nonempty: bool = False,
+    label: str = "",
+    env_key_override: str | None = None,
+) -> tuple[pathlib.Path, str, dict[str, Any]]:
+    base_home = guard.resolve_codex_home(args.codex_home).resolve()
+    acct = guard.resolve_effective_codex_home(
+        str(base_home),
+        os.environ,
+        auto_create=auto_create,
+        force_new_if_unregistered_and_nonempty=force_new_if_unregistered_and_nonempty,
+        label=label,
+        env_key_override=env_key_override,
+        account_selector=getattr(args, "account", None),
+        disable_isolation=getattr(args, "no_account_isolation", False),
+    )
+    eff_home = str(acct["effective_home"])
+    if auto_create and acct.get("switched"):
+        prev_home = str(acct.get("previous_home") or "")
+        if prev_home and pathlib.Path(prev_home).is_dir():
+            prev_ctrl = load_control(prev_home)
+            if not prev_ctrl["paused"]:
+                save_control(
+                    prev_home,
+                    paused=True,
+                    reason=f"switched_to_{acct.get('account_id') or 'new_account'}",
+                    auto_paused_on_switch=True,
+                )
+        cur_ctrl = load_control(eff_home)
+        if cur_ctrl["paused"] and cur_ctrl.get("auto_paused_on_switch"):
+            save_control(
+                eff_home,
+                paused=False,
+                reason=f"switched_back_{acct.get('account_id') or 'account'}",
+                auto_paused_on_switch=False,
+            )
+    return base_home, eff_home, acct
+
+
+def _collect_sibling_workers(base_home: pathlib.Path, current_home: str) -> list[dict[str, Any]]:
+    """Load worker records from sibling registered accounts (read-safe; never creates missing dirs)."""
+    cur_resolved = pathlib.Path(current_home).resolve()
+    out: list[dict[str, Any]] = []
+    for info in guard.list_registered_account_homes(base_home):
+        shome = info.get("codex_home")
+        if not shome:
+            continue
+        sp = pathlib.Path(str(shome)).resolve()
+        if sp == cur_resolved:
+            continue
+        if not (sp / "relay_guard" / "runner_workers").is_dir():
+            continue
+        out.extend(reconcile_workers(str(sp)))
+    return out
 
 
 def _read_tick_lock(codex_home: str | None) -> dict[str, Any] | None:
@@ -387,7 +469,13 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 
 def cmd_pause(args: argparse.Namespace) -> int:
-    st = save_control(args.codex_home, paused=True, reason=args.reason or "manual_pause")
+    try:
+        _, eff_home, acct = _resolve_runner_account(args, auto_create=False)
+    except (KeyError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 4
+    st = save_control(eff_home, paused=True, reason=args.reason or "manual_pause", auto_paused_on_switch=False)
+    st["account"] = _account_summary(acct)
     if args.json:
         print(json.dumps(st, ensure_ascii=False, indent=2))
     else:
@@ -396,7 +484,13 @@ def cmd_pause(args: argparse.Namespace) -> int:
 
 
 def cmd_resume_dispatch(args: argparse.Namespace) -> int:
-    st = save_control(args.codex_home, paused=False, reason=args.reason or "manual_resume")
+    try:
+        _, eff_home, acct = _resolve_runner_account(args, auto_create=False)
+    except (KeyError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 4
+    st = save_control(eff_home, paused=False, reason=args.reason or "manual_resume", auto_paused_on_switch=False)
+    st["account"] = _account_summary(acct)
     if args.json:
         print(json.dumps(st, ensure_ascii=False, indent=2))
     else:
@@ -404,13 +498,153 @@ def cmd_resume_dispatch(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_accounts(args: argparse.Namespace) -> int:
+    base_home = guard.resolve_codex_home(args.codex_home).resolve()
+    bound_info: dict[str, Any] | None = None
+    reg_before = guard.load_account_registry(base_home)
+    if args.bind_primary or (not reg_before["accounts"]):
+        try:
+            _, _, acct = _resolve_runner_account(
+                args,
+                auto_create=True,
+                force_new_if_unregistered_and_nonempty=False,
+                label=args.label or "",
+            )
+            bound_info = _account_summary(acct)
+        except (KeyError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 4
+
+    items: list[dict[str, Any]] = []
+    for rec in guard.list_registered_account_homes(base_home):
+        ahome = pathlib.Path(str(rec.get("codex_home") or ""))
+        exists = ahome.is_dir()
+        sdir = ahome / "sessions"
+        sess_cnt = sum(1 for _ in sdir.rglob("*.jsonl")) if sdir.is_dir() else 0
+        ctrl_path = ahome / "relay_guard" / "runner_control.json"
+        ctrl = _read_json(ctrl_path) or {}
+        brk_path = ahome / "relay_guard" / "circuit_breaker.json"
+        brk = _read_json(brk_path) or {}
+        items.append({
+            "account_id": rec.get("account_id", ""),
+            "label": rec.get("label", ""),
+            "is_primary": bool(rec.get("is_primary", False)),
+            "is_active": bool(rec.get("is_active", False)),
+            "codex_home": str(ahome),
+            "exists": exists,
+            "env_key": rec.get("env_key", ""),
+            "paused": bool(ctrl.get("paused", False)),
+            "pause_reason": str(ctrl.get("reason") or ""),
+            "breaker_state": str(brk.get("state") or "OPEN"),
+            "session_files_count": sess_cnt,
+            "last_seen_str": str(rec.get("last_seen_str") or ""),
+        })
+
+    payload = {
+        "base_home": str(base_home),
+        "count": len(items),
+        "active_account_id": str(guard.load_account_registry(base_home).get("active_account_id") or ""),
+        "current_resolution": bound_info,
+        "accounts": items,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"[accounts] base={base_home} | 已注册账号={len(items)} | 当前活跃={payload['active_account_id'] or '-'}")
+        for it in items:
+            mark = "*" if it["is_active"] else " "
+            print(
+                f"  {mark} {it['account_id']} ({it['label']}) | primary={it['is_primary']} | "
+                f"paused={it['paused']} | breaker={it['breaker_state']} | sessions={it['session_files_count']} | dir={it['codex_home']}"
+            )
+    return 0
+
+
+def cmd_switch_account(args: argparse.Namespace) -> int:
+    """One-command safe account switch: detects new key fingerprint, isolates CODEX_HOME, pauses old without killing."""
+    base_home = guard.resolve_codex_home(args.codex_home).resolve()
+    env_key_override = (args.env_key or "").strip() or None
+    if env_key_override:
+        if not guard._RE_VALID_ENV_NAME.fullmatch(env_key_override):
+            out = {"ok": False, "error": "invalid_env_key_name", "env_key": env_key_override}
+            print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"ERROR: 非法环境变量名 {env_key_override}")
+            return 2
+        if not os.environ.get(env_key_override):
+            out = {"ok": False, "error": "missing_env_key", "missing_env_keys": [env_key_override]}
+            print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"ERROR [ENV_MISSING]: 缺少 {env_key_override}")
+            return 9
+    else:
+        missing = guard.find_missing_config_env_keys(str(base_home), os.environ)
+        if missing:
+            out = {"ok": False, "error": "missing_env_key", "missing_env_keys": missing}
+            print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"ERROR [ENV_MISSING]: 缺少 {', '.join(missing)}")
+            return 9
+
+    try:
+        _, eff_home, acct = _resolve_runner_account(
+            args,
+            auto_create=True,
+            force_new_if_unregistered_and_nonempty=True,
+            label=args.label or "",
+            env_key_override=env_key_override,
+        )
+    except (KeyError, ValueError) as exc:
+        out = {"ok": False, "error": "switch_failed", "detail": str(exc)}
+        print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"ERROR: {exc}")
+        return 4
+
+    # Explicit switch-account ensures newly selected account is ready if it was only auto-paused earlier
+    cur_ctrl = load_control(eff_home)
+    if cur_ctrl["paused"] and cur_ctrl.get("auto_paused_on_switch"):
+        save_control(eff_home, paused=False, reason="switch_account_ready", auto_paused_on_switch=False)
+
+    doc = guard.run_doctor_report(eff_home)
+    live_procs = guard.get_active_codex_processes()
+    payload = {
+        "ok": bool(doc["ok"]),
+        "account": _account_summary(acct),
+        "live_codex_procs": len(live_procs),
+        "killed_processes": 0,
+        "doctor_ok": doc["ok"],
+        "doctor_strict_ok": doc["strict_ok"],
+        "doctor_error_count": doc["error_count"],
+        "doctor_warning_count": doc["warning_count"],
+        "doctor_errors": doc["errors"],
+        "doctor_warnings": doc["warnings"],
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[switch-account] account={acct['account_id']} ({acct['label']}) | isolated={acct['isolated']} | "
+            f"created={acct['created']} | switched={acct['switched']} | live_codex={len(live_procs)} (未杀任何进程) | "
+            f"doctor_ok={doc['ok']} warnings={doc['warning_count']} | home={eff_home}"
+        )
+    return 0 if doc["ok"] else 2
+
+
 def cmd_status(args: argparse.Namespace) -> int:
-    ctrl = load_control(args.codex_home)
-    workers = reconcile_workers(args.codex_home)
-    brk = guard.load_breaker(args.codex_home, args.max_concurrency)
+    try:
+        base_home, eff_home, acct = _resolve_runner_account(args, auto_create=False)
+    except (KeyError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 4
+
+    eff_exists = pathlib.Path(eff_home).is_dir()
+    if eff_exists:
+        ctrl = load_control(eff_home)
+        workers = reconcile_workers(eff_home) if (pathlib.Path(eff_home) / "relay_guard" / "runner_workers").is_dir() else []
+        brk = guard.load_breaker(eff_home, args.max_concurrency) if (pathlib.Path(eff_home) / "relay_guard" / "circuit_breaker.json").is_file() else {"state": "OPEN", "recommended_max_concurrency": args.max_concurrency}
+        reserved = guard.active_resume_threads(eff_home) if (pathlib.Path(eff_home) / "relay_guard").is_dir() else set()
+    else:
+        ctrl = {"paused": False, "reason": "", "auto_paused_on_switch": False, "updated_at": 0.0, "updated_str": ""}
+        workers = []
+        brk = {"state": "OPEN", "recommended_max_concurrency": args.max_concurrency}
+        reserved = set()
+
+    sib_workers = _collect_sibling_workers(base_home, eff_home)
     active_procs = guard.get_active_codex_processes()
-    reserved = guard.active_resume_threads(args.codex_home)
-    extra = _count_live_uncounted_workers(workers, active_procs, reserved)
+    extra = _count_live_uncounted_workers(workers + sib_workers, active_procs, reserved)
     occupied = guard.occupied_slots(active_procs, reserved) + extra
 
     by_status: dict[str, int] = {}
@@ -431,8 +665,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     manifest_summary = None
     if args.tasks:
         tasks, issues = load_tasks_manifest(args.tasks)
-        done_ids = {w.get("id") for w in workers if w.get("kind") == "new" and w.get("status") in ("starting", "running", "done")}
-        done_fps = {w.get("prompt_sha256") for w in workers if w.get("kind") == "new" and w.get("status") in ("starting", "running", "done")}
+        all_new = [w for w in (workers + sib_workers) if w.get("kind") == "new"]
+        done_ids = {w.get("id") for w in all_new if w.get("status") in ("starting", "running", "done")}
+        done_fps = {w.get("prompt_sha256") for w in all_new if w.get("status") in ("starting", "running", "done")}
         pending = [t["id"] for t in tasks if t["id"] not in done_ids and t["prompt_sha256"] not in done_fps]
         manifest_summary = {
             "valid_tasks": len(tasks),
@@ -443,6 +678,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     payload = {
         "boot_id": guard.get_boot_id(),
+        "account": _account_summary(acct),
         "paused": ctrl["paused"],
         "pause_reason": ctrl["reason"],
         "breaker": brk,
@@ -456,8 +692,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
+        aid = acct.get("account_id") or "-"
         print(
-            f"[status] paused={ctrl['paused']} | breaker={brk['state']} | "
+            f"[status] account={aid} | paused={ctrl['paused']} | breaker={brk['state']} | "
             f"occupied={occupied}/{args.max_concurrency} (codex={len(active_procs)}, locks={len(reserved)}, starting={extra}) | "
             f"workers={by_status}"
         )
@@ -465,41 +702,62 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_tick(args: argparse.Namespace) -> int:
-    """Single safe scheduling tick for cron or manual invocation: backfills first, then new tasks within remaining slots."""
-    locked, lock_err = acquire_tick_lock(args.codex_home)
+    """Single safe scheduling tick for cron or manual invocation: auto-isolates accounts, backfills first, then new tasks."""
+    base_home = guard.resolve_codex_home(args.codex_home).resolve()
+    locked, lock_err = acquire_tick_lock(str(base_home))
     if not locked:
         out = {"skipped": True, "reason": "tick_locked", "detail": lock_err}
         print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"SKIP: {lock_err}", file=sys.stderr if not args.json else sys.stdout)
         return 6
 
     try:
-        ctrl = load_control(args.codex_home)
-        workers = reconcile_workers(args.codex_home)
+        try:
+            _, eff_home, acct = _resolve_runner_account(args, auto_create=not args.dry_run)
+        except (KeyError, ValueError) as exc:
+            out = {"error": "account_resolution_failed", "detail": str(exc), "dispatched_resumes": [], "dispatched_new_tasks": []}
+            print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"ERROR: {exc}")
+            return 4
+
+        eff_exists = pathlib.Path(eff_home).is_dir()
+        ctrl = load_control(eff_home) if eff_exists else {"paused": False, "reason": "", "auto_paused_on_switch": False, "updated_at": 0.0, "updated_str": ""}
+        workers = reconcile_workers(eff_home) if eff_exists else []
+        sib_workers = _collect_sibling_workers(base_home, eff_home)
 
         # Build guard plan using the exact same concurrency/breaker/filter semantics as codex_relay_guard.py
-        plan_ns = argparse.Namespace(
-            codex_home=args.codex_home,
-            min_user_turns=args.min_user_turns,
-            min_assistant_rounds=args.min_assistant_rounds,
-            max_concurrency=args.max_concurrency,
-            active_grace_sec=args.active_grace_sec,
-            handoff_rounds=args.handoff_rounds,
-            handoff_tokens=args.handoff_tokens,
-            skip_subagent=args.skip_subagent,
-            hours=args.hours,
-            verified_only=args.verified_only,
-            only_under_target=args.only_under_target,
-            interrupted_only=args.interrupted_only or args.verified_only,
-            audit_only=False,
-            audit_summary=False,
-            max_resume_slots=args.max_resume_slots,
-            reboot_warmup_concurrency=args.max_concurrency,
-        )
-        plan, plan_rc = guard._build_plan_payload(plan_ns, after_reboot=False, purged_locks=0)
+        if eff_exists:
+            plan_ns = argparse.Namespace(
+                codex_home=eff_home,
+                min_user_turns=args.min_user_turns,
+                min_assistant_rounds=args.min_assistant_rounds,
+                max_concurrency=args.max_concurrency,
+                active_grace_sec=args.active_grace_sec,
+                handoff_rounds=args.handoff_rounds,
+                handoff_tokens=args.handoff_tokens,
+                skip_subagent=args.skip_subagent,
+                hours=args.hours,
+                verified_only=args.verified_only,
+                only_under_target=args.only_under_target,
+                interrupted_only=args.interrupted_only or args.verified_only,
+                audit_only=False,
+                audit_summary=False,
+                max_resume_slots=args.max_resume_slots,
+                reboot_warmup_concurrency=args.max_concurrency,
+            )
+            plan, plan_rc = guard._build_plan_payload(plan_ns, after_reboot=False, purged_locks=0)
+        else:
+            # Dry-run preview of a brand-new unregistered account (does not touch disk)
+            plan = {
+                "breaker": {"state": "OPEN", "recommended_max_concurrency": args.max_concurrency},
+                "effective_max_concurrency": args.max_concurrency,
+                "active_slots": len(guard.get_active_codex_processes()),
+                "dispatch_resume_queue": [],
+            }
+            plan_rc = 0
 
         brk_state = plan["breaker"]["state"]
         if plan_rc in (7, 8) or brk_state in ("COOLDOWN_429", "HALT_403"):
             out = {
+                "account": _account_summary(acct),
                 "breaker_state": brk_state,
                 "paused": ctrl["paused"],
                 "rescue_only": args.rescue_only,
@@ -513,11 +771,11 @@ def cmd_tick(args: argparse.Namespace) -> int:
             return 8 if brk_state == "HALT_403" else 7
 
         env = os.environ.copy()
-        if args.codex_home:
-            env["CODEX_HOME"] = str(guard.resolve_codex_home(args.codex_home))
-        missing_envs = guard.find_missing_config_env_keys(args.codex_home, env)
+        env["CODEX_HOME"] = eff_home
+        missing_envs = guard.find_missing_config_env_keys(eff_home if eff_exists else str(base_home), env)
         if missing_envs and not args.dry_run:
             out = {
+                "account": _account_summary(acct),
                 "breaker_state": brk_state,
                 "error": "missing_env_key",
                 "missing_env_keys": missing_envs,
@@ -529,13 +787,13 @@ def cmd_tick(args: argparse.Namespace) -> int:
 
         codex_bin = args.codex_bin or shutil.which("codex")
         if not codex_bin and not args.dry_run:
-            out = {"error": "codex_not_found", "dispatched_resumes": [], "dispatched_new_tasks": []}
+            out = {"account": _account_summary(acct), "error": "codex_not_found", "dispatched_resumes": [], "dispatched_new_tasks": []}
             print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else "ERROR: 未找到 codex 可执行文件。")
             return 5
 
         active_procs = guard.get_active_codex_processes()
-        reserved = guard.active_resume_threads(args.codex_home)
-        extra_starting = _count_live_uncounted_workers(workers, active_procs, reserved)
+        reserved = guard.active_resume_threads(eff_home) if eff_exists else set()
+        extra_starting = _count_live_uncounted_workers(workers + sib_workers, active_procs, reserved)
         occupied = max(plan["active_slots"], guard.occupied_slots(active_procs, reserved)) + extra_starting
         effective_cap = int(plan["effective_max_concurrency"])
         free_slots = max(0, effective_cap - occupied)
@@ -583,16 +841,23 @@ def cmd_tick(args: argparse.Namespace) -> int:
         else:
             tasks, manifest_issues = load_tasks_manifest(args.tasks)
             existing_by_id = {w.get("id"): w for w in workers if w.get("kind") == "new"}
+            # Cross-account dedup: never duplicate a task already running or completed in any sibling account
+            all_new_workers = [w for w in (workers + sib_workers) if w.get("kind") == "new"]
+            claimed_ids = {
+                w.get("id")
+                for w in all_new_workers
+                if w.get("status") in ("starting", "running", "done")
+            }
             claimed_fps = {
                 w.get("prompt_sha256")
-                for w in workers
-                if w.get("kind") == "new" and w.get("status") in ("starting", "running", "done")
+                for w in all_new_workers
+                if w.get("status") in ("starting", "running", "done")
             }
             pending_tasks = []
             for t in tasks:
-                prev = existing_by_id.get(t["id"])
-                if prev and prev.get("status") in ("starting", "running", "done"):
+                if t["id"] in claimed_ids:
                     continue
+                prev = existing_by_id.get(t["id"])
                 if prev and prev.get("status") == "failed" and int(prev.get("attempts") or 0) >= args.max_task_retries:
                     continue
                 if t["prompt_sha256"] in claimed_fps:
@@ -601,7 +866,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
             pending_count = len(pending_tasks)
 
             active_new_count = sum(
-                1 for w in workers if w.get("kind") == "new" and w.get("status") in ("starting", "running")
+                1 for w in all_new_workers if w.get("status") in ("starting", "running")
             )
             new_budget = min(remaining_after_resumes, remaining_launch_cap)
             if args.max_new_slots > 0:
@@ -617,7 +882,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
         for item in selected_resumes:
             tid = str(item["thread_id"])
             wkey = f"resume_{_task_state_key(tid.lower())}"
-            wpath = worker_file_path(args.codex_home, wkey)
+            wpath = worker_file_path(eff_home, wkey)
             delay = round(stagger_idx * args.stagger_sec + random.uniform(0.0, args.jitter), 2) if (args.stagger_sec > 0 or args.jitter > 0) else 0.0
             stagger_idx += 1
             if not args.dry_run:
@@ -633,9 +898,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "started_str": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "attempts": 1,
                 })
-                wcmd = [sys.executable, "-B", runner_script]
-                if args.codex_home:
-                    wcmd.extend(["--codex-home", str(guard.resolve_codex_home(args.codex_home))])
+                wcmd = [sys.executable, "-B", runner_script, "--codex-home", eff_home, "--no-account-isolation"]
                 wcmd.extend([
                     "--max-concurrency", str(args.max_concurrency),
                     "_run-resume-worker",
@@ -666,14 +929,14 @@ def cmd_tick(args: argparse.Namespace) -> int:
             })
 
         for task in selected_new:
-            wpath = worker_file_path(args.codex_home, task["task_key"])
+            wpath = worker_file_path(eff_home, task["task_key"])
             prev = _read_json(wpath) or {}
             attempts = int(prev.get("attempts") or 0) + 1
             delay = round(stagger_idx * args.stagger_sec + random.uniform(0.0, args.jitter), 2) if (args.stagger_sec > 0 or args.jitter > 0) else 0.0
             stagger_idx += 1
             if not args.dry_run:
                 wrapped = wrap_task_prompt(task, raw_prompt=args.raw_prompt)
-                prompt_tmp_dir = guard.resolve_guard_dir(args.codex_home) / "runner_prompts"
+                prompt_tmp_dir = guard.resolve_guard_dir(eff_home) / "runner_prompts"
                 prompt_tmp_dir.mkdir(parents=True, exist_ok=True)
                 pfile = prompt_tmp_dir / f"{task['task_key']}.txt"
                 pfile.write_text(wrapped, encoding="utf-8")
@@ -695,9 +958,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "started_str": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "attempts": attempts,
                 })
-                wcmd = [sys.executable, "-B", runner_script]
-                if args.codex_home:
-                    wcmd.extend(["--codex-home", str(guard.resolve_codex_home(args.codex_home))])
+                wcmd = [sys.executable, "-B", runner_script, "--codex-home", eff_home, "--no-account-isolation"]
                 wcmd.extend([
                     "--max-concurrency", str(args.max_concurrency),
                     "_run-new-worker",
@@ -719,6 +980,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
 
         out = {
             "dry_run": args.dry_run,
+            "account": _account_summary(acct),
             "paused": ctrl["paused"],
             "rescue_only": args.rescue_only,
             "breaker_state": brk_state,
@@ -735,13 +997,15 @@ def cmd_tick(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(out, ensure_ascii=False, indent=2))
         else:
+            aid = acct.get("account_id") or "-"
+            sw = " [已自动隔离新账号]" if acct.get("created") else (" [已自动切换账号]" if acct.get("switched") else "")
             print(
-                f"[tick] breaker={brk_state} | cap={effective_cap} | occupied={occupied} | free={free_slots} | "
+                f"[tick] account={aid}{sw} | breaker={brk_state} | cap={effective_cap} | occupied={occupied} | free={free_slots} | "
                 f"派发回补={len(dispatched_resumes)} | 派发新任务={len(dispatched_new)} (待派={pending_count}, 阻断={new_block_reason or '无'})"
             )
         return 0
     finally:
-        release_tick_lock(args.codex_home)
+        release_tick_lock(str(base_home))
 
 
 def cmd_run_new_worker(args: argparse.Namespace) -> int:
@@ -845,7 +1109,7 @@ def cmd_run_resume_worker(args: argparse.Namespace) -> int:
 
     cmd = [sys.executable, "-B", args.guard_script]
     if args.codex_home:
-        cmd.extend(["--codex-home", args.codex_home])
+        cmd.extend(["--codex-home", args.codex_home, "--no-account-isolation"])
     cmd.extend(["--max-concurrency", str(args.max_concurrency), "resume"])
     if args.verified_only:
         cmd.append("--verified-only")
@@ -880,10 +1144,24 @@ def cmd_run_resume_worker(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="中转站 Codex CLI 统一新任务 & 回补调度器（零 pkill、共享熔断与并发上限）")
-    p.add_argument("--codex-home", default=None, help="持久化 CODEX_HOME 目录")
+    p.add_argument("--codex-home", default=None, help="持久化基础 CODEX_HOME 目录（更换密钥时会自动按指纹隔离出独立子目录）")
+    p.add_argument("--account", default=None, help="可选：按 account_id 或 label 指定已注册账号（如 primary / acc2）")
+    p.add_argument("--no-account-isolation", action="store_true", help="关闭按密钥指纹自动隔离多账号目录")
     p.add_argument("--max-concurrency", type=int, default=20, help="总并发上限（新任务 + 回补共享，默认 20）")
 
     sub = p.add_subparsers(dest="command", required=True)
+
+    pa = sub.add_parser("accounts", help="查看所有已隔离注册的账号目录与状态（零明文密钥），支持首绑原账号")
+    pa.add_argument("--bind-primary", action="store_true", help="将当前环境变量中的密钥绑定为主账号基础目录")
+    pa.add_argument("--label", default="", help="可选：为当前绑定账号指定可读标签（如 primary）")
+    pa.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    pa.set_defaults(func=cmd_accounts)
+
+    psw = sub.add_parser("switch-account", help="一键安全切号：按当前密钥自动隔离新目录、暂停旧号派发（零 pkill）并体检配置")
+    psw.add_argument("--label", default="", help="可选：新账号可读标签（如 acc2 / backup）")
+    psw.add_argument("--env-key", default="", help="可选：独立环境变量名（默认沿用 config.toml 中的 env_key）")
+    psw.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    psw.set_defaults(func=cmd_switch_account)
 
     pv = sub.add_parser("validate", help="预检任务清单 JSON（格式、目录存在性、去重与密钥防泄密检查）")
     pv.add_argument("--tasks", required=True, help="任务清单 JSON 路径")

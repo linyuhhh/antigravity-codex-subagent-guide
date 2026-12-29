@@ -1,0 +1,18 @@
+{
+  "tasks": [
+    {
+      "id": "module-a-parser-tests",
+      "cwd": "/path/to/your/project",
+      "target_rounds": "25-35",
+      "handoff_file": "HANDOFF.md",
+      "prompt": "梳理 src/parser 模块（2~4 个文件）的边界输入与异常处理逻辑，修复空输入与编码边界问题，补充完整单元测试并运行全量测试验收；修改控制在 parser 与对应 tests 目录内。"
+    },
+    {
+      "id": "module-b-cache-eviction",
+      "cwd": "/path/to/your/project",
+      "target_rounds": "25-35",
+      "handoff_file": "HANDOFF.md",
+      "prompt": "为 src/cache 模块补齐 TTL 过期与容量淘汰边界逻辑，新增并发读写与过期清理回归测试，运行静态检查与单元测试确认全部通过后总结改动。"
+    }
+  ]
+}

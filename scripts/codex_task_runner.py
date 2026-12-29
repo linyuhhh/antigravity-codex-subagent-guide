@@ -1,0 +1,974 @@
+#!/usr/bin/env python3
+"""
+codex_task_runner.py
+--------------------
+中转站 Codex CLI 统一新任务 & 回补调度脚本（搭配 codex_relay_guard.py 使用）：
+  - 与 codex_relay_guard.py 共享总并发槽位、429/403 全局熔断器、env_key 预检与密钥拦截
+  - 调度器级原子锁（防多路 cron/手动并发重复占槽）+ 单任务独立状态文件（防高并发写冲突）
+  - 彻底无 kill/pkill 逻辑：切换项目或暂停派发只写 control.json，绝不触碰任何运行中的 codex 进程
+  - 新任务启动前自动做目录检查、密钥正则预检、(cwd, prompt) 去重，并注入 25~35 轮软收口与禁 spawn_agent 合同
+  - 子进程原始 stdout/stderr 绝不回显到巡检日志，仅记录脱敏错误分类码并联动 429/403 熔断器
+
+纯 Python 3 标准库实现，零第三方依赖，支持 Linux（云端容器）/ macOS / Windows。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import codex_relay_guard as guard  # noqa: E402
+
+DEFAULT_RESUME_PROMPT = (
+    "继续完成原会话尚未收尾的实际代码实现、测试与验证工作。"
+    "禁止调用 spawn_agent，禁止读取/输出/硬编码任何密钥、Token、Cookie 或认证头代码，"
+    "禁止使用 pkill/killall 停止其他 codex 进程，禁止机械凑轮数；完成后给出简洁验收结论。"
+)
+
+DEFAULT_CONTRACT_TEMPLATE = (
+    " [执行规范（自动附加）] "
+    "1) 真实闭环：围绕当前子模块完成读代码、修改实现、补充并运行测试与最终验证，自然达成 15 轮以上真实工程交互，不草草收尾也不机械凑轮数；"
+    "2) 粒度与软收口：目标节奏 {target_rounds} 轮，只修改本任务范围内文件，严禁重构无关模块，完成子目标或临近 35~40 轮（最晚 78 轮 / 180K 上下文前）时将剩余步骤写入项目根目录 {handoff_file} 并正常总结收尾；"
+    "3) 严禁调用 spawn_agent；"
+    "4) 严禁读取、打印或硬编码任何真实/示例密钥、Token、Cookie、认证头或敏感配置；"
+    "5) 严禁执行 pkill/killall 或按进程名批量停止其他 codex 进程。"
+)
+
+
+def _atomic_write_json(path: pathlib.Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        for attempt in range(12):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 11:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        pathlib.Path(tmp).unlink(missing_ok=True)
+
+
+def _read_json(path: pathlib.Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    for attempt in range(5):
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            return obj if isinstance(obj, dict) else None
+        except PermissionError:
+            if attempt == 4:
+                return None
+            time.sleep(0.015)
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def runner_control_path(codex_home: str | None) -> pathlib.Path:
+    return guard.resolve_guard_dir(codex_home) / "runner_control.json"
+
+
+def runner_workers_dir(codex_home: str | None) -> pathlib.Path:
+    d = guard.resolve_guard_dir(codex_home) / "runner_workers"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def runner_tick_lock_path(codex_home: str | None) -> pathlib.Path:
+    return guard.resolve_guard_dir(codex_home) / "runner_tick.lock"
+
+
+def load_control(codex_home: str | None) -> dict[str, Any]:
+    data = _read_json(runner_control_path(codex_home)) or {}
+    return {
+        "paused": bool(data.get("paused", False)),
+        "reason": str(data.get("reason") or ""),
+        "updated_at": float(data.get("updated_at") or 0.0),
+        "updated_str": str(data.get("updated_str") or ""),
+    }
+
+
+def save_control(codex_home: str | None, *, paused: bool, reason: str = "") -> dict[str, Any]:
+    payload = {
+        "paused": bool(paused),
+        "reason": str(reason or "")[:200],
+        "updated_at": time.time(),
+        "updated_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    _atomic_write_json(runner_control_path(codex_home), payload)
+    return payload
+
+
+def _read_tick_lock(codex_home: str | None) -> dict[str, Any] | None:
+    lp = runner_tick_lock_path(codex_home)
+    data = _read_json(lp)
+    if not data:
+        if lp.exists():
+            lp.unlink(missing_ok=True)
+        return None
+    cur_boot = guard.get_boot_id()
+    lock_boot = str(data.get("boot_id") or "")
+    if lock_boot and lock_boot != cur_boot:
+        lp.unlink(missing_ok=True)
+        return None
+    pid = int(data.get("pid") or 0)
+    cmdline = guard.get_pid_cmdline(pid)
+    if cmdline is None:
+        lp.unlink(missing_ok=True)
+        return None
+    if cmdline and not any(k in cmdline.lower() for k in ("python", "codex", "pytest", "unittest")):
+        lp.unlink(missing_ok=True)
+        return None
+    return data
+
+
+def acquire_tick_lock(codex_home: str | None) -> tuple[bool, str]:
+    lp = runner_tick_lock_path(codex_home)
+    existing = _read_tick_lock(codex_home)
+    if existing:
+        return False, f"调度器已被 PID={existing.get('pid')} 占用"
+    payload = json.dumps(
+        {
+            "pid": os.getpid(),
+            "boot_id": guard.get_boot_id(),
+            "started_at": time.time(),
+            "started_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+        },
+        ensure_ascii=False,
+    )
+    try:
+        fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            os.write(fd, payload.encode("utf-8"))
+        finally:
+            os.close(fd)
+        return True, ""
+    except FileExistsError:
+        existing = _read_tick_lock(codex_home)
+        return False, f"调度器并发抢锁冲突(PID={existing.get('pid') if existing else 'unknown'})"
+
+
+def release_tick_lock(codex_home: str | None) -> None:
+    lp = runner_tick_lock_path(codex_home)
+    data = _read_json(lp)
+    if not data:
+        return
+    if int(data.get("pid") or 0) == os.getpid() and str(data.get("boot_id") or "") == guard.get_boot_id():
+        lp.unlink(missing_ok=True)
+
+
+def _prompt_fingerprint(cwd: str, prompt: str) -> str:
+    norm_cwd = os.path.normcase(os.path.normpath(os.path.abspath(cwd)))
+    norm_prompt = re.sub(r"\s+", " ", prompt.strip())
+    return hashlib.sha256(f"{norm_cwd}\0{norm_prompt}".encode("utf-8")).hexdigest()
+
+
+def _task_state_key(task_id: str) -> str:
+    return hashlib.sha256(task_id.strip().encode("utf-8")).hexdigest()[:16]
+
+
+def worker_file_path(codex_home: str | None, key: str) -> pathlib.Path:
+    safe = re.sub(r"[^a-zA-Z0-9._-]", "_", key)
+    return runner_workers_dir(codex_home) / f"{safe}.json"
+
+
+def _pid_is_alive_for_boot(pid: int, boot_id: str) -> bool:
+    if pid <= 0:
+        return False
+    if boot_id and boot_id != guard.get_boot_id():
+        return False
+    cmdline = guard.get_pid_cmdline(pid)
+    if cmdline is None:
+        return False
+    if cmdline and not any(k in cmdline.lower() for k in ("python", "codex", "pytest", "unittest", "cmd", "sh")):
+        return False
+    return True
+
+
+def reconcile_workers(codex_home: str | None) -> list[dict[str, Any]]:
+    """Load all worker records and mark dead/post-reboot stale workers as interrupted/exited without killing anything."""
+    wdir = runner_workers_dir(codex_home)
+    cur_boot = guard.get_boot_id()
+    records: list[dict[str, Any]] = []
+    for p in sorted(wdir.glob("*.json")):
+        rec = _read_json(p)
+        if not rec:
+            continue
+        status = str(rec.get("status") or "")
+        if status in ("starting", "running"):
+            wpid = int(rec.get("worker_pid") or 0)
+            cpid = int(rec.get("codex_pid") or 0)
+            wboot = str(rec.get("boot_id") or "")
+            age = max(0.0, time.time() - float(rec.get("started_at") or 0.0))
+            # Give newly spawned detached child a short boot window before probing PIDs
+            if status == "starting" and wpid == 0 and wboot == cur_boot and age <= 10.0:
+                records.append(rec)
+                continue
+            alive = _pid_is_alive_for_boot(wpid, wboot) or _pid_is_alive_for_boot(cpid, wboot)
+            if not alive:
+                # Re-read once in case worker cleanly finished while we checked its PID
+                latest = _read_json(p)
+                if latest and latest.get("status") not in ("starting", "running"):
+                    records.append(latest)
+                    continue
+                rec["status"] = "stale_exited"
+                rec["finished_at"] = time.time()
+                rec["finished_str"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                rec["error_kind"] = "reboot_or_process_gone" if (wboot and wboot != cur_boot) else "worker_exited"
+                _atomic_write_json(p, rec)
+        records.append(rec)
+    return records
+
+
+def load_tasks_manifest(path_str: str) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Load and validate a tasks JSON manifest (supports list or {'tasks': [...]})."""
+    p = pathlib.Path(path_str).expanduser().resolve()
+    if not p.is_file():
+        return [], [{"code": "manifest_not_found", "message": "任务清单文件不存在。"}]
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return [], [{"code": "manifest_invalid_json", "message": "任务清单不是合法 JSON。"}]
+
+    if isinstance(raw, dict):
+        items = raw.get("tasks")
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return [], [{"code": "manifest_invalid_shape", "message": "任务清单顶层必须是数组或含 tasks 数组的对象。"}]
+
+    if not isinstance(items, list):
+        return [], [{"code": "manifest_invalid_tasks", "message": "tasks 字段必须是数组。"}]
+
+    issues: list[dict[str, str]] = []
+    valid_tasks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_fingerprints: set[str] = set()
+
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            issues.append({"code": "task_not_object", "task": f"#{idx}", "message": "任务项不是对象。"})
+            continue
+        if item.get("enabled") is False:
+            continue
+        tid = str(item.get("id") or "").strip()
+        cwd = str(item.get("cwd") or "").strip()
+        prompt = str(item.get("prompt") or "").strip()
+        target_rounds = str(item.get("target_rounds") or "25-35").strip()
+        handoff_file = str(item.get("handoff_file") or "HANDOFF.md").strip()
+
+        if not tid or len(tid) > 80 or not re.fullmatch(r"[A-Za-z0-9._-]+", tid):
+            issues.append({"code": "invalid_task_id", "task": f"#{idx}", "message": "id 必须为 1~80 位字母/数字/._-。"})
+            continue
+        if tid in seen_ids:
+            issues.append({"code": "duplicate_task_id", "task": tid, "message": "任务 id 重复。"})
+            continue
+        seen_ids.add(tid)
+
+        if not prompt or len(prompt) < 12:
+            issues.append({"code": "prompt_too_short", "task": tid, "message": "prompt 过短（至少 12 字真实任务描述）。"})
+            continue
+        if guard.detect_secret_hits(prompt) > 0:
+            issues.append({"code": "prompt_secret_blocked", "task": tid, "message": "prompt 命中疑似密钥/凭据/认证头特征，已禁止派发。"})
+            continue
+        if not cwd:
+            issues.append({"code": "missing_cwd", "task": tid, "message": "缺少 cwd 工作目录。"})
+            continue
+        cwd_path = pathlib.Path(cwd).expanduser()
+        if not cwd_path.is_dir():
+            issues.append({"code": "cwd_not_found", "task": tid, "message": "cwd 工作目录不存在。"})
+            continue
+
+        fp = _prompt_fingerprint(str(cwd_path.resolve()), prompt)
+        if fp in seen_fingerprints:
+            issues.append({"code": "duplicate_task_content", "task": tid, "message": "与清单内其他任务 cwd+prompt 完全重复（防站方不重复计奖）。"})
+            continue
+        seen_fingerprints.add(fp)
+
+        valid_tasks.append({
+            "id": tid,
+            "task_key": f"new_{_task_state_key(tid)}",
+            "cwd": str(cwd_path.resolve()),
+            "prompt": prompt,
+            "prompt_sha256": fp,
+            "target_rounds": target_rounds,
+            "handoff_file": handoff_file,
+        })
+
+    return valid_tasks, issues
+
+
+def wrap_task_prompt(task: dict[str, Any], raw_prompt: bool = False) -> str:
+    base = re.sub(r"[\r\n]+", " ", task["prompt"].strip())
+    if raw_prompt or "[执行规范（自动附加）]" in base:
+        return base
+    return base + DEFAULT_CONTRACT_TEMPLATE.format(
+        target_rounds=task.get("target_rounds") or "25-35",
+        handoff_file=task.get("handoff_file") or "HANDOFF.md",
+    )
+
+
+def _spawn_detached(cmd: list[str], env: dict[str, str]) -> int:
+    kwargs: dict[str, Any] = {
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        kwargs["creationflags"] = flags
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    return int(proc.pid)
+
+
+def _count_live_uncounted_workers(workers: list[dict[str, Any]], active_procs: list[dict[str, Any]], active_resume_tids: set[str]) -> int:
+    """Count live runner workers whose codex child is not yet counted in guard active_procs / resume locks."""
+    live_codex_pids = {int(p.get("pid") or 0) for p in active_procs}
+    extra = 0
+    for w in workers:
+        if w.get("status") not in ("starting", "running"):
+            continue
+        if w.get("kind") == "resume":
+            rtid = str(w.get("thread_id") or "").lower()
+            if rtid and rtid in active_resume_tids:
+                continue
+        cpid = int(w.get("codex_pid") or 0)
+        if cpid and cpid in live_codex_pids:
+            continue
+        extra += 1
+    return extra
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    tasks, issues = load_tasks_manifest(args.tasks)
+    payload = {
+        "valid_count": len(tasks),
+        "issue_count": len(issues),
+        "ok": len(issues) == 0 and len(tasks) > 0,
+        "valid_ids": [t["id"] for t in tasks],
+        "issues": issues,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"[validate] 有效任务={len(tasks)} | 问题项={len(issues)}")
+        for iss in issues:
+            print(f"  [ISSUE] {iss.get('task', '-')}: {iss['code']} - {iss['message']}")
+    return 0 if payload["ok"] else 2
+
+
+def cmd_pause(args: argparse.Namespace) -> int:
+    st = save_control(args.codex_home, paused=True, reason=args.reason or "manual_pause")
+    if args.json:
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+    else:
+        print("已暂停新任务派发（所有正在运行的 Codex 进程均不受影响，等待其自然收尾）。")
+    return 0
+
+
+def cmd_resume_dispatch(args: argparse.Namespace) -> int:
+    st = save_control(args.codex_home, paused=False, reason=args.reason or "manual_resume")
+    if args.json:
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+    else:
+        print("已恢复新任务派发。")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    ctrl = load_control(args.codex_home)
+    workers = reconcile_workers(args.codex_home)
+    brk = guard.load_breaker(args.codex_home, args.max_concurrency)
+    active_procs = guard.get_active_codex_processes()
+    reserved = guard.active_resume_threads(args.codex_home)
+    extra = _count_live_uncounted_workers(workers, active_procs, reserved)
+    occupied = guard.occupied_slots(active_procs, reserved) + extra
+
+    by_status: dict[str, int] = {}
+    new_workers = []
+    for w in workers:
+        st = str(w.get("status") or "unknown")
+        by_status[st] = by_status.get(st, 0) + 1
+        if w.get("kind") == "new":
+            new_workers.append({
+                "id": w.get("id", ""),
+                "status": st,
+                "exit_code": w.get("exit_code"),
+                "error_kind": w.get("error_kind", ""),
+                "started_str": w.get("started_str", ""),
+                "finished_str": w.get("finished_str", ""),
+            })
+
+    manifest_summary = None
+    if args.tasks:
+        tasks, issues = load_tasks_manifest(args.tasks)
+        done_ids = {w.get("id") for w in workers if w.get("kind") == "new" and w.get("status") in ("starting", "running", "done")}
+        done_fps = {w.get("prompt_sha256") for w in workers if w.get("kind") == "new" and w.get("status") in ("starting", "running", "done")}
+        pending = [t["id"] for t in tasks if t["id"] not in done_ids and t["prompt_sha256"] not in done_fps]
+        manifest_summary = {
+            "valid_tasks": len(tasks),
+            "pending_count": len(pending),
+            "pending_preview": pending[:10],
+            "issue_count": len(issues),
+        }
+
+    payload = {
+        "boot_id": guard.get_boot_id(),
+        "paused": ctrl["paused"],
+        "pause_reason": ctrl["reason"],
+        "breaker": brk,
+        "live_codex_procs": len(active_procs),
+        "active_resume_locks": len(reserved),
+        "occupied_total_slots": occupied,
+        "worker_counts": by_status,
+        "manifest": manifest_summary,
+        "recent_new_workers": sorted(new_workers, key=lambda x: x.get("started_str") or "", reverse=True)[:20],
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[status] paused={ctrl['paused']} | breaker={brk['state']} | "
+            f"occupied={occupied}/{args.max_concurrency} (codex={len(active_procs)}, locks={len(reserved)}, starting={extra}) | "
+            f"workers={by_status}"
+        )
+    return 0
+
+
+def cmd_tick(args: argparse.Namespace) -> int:
+    """Single safe scheduling tick for cron or manual invocation: backfills first, then new tasks within remaining slots."""
+    locked, lock_err = acquire_tick_lock(args.codex_home)
+    if not locked:
+        out = {"skipped": True, "reason": "tick_locked", "detail": lock_err}
+        print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"SKIP: {lock_err}", file=sys.stderr if not args.json else sys.stdout)
+        return 6
+
+    try:
+        ctrl = load_control(args.codex_home)
+        workers = reconcile_workers(args.codex_home)
+
+        # Build guard plan using the exact same concurrency/breaker/filter semantics as codex_relay_guard.py
+        plan_ns = argparse.Namespace(
+            codex_home=args.codex_home,
+            min_user_turns=args.min_user_turns,
+            min_assistant_rounds=args.min_assistant_rounds,
+            max_concurrency=args.max_concurrency,
+            active_grace_sec=args.active_grace_sec,
+            handoff_rounds=args.handoff_rounds,
+            handoff_tokens=args.handoff_tokens,
+            skip_subagent=args.skip_subagent,
+            hours=args.hours,
+            verified_only=args.verified_only,
+            only_under_target=args.only_under_target,
+            interrupted_only=args.interrupted_only or args.verified_only,
+            audit_only=False,
+            audit_summary=False,
+            max_resume_slots=args.max_resume_slots,
+            reboot_warmup_concurrency=args.max_concurrency,
+        )
+        plan, plan_rc = guard._build_plan_payload(plan_ns, after_reboot=False, purged_locks=0)
+
+        brk_state = plan["breaker"]["state"]
+        if plan_rc in (7, 8) or brk_state in ("COOLDOWN_429", "HALT_403"):
+            out = {
+                "breaker_state": brk_state,
+                "paused": ctrl["paused"],
+                "rescue_only": args.rescue_only,
+                "effective_max_concurrency": plan["effective_max_concurrency"],
+                "active_slots": plan["active_slots"],
+                "dispatched_resumes": [],
+                "dispatched_new_tasks": [],
+                "reason": f"breaker_{brk_state}",
+            }
+            print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"ABORT [{brk_state}]: 熔断生效，本轮不派发。")
+            return 8 if brk_state == "HALT_403" else 7
+
+        env = os.environ.copy()
+        if args.codex_home:
+            env["CODEX_HOME"] = str(guard.resolve_codex_home(args.codex_home))
+        missing_envs = guard.find_missing_config_env_keys(args.codex_home, env)
+        if missing_envs and not args.dry_run:
+            out = {
+                "breaker_state": brk_state,
+                "error": "missing_env_key",
+                "missing_env_keys": missing_envs,
+                "dispatched_resumes": [],
+                "dispatched_new_tasks": [],
+            }
+            print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"ERROR [ENV_MISSING]: 缺少 {', '.join(missing_envs)}，拒绝派发。")
+            return 9
+
+        codex_bin = args.codex_bin or shutil.which("codex")
+        if not codex_bin and not args.dry_run:
+            out = {"error": "codex_not_found", "dispatched_resumes": [], "dispatched_new_tasks": []}
+            print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else "ERROR: 未找到 codex 可执行文件。")
+            return 5
+
+        active_procs = guard.get_active_codex_processes()
+        reserved = guard.active_resume_threads(args.codex_home)
+        extra_starting = _count_live_uncounted_workers(workers, active_procs, reserved)
+        occupied = max(plan["active_slots"], guard.occupied_slots(active_procs, reserved)) + extra_starting
+        effective_cap = int(plan["effective_max_concurrency"])
+        free_slots = max(0, effective_cap - occupied)
+
+        # Already-in-flight resume threads (including starting workers)
+        active_resume_set = set(reserved) | {
+            str(w.get("thread_id") or "").lower()
+            for w in workers
+            if w.get("kind") == "resume" and w.get("status") in ("starting", "running")
+        }
+
+        # 1) Backfill slots first
+        if args.max_resume_slots > 0:
+            resume_budget = min(free_slots, max(0, args.max_resume_slots - len(active_resume_set)))
+        else:
+            resume_budget = free_slots
+
+        resume_candidates = [
+            item for item in plan["dispatch_resume_queue"]
+            if str(item.get("thread_id") or "").lower() not in active_resume_set
+        ]
+        if args.max_launch_per_tick > 0:
+            resume_budget = min(resume_budget, args.max_launch_per_tick)
+        selected_resumes = resume_candidates[:resume_budget]
+
+        remaining_after_resumes = max(0, free_slots - len(selected_resumes))
+        remaining_launch_cap = (
+            max(0, args.max_launch_per_tick - len(selected_resumes))
+            if args.max_launch_per_tick > 0
+            else remaining_after_resumes
+        )
+
+        # 2) New task slots (blocked if --rescue-only, paused, or no --tasks manifest)
+        manifest_issues: list[dict[str, str]] = []
+        selected_new: list[dict[str, Any]] = []
+        pending_count = 0
+        new_block_reason = ""
+
+        if args.rescue_only:
+            new_block_reason = "rescue_only"
+        elif ctrl["paused"]:
+            new_block_reason = "paused"
+        elif not args.tasks:
+            new_block_reason = "no_tasks_manifest"
+        else:
+            tasks, manifest_issues = load_tasks_manifest(args.tasks)
+            existing_by_id = {w.get("id"): w for w in workers if w.get("kind") == "new"}
+            claimed_fps = {
+                w.get("prompt_sha256")
+                for w in workers
+                if w.get("kind") == "new" and w.get("status") in ("starting", "running", "done")
+            }
+            pending_tasks = []
+            for t in tasks:
+                prev = existing_by_id.get(t["id"])
+                if prev and prev.get("status") in ("starting", "running", "done"):
+                    continue
+                if prev and prev.get("status") == "failed" and int(prev.get("attempts") or 0) >= args.max_task_retries:
+                    continue
+                if t["prompt_sha256"] in claimed_fps:
+                    continue
+                pending_tasks.append(t)
+            pending_count = len(pending_tasks)
+
+            active_new_count = sum(
+                1 for w in workers if w.get("kind") == "new" and w.get("status") in ("starting", "running")
+            )
+            new_budget = min(remaining_after_resumes, remaining_launch_cap)
+            if args.max_new_slots > 0:
+                new_budget = min(new_budget, max(0, args.max_new_slots - active_new_count))
+            selected_new = pending_tasks[:new_budget]
+
+        dispatched_resumes: list[dict[str, Any]] = []
+        dispatched_new: list[dict[str, Any]] = []
+        guard_script = str(SCRIPT_DIR / "codex_relay_guard.py")
+        runner_script = str(pathlib.Path(__file__).resolve())
+        stagger_idx = 0
+
+        for item in selected_resumes:
+            tid = str(item["thread_id"])
+            wkey = f"resume_{_task_state_key(tid.lower())}"
+            wpath = worker_file_path(args.codex_home, wkey)
+            delay = round(stagger_idx * args.stagger_sec + random.uniform(0.0, args.jitter), 2) if (args.stagger_sec > 0 or args.jitter > 0) else 0.0
+            stagger_idx += 1
+            if not args.dry_run:
+                _atomic_write_json(wpath, {
+                    "kind": "resume",
+                    "id": guard._short_thread(tid),
+                    "thread_id": tid.lower(),
+                    "status": "starting",
+                    "boot_id": guard.get_boot_id(),
+                    "worker_pid": 0,
+                    "codex_pid": 0,
+                    "started_at": time.time(),
+                    "started_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "attempts": 1,
+                })
+                wcmd = [sys.executable, "-B", runner_script]
+                if args.codex_home:
+                    wcmd.extend(["--codex-home", str(guard.resolve_codex_home(args.codex_home))])
+                wcmd.extend([
+                    "--max-concurrency", str(args.max_concurrency),
+                    "_run-resume-worker",
+                    "--worker-file", str(wpath),
+                    "--guard-script", guard_script,
+                    "--thread-id", tid,
+                    "--max-resume-slots", str(args.max_resume_slots),
+                    "--timeout", str(args.timeout),
+                    "--delay", str(delay),
+                    "--prompt", args.resume_prompt,
+                ])
+                if codex_bin:
+                    wcmd.extend(["--codex-bin", codex_bin])
+                if args.verified_only:
+                    wcmd.append("--verified-only")
+                if args.interrupted_only:
+                    wcmd.append("--interrupted-only")
+                if args.only_under_target:
+                    wcmd.append("--only-under-target")
+                if args.no_full_access:
+                    wcmd.append("--no-full-access")
+                _spawn_detached(wcmd, env)
+            dispatched_resumes.append({
+                "thread": guard._short_thread(tid),
+                "status": item["status"],
+                "assistant_rounds": item["assistant_rounds"],
+                "delay_sec": delay,
+            })
+
+        for task in selected_new:
+            wpath = worker_file_path(args.codex_home, task["task_key"])
+            prev = _read_json(wpath) or {}
+            attempts = int(prev.get("attempts") or 0) + 1
+            delay = round(stagger_idx * args.stagger_sec + random.uniform(0.0, args.jitter), 2) if (args.stagger_sec > 0 or args.jitter > 0) else 0.0
+            stagger_idx += 1
+            if not args.dry_run:
+                wrapped = wrap_task_prompt(task, raw_prompt=args.raw_prompt)
+                prompt_tmp_dir = guard.resolve_guard_dir(args.codex_home) / "runner_prompts"
+                prompt_tmp_dir.mkdir(parents=True, exist_ok=True)
+                pfile = prompt_tmp_dir / f"{task['task_key']}.txt"
+                pfile.write_text(wrapped, encoding="utf-8")
+                if os.name != "nt":
+                    try:
+                        os.chmod(pfile, 0o600)
+                    except OSError:
+                        pass
+                _atomic_write_json(wpath, {
+                    "kind": "new",
+                    "id": task["id"],
+                    "task_key": task["task_key"],
+                    "prompt_sha256": task["prompt_sha256"],
+                    "status": "starting",
+                    "boot_id": guard.get_boot_id(),
+                    "worker_pid": 0,
+                    "codex_pid": 0,
+                    "started_at": time.time(),
+                    "started_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "attempts": attempts,
+                })
+                wcmd = [sys.executable, "-B", runner_script]
+                if args.codex_home:
+                    wcmd.extend(["--codex-home", str(guard.resolve_codex_home(args.codex_home))])
+                wcmd.extend([
+                    "--max-concurrency", str(args.max_concurrency),
+                    "_run-new-worker",
+                    "--worker-file", str(wpath),
+                    "--prompt-file", str(pfile),
+                    "--cwd", task["cwd"],
+                    "--codex-bin", str(codex_bin),
+                    "--timeout", str(args.timeout),
+                    "--delay", str(delay),
+                ])
+                if args.no_full_access:
+                    wcmd.append("--no-full-access")
+                _spawn_detached(wcmd, env)
+            dispatched_new.append({
+                "id": task["id"],
+                "attempts": attempts,
+                "delay_sec": delay,
+            })
+
+        out = {
+            "dry_run": args.dry_run,
+            "paused": ctrl["paused"],
+            "rescue_only": args.rescue_only,
+            "breaker_state": brk_state,
+            "effective_max_concurrency": effective_cap,
+            "occupied_before_tick": occupied,
+            "free_slots_before_tick": free_slots,
+            "resume_queue_available": len(resume_candidates),
+            "dispatched_resumes": dispatched_resumes,
+            "pending_new_tasks_before_tick": pending_count,
+            "dispatched_new_tasks": dispatched_new,
+            "new_task_block_reason": new_block_reason,
+            "manifest_issue_count": len(manifest_issues),
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[tick] breaker={brk_state} | cap={effective_cap} | occupied={occupied} | free={free_slots} | "
+                f"派发回补={len(dispatched_resumes)} | 派发新任务={len(dispatched_new)} (待派={pending_count}, 阻断={new_block_reason or '无'})"
+            )
+        return 0
+    finally:
+        release_tick_lock(args.codex_home)
+
+
+def cmd_run_new_worker(args: argparse.Namespace) -> int:
+    """Internal detached worker for a single new task: runs codex exec, updates state + shared 429/403 breaker."""
+    wpath = pathlib.Path(args.worker_file)
+    pfile = pathlib.Path(args.prompt_file)
+    rec = _read_json(wpath) or {"kind": "new", "status": "starting"}
+    rec["worker_pid"] = os.getpid()
+    rec["boot_id"] = guard.get_boot_id()
+    _atomic_write_json(wpath, rec)
+
+    try:
+        if args.delay > 0:
+            time.sleep(args.delay)
+
+        # Re-check global breaker after stagger delay so a 429/403 tripped by a sibling stops launch cleanly
+        brk = guard.load_breaker(args.codex_home, args.max_concurrency)
+        if brk["state"] in ("HALT_403", "COOLDOWN_429"):
+            rec.update(
+                status="failed",
+                exit_code=8 if brk["state"] == "HALT_403" else 7,
+                error_kind=f"breaker_{brk['state'].lower()}",
+                finished_at=time.time(),
+                finished_str=time.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+            _atomic_write_json(wpath, rec)
+            return 0
+
+        prompt_text = pfile.read_text(encoding="utf-8")
+        cmd = [args.codex_bin, "exec", "-C", args.cwd, "--skip-git-repo-check"]
+        if not args.no_full_access:
+            cmd.append("--dangerously-bypass-approvals-and-sandbox")
+        cmd.append(prompt_text)
+
+        env = os.environ.copy()
+        if args.codex_home:
+            env["CODEX_HOME"] = str(guard.resolve_codex_home(args.codex_home))
+
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        rec["status"] = "running"
+        rec["codex_pid"] = int(proc.pid)
+        _atomic_write_json(wpath, rec)
+
+        try:
+            stdout, stderr = proc.communicate(timeout=args.timeout)
+            rc = int(proc.returncode)
+        except subprocess.TimeoutExpired:
+            # Never silently leave hung test mocks; only terminate if hard timeout exceeded
+            proc.terminate()
+            try:
+                stdout, stderr = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout, stderr = proc.communicate()
+            rc = 124
+
+        combined = f"{stdout or ''}\n{stderr or ''}"
+        err_kind = "" if rc == 0 else ("timeout" if rc == 124 else guard._classify_cli_failure(combined))
+
+        if rc == 0:
+            guard.record_success(args.codex_home, args.max_concurrency)
+            rec["status"] = "done"
+        else:
+            if guard.RE_403_401.search(combined):
+                guard.trip_403(args.codex_home, f"new_task={rec.get('id', '')} 触发 403/401")
+                rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
+            elif guard.RE_429.search(combined):
+                guard.trip_429(args.codex_home, f"new_task={rec.get('id', '')} 触发 429", args.max_concurrency)
+                rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
+            rec["status"] = "failed"
+        rec.update(
+            exit_code=rc,
+            error_kind=err_kind,
+            finished_at=time.time(),
+            finished_str=time.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        _atomic_write_json(wpath, rec)
+        return 0
+    finally:
+        pfile.unlink(missing_ok=True)
+
+
+def cmd_run_resume_worker(args: argparse.Namespace) -> int:
+    """Internal detached worker that delegates a single resume to codex_relay_guard.py."""
+    wpath = pathlib.Path(args.worker_file)
+    rec = _read_json(wpath) or {"kind": "resume", "status": "starting"}
+    rec["worker_pid"] = os.getpid()
+    rec["boot_id"] = guard.get_boot_id()
+    _atomic_write_json(wpath, rec)
+
+    if args.delay > 0:
+        time.sleep(args.delay)
+
+    cmd = [sys.executable, "-B", args.guard_script]
+    if args.codex_home:
+        cmd.extend(["--codex-home", args.codex_home])
+    cmd.extend(["--max-concurrency", str(args.max_concurrency), "resume"])
+    if args.verified_only:
+        cmd.append("--verified-only")
+    if args.interrupted_only:
+        cmd.append("--interrupted-only")
+    if args.only_under_target:
+        cmd.append("--only-under-target")
+    if args.no_full_access:
+        cmd.append("--no-full-access")
+    cmd.extend([
+        "--max-resume-slots", str(args.max_resume_slots),
+        "--timeout", str(args.timeout),
+        "--jitter", "0",
+        "--prompt", args.prompt,
+    ])
+    if args.codex_bin:
+        cmd.extend(["--codex-bin", args.codex_bin])
+    cmd.append(args.thread_id)
+
+    rec["status"] = "running"
+    _atomic_write_json(wpath, rec)
+    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rec.update(
+        status="done" if proc.returncode == 0 else "failed",
+        exit_code=int(proc.returncode),
+        finished_at=time.time(),
+        finished_str=time.strftime("%Y-%m-%d %H:%M:%S"),
+    )
+    _atomic_write_json(wpath, rec)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="中转站 Codex CLI 统一新任务 & 回补调度器（零 pkill、共享熔断与并发上限）")
+    p.add_argument("--codex-home", default=None, help="持久化 CODEX_HOME 目录")
+    p.add_argument("--max-concurrency", type=int, default=20, help="总并发上限（新任务 + 回补共享，默认 20）")
+
+    sub = p.add_subparsers(dest="command", required=True)
+
+    pv = sub.add_parser("validate", help="预检任务清单 JSON（格式、目录存在性、去重与密钥防泄密检查）")
+    pv.add_argument("--tasks", required=True, help="任务清单 JSON 路径")
+    pv.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    pv.set_defaults(func=cmd_validate)
+
+    pp = sub.add_parser("pause", help="安全暂停新任务派发（绝不终止任何运行中的 codex 进程）")
+    pp.add_argument("--reason", default="", help="暂停原因")
+    pp.add_argument("--json", action="store_true", help="输出 JSON")
+    pp.set_defaults(func=cmd_pause)
+
+    pr = sub.add_parser("resume-dispatch", help="恢复新任务派发")
+    pr.add_argument("--reason", default="", help="恢复原因")
+    pr.add_argument("--json", action="store_true", help="输出 JSON")
+    pr.set_defaults(func=cmd_resume_dispatch)
+
+    ps = sub.add_parser("status", help="只读查看当前并发占槽、暂停状态、熔断器与任务进度")
+    ps.add_argument("--tasks", default=None, help="可选：同时统计该清单剩余待派发任务数")
+    ps.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    ps.set_defaults(func=cmd_status)
+
+    pt = sub.add_parser("tick", help="执行一轮安全调度（回补优先，剩余槽位派发新任务，适合每 8~10 分钟巡检）")
+    pt.add_argument("--tasks", default=None, help="新任务清单 JSON 路径（省略或开启 --rescue-only 则不派新任务）")
+    pt.add_argument("--rescue-only", action="store_true", help="纯抢救模式：只跑回补，新任务槽位恒为 0")
+    pt.add_argument("--hours", type=float, default=24.0, help="回补扫描回溯小时数（默认 24）")
+    pt.add_argument("--max-resume-slots", type=int, default=4, help="回补最大并行槽位（默认 4）")
+    pt.add_argument("--max-new-slots", type=int, default=0, help="新任务最大并行槽位（0=用完剩余槽位）")
+    pt.add_argument("--max-launch-per-tick", type=int, default=0, help="单轮最多新拉起多少路（0=按空槽全部错峰拉起）")
+    pt.add_argument("--verified-only", action="store_true", help="日常安全锁：仅派发已通过 record-review 核实的中断单")
+    pt.add_argument("--interrupted-only", action="store_true", help="仅回补无缺工具的中断会话")
+    pt.add_argument("--only-under-target", action="store_true", help="仅回补低于 15 轮的候选")
+    pt.add_argument("--min-user-turns", type=int, default=1)
+    pt.add_argument("--min-assistant-rounds", type=int, default=15)
+    pt.add_argument("--active-grace-sec", type=int, default=300)
+    pt.add_argument("--handoff-rounds", type=int, default=guard.DEFAULT_HANDOFF_ROUNDS)
+    pt.add_argument("--handoff-tokens", type=int, default=guard.DEFAULT_HANDOFF_TOKENS)
+    pt.add_argument("--skip-subagent", action="store_true")
+    pt.add_argument("--codex-bin", default=None, help="codex 可执行文件路径")
+    pt.add_argument("--timeout", type=int, default=1800, help="单任务总超时秒数（默认 1800s）")
+    pt.add_argument("--stagger-sec", type=float, default=2.5, help="同批多路启动间隔基数秒（默认 2.5s）")
+    pt.add_argument("--jitter", type=float, default=1.5, help="随机抖动秒数（默认 1.5s）")
+    pt.add_argument("--max-task-retries", type=int, default=2, help="单条新任务失败后最多自动重试次数（默认 2）")
+    pt.add_argument("--resume-prompt", default=DEFAULT_RESUME_PROMPT, help="回补续跑提示词")
+    pt.add_argument("--raw-prompt", action="store_true", help="不自动附加 25~35 轮软收口与安全合同尾部")
+    pt.add_argument("--no-full-access", action="store_true", help="不附加 --dangerously-bypass-approvals-and-sandbox")
+    pt.add_argument("--dry-run", action="store_true", help="只演练计算本轮派发队列，不真正启动任何进程")
+    pt.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    pt.set_defaults(func=cmd_tick)
+
+    # Internal detached workers (invoked by tick)
+    pnw = sub.add_parser("_run-new-worker", help=argparse.SUPPRESS)
+    pnw.add_argument("--worker-file", required=True)
+    pnw.add_argument("--prompt-file", required=True)
+    pnw.add_argument("--cwd", required=True)
+    pnw.add_argument("--codex-bin", required=True)
+    pnw.add_argument("--timeout", type=int, default=1800)
+    pnw.add_argument("--delay", type=float, default=0.0)
+    pnw.add_argument("--no-full-access", action="store_true")
+    pnw.set_defaults(func=cmd_run_new_worker)
+
+    prw = sub.add_parser("_run-resume-worker", help=argparse.SUPPRESS)
+    prw.add_argument("--worker-file", required=True)
+    prw.add_argument("--guard-script", required=True)
+    prw.add_argument("--thread-id", required=True)
+    prw.add_argument("--max-resume-slots", type=int, default=4)
+    prw.add_argument("--timeout", type=int, default=1800)
+    prw.add_argument("--delay", type=float, default=0.0)
+    prw.add_argument("--prompt", required=True)
+    prw.add_argument("--codex-bin", default=None)
+    prw.add_argument("--verified-only", action="store_true")
+    prw.add_argument("--interrupted-only", action="store_true")
+    prw.add_argument("--only-under-target", action="store_true")
+    prw.add_argument("--no-full-access", action="store_true")
+    prw.set_defaults(func=cmd_run_resume_worker)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.max_concurrency < 1:
+        parser.error("--max-concurrency 必须为正整数")
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

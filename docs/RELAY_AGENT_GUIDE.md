@@ -78,6 +78,33 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" doctor --wor
   python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" unrecoverable clear-retry-caps --json
   ```
 
+### 统一新任务与回补调度器（推荐给 Muse / 外部 Runner 唯一入口：`scripts/codex_task_runner.py`）
+
+严禁外部 Runner 再手写临时批处理脚本（如 `run200.py` / `dispatch100.py`）或使用 `pkill codex` 切换项目。所有新任务与回补统一通过 [scripts/codex_task_runner.py](../scripts/codex_task_runner.py) 调度：
+
+1. **按模板准备任务清单 `tasks.json`**（参考 [templates/tasks.example.json](../templates/tasks.example.json)，每条只放 1 个独立子模块 2~4 个文件），启动前先做只读预检（检查格式、目录存在性、重复 `(cwd, prompt)` 去重与密钥正则预检）：
+   ```bash
+   python3 -B scripts/codex_task_runner.py validate --tasks tasks.json --json
+   ```
+2. **日常高并发模式（总并发 22 = 最多 4 回补 + 其余新任务，挂 `--verified-only` 安全锁）**：
+   ```bash
+   python3 -B scripts/codex_task_runner.py --codex-home "${CODEX_HOME:?}" --max-concurrency 22 \
+     tick --tasks tasks.json --hours 24 --max-resume-slots 4 --verified-only --json
+   ```
+3. **紧急断流抢救模式（纯回补、新任务恒为 0，如误杀/虚拟机重启后降并发期间）**：
+   ```bash
+   python3 -B scripts/codex_task_runner.py --codex-home "${CODEX_HOME:?}" --max-concurrency 2 \
+     tick --rescue-only --hours 16 --interrupted-only --max-resume-slots 2 --json
+   ```
+4. **安全切换项目 / 暂停新派发（零 `pkill`，绝不触碰任何运行中的 `codex` 进程）**：
+   ```bash
+   python3 -B scripts/codex_task_runner.py --codex-home "${CODEX_HOME:?}" pause --reason "switch_project" --json
+   python3 -B scripts/codex_task_runner.py --codex-home "${CODEX_HOME:?}" status --tasks tasks.json --json
+   # 换好新 tasks.json 后再恢复派发
+   python3 -B scripts/codex_task_runner.py --codex-home "${CODEX_HOME:?}" resume-dispatch --json
+   ```
+- 脚本自动给每条新任务附加「25~35 轮软收口 + `HANDOFF.md` 交接 + 禁 `spawn_agent` + 禁密钥 + 禁 `pkill`」合同，子进程原始输出不回显日志，并直接联动 `codex_relay_guard.py` 的全局 429/403 熔断器与 `env_key` 预检。
+
 ### 每 8 分钟规划一次
 
 ```bash

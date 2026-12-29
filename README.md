@@ -137,8 +137,14 @@ python scripts/codex_relay_guard.py --max-concurrency 20 breaker --reset
 python scripts/codex_relay_guard.py unrecoverable list --json
 python scripts/codex_relay_guard.py unrecoverable clear-retry-caps --json
 
-# 6. 运行本地自动化自测（零外部网络、零额度消耗，含云端重启 PID 复用模拟）
-python -m unittest -v tests/test_codex_relay_guard.py
+# 6. 统一新任务 & 回补调度器（彻底替代临时拼脚本，零 pkill，共享总并发与 429/403 熔断）
+python scripts/codex_task_runner.py validate --tasks templates/tasks.example.json --json
+python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" --max-concurrency 22 tick --tasks tasks.json --max-resume-slots 4 --verified-only --json
+python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" pause --reason "switch_project"   # 只停新派发，绝不杀运行中的 codex
+python scripts/codex_task_runner.py --codex-home "$CODEX_HOME" status --tasks tasks.json --json
+
+# 7. 运行本地全量自动化自测（零外部网络、零额度消耗，含云端重启 PID 复用与统一调度器模拟）
+python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ---
@@ -151,12 +157,15 @@ python -m unittest -v tests/test_codex_relay_guard.py
 ├── docs/
 │   └── RELAY_AGENT_GUIDE.md               # 给外部 AI / Runner 的 20 并发规则、熔断与回补手册
 ├── scripts/
-│   └── codex_relay_guard.py               # 零依赖巡检/精准计数/原子锁/429&403熔断/防新开守护脚本
+│   ├── codex_relay_guard.py               # 零依赖巡检/精准计数/原子锁/429&403熔断/防新开守护脚本
+│   └── codex_task_runner.py               # 统一新任务 + 回补调度器（共享熔断/去重/防泄密/零 pkill/25-35轮软收口）
 ├── tests/
-│   └── test_codex_relay_guard.py          # 自动化单元测试（含 20 路抢锁与多进程互锁）
+│   ├── test_codex_relay_guard.py          # 守护脚本 38 项自动化单元测试
+│   └── test_codex_task_runner.py          # 统一调度器 5 项自动化单元测试
 ├── templates/
 │   ├── codex-config.example.toml          # 脱敏版 Codex 中转站配置模板（含 WebSocket 与 approvals_reviewer）
-│   └── AGENTS.pirten.md                   # Pirten 官方 6 条守则 + 78~80 轮 HANDOFF.md 交接模板
+│   ├── AGENTS.pirten.md                   # Pirten 官方守则 + 25~35 轮软收口 + 78~80 轮 HANDOFF.md + 禁 pkill
+│   └── tasks.example.json                 # 新任务清单模板（每项 1 个独立子模块 2~4 文件）
 ├── rules/
 │   └── codex-relay-hygiene.md             # Antigravity 全局规则（always_on）
 ├── patches/

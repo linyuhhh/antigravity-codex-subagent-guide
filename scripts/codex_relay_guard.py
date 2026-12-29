@@ -409,13 +409,14 @@ def get_pid_cmdline(pid: int) -> str | None:
                 ],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=4,
             )
             out = (res.stdout or "").strip()
             if out:
                 return out
             # 兜底 tasklist（防 CIM 权限限制看不到命令行但进程仍活着）
-            tl = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, timeout=4)
+            tl = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, errors="replace", timeout=4)
             return "" if str(pid) in (tl.stdout or "") else None
 
         # Linux / 容器优先读 /proc/<pid>/cmdline（毫秒级零子进程）
@@ -444,7 +445,7 @@ def get_active_codex_processes() -> list[dict[str, Any]]:
                 "Where-Object { $_.Name -match '^codex(\\.exe)?$' -or ($_.CommandLine -and $_.CommandLine -match 'codex(\\.exe)?\\s+exec') } | "
                 "Select-Object ProcessId, Name, CommandLine | ConvertTo-Json -Compress"
             )
-            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=8)
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, errors="replace", timeout=8)
             raw = (res.stdout or "").strip()
             if raw:
                 parsed = json.loads(raw)
@@ -453,7 +454,7 @@ def get_active_codex_processes() -> list[dict[str, Any]]:
                     if not isinstance(item, dict):
                         continue
                     cmd = str(item.get("CommandLine") or "")
-                    if "codex_relay_guard.py" in cmd:
+                    if "codex_relay_guard.py" in cmd or "codex_task_runner.py" in cmd:
                         continue
                     if "app-server" in cmd and "exec" not in cmd:
                         continue
@@ -469,7 +470,7 @@ def get_active_codex_processes() -> list[dict[str, Any]]:
                 if len(parts) < 3:
                     continue
                 pid_s, ppid_s, cmd = parts
-                if "codex_relay_guard.py" in cmd:
+                if "codex_relay_guard.py" in cmd or "codex_task_runner.py" in cmd:
                     continue
                 if re.search(r"(^|[/\\])codex(\s|$)", cmd) and ("app-server" not in cmd or "exec" in cmd):
                     raw_matches.append({"pid": int(pid_s), "ppid": int(ppid_s), "name": "codex", "cmdline": cmd})

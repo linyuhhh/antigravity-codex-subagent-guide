@@ -122,6 +122,10 @@ RE_UNRECOVERABLE_HISTORY = re.compile(
     r"(?:no tool output found for function call|missing tool[_ ]?output|unmatched tool call|tool_call_id.*not found|工具执行结果缺失|不支持上下文压缩|context_length_exceeded)",
     re.IGNORECASE,
 )
+RE_SUBAGENT_PARENT_REQUIRED = re.compile(
+    r"(?:sub-?agent.*(?:not loaded|cannot.*resume|parent)|multi-?agent.*sub-?agent|resume.*parent.*(?:session|thread)|子代理.*父会话|先恢复父会话)",
+    re.IGNORECASE,
+)
 RE_CAPPED_100 = re.compile(r"(?:已达\s*100\s*次上限|100\s*次上限|max_requests_per_session)", re.IGNORECASE)
 RE_RELAY_SECRET_ERROR = re.compile(
     r"(?:疑似真实密钥|疑似密钥|登录凭据|接口认证头|敏感违规|私钥/凭据)",
@@ -497,10 +501,12 @@ def _infer_unrecoverable_kind(info: dict[str, Any] | None) -> str:
     if not isinstance(info, dict):
         return ""
     kind = str(info.get("kind") or "").strip().lower()
-    if kind in ("retry_cap", "missing_tool_history", "capped_100", "relay_secret", "context_wall", "other"):
+    if kind in ("retry_cap", "missing_tool_history", "capped_100", "relay_secret", "context_wall", "subagent_parent_required", "other"):
         return kind
     reason = str(info.get("reason") or "")
     low = reason.lower()
+    if "父会话" in reason or "sub-agent" in low or "subagent" in low:
+        return "subagent_parent_required"
     if "无进展" in reason or "retry" in low:
         return "retry_cap"
     if "密钥" in reason or "认证头" in reason or "违规" in reason or "secret" in low:
@@ -810,6 +816,35 @@ def classify_tail_error(message: str) -> str:
     ):
         return "stream"
     return "other"
+
+
+def _classify_cli_failure(text: str) -> str:
+    """Return a fixed, secret-free error label for non-zero Codex CLI exits."""
+    if not text:
+        return "unknown"
+    if RE_403_401.search(text):
+        return "auth_403_401"
+    if RE_429.search(text):
+        return "rate_limit_429"
+    if RE_MISSING_ENV.search(text):
+        return "missing_env"
+    if RE_RELAY_SECRET_ERROR.search(text):
+        return "relay_secret"
+    if RE_CAPPED_100.search(text):
+        return "capped_100"
+    if RE_SUBAGENT_PARENT_REQUIRED.search(text):
+        return "subagent_parent_required"
+    if RE_UNRECOVERABLE_HISTORY.search(text):
+        return "unrecoverable_history"
+    if re.search(r"no session found|thread not found|rollout not found|session.*not found", text, re.I):
+        return "session_not_found"
+    if re.search(r"unknown field|invalid config|failed to parse config|config\.toml", text, re.I):
+        return "config_error"
+    if re.search(r"no such file or directory|cannot find the path|failed to change directory", text, re.I):
+        return "cwd_missing"
+    if classify_tail_error(text) in ("stream", "timeout"):
+        return "stream_or_timeout"
+    return "unknown"
 
 
 def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, bool]:
@@ -2816,7 +2851,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
         combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
         # Relay output may contain credentials and task data. Never mirror it to cron logs.
         if proc.returncode:
-            print(f"Codex 子进程退出码 {proc.returncode}，原始输出已隐藏。", file=sys.stderr)
+            cli_err_kind = _classify_cli_failure(combined)
+            print(f"Codex 子进程退出码 {proc.returncode}（脱敏分类={cli_err_kind}），原始输出已隐藏。", file=sys.stderr)
 
         if proc.returncode != 0:
             if RE_403_401.search(combined):
@@ -2847,6 +2883,18 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 mark_unrecoverable(args.codex_home, before["thread_id"], "已达中转站 100 次累计调用上限，永久封存跳过", kind="capped_100")
                 print(f"\n[CAPPED_100] thread={before['thread_id']} 已达中转站 100 次累计调用上限，已永久封存跳过。", file=sys.stderr)
                 return 0 if before["assistant_rounds"] >= effective_min_rounds(args.min_assistant_rounds) else 3
+            if RE_SUBAGENT_PARENT_REQUIRED.search(combined):
+                mark_unrecoverable(
+                    args.codex_home,
+                    before["thread_id"],
+                    "Codex multi-agent v2 子代理线程不可直接 resume（需先恢复父会话）",
+                    kind="subagent_parent_required",
+                )
+                print(
+                    f"\n[UNRECOVERABLE] thread={before['thread_id']} 为 multi-agent v2 子代理线程，Codex CLI 不支持直接 resume，已标记跳过。",
+                    file=sys.stderr,
+                )
+                return 3
             if RE_UNRECOVERABLE_HISTORY.search(combined):
                 mark_unrecoverable(args.codex_home, before["thread_id"], "中转站拒收不闭合工具调用历史", kind="missing_tool_history")
                 print(f"\n[UNRECOVERABLE] thread={before['thread_id']} 工具历史断裂不可续跑，已加入黑名单跳过。", file=sys.stderr)

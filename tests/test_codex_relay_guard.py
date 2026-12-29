@@ -1603,6 +1603,39 @@ print("slow ok")
         # 同一快照二次调用必须拒绝
         self.assertEqual(run_cli(self.home, "record-review", tid, "--verdict", "interrupted", "--unfinished").returncode, 10)
 
+    def test_resume_subagent_parent_required_and_scrubbed_cli_error_label(self) -> None:
+        """实测回归：Codex 0.177.4 对 multi-agent v2 子代理拒绝直接 resume 时，应输出脱敏分类并记为 subagent_parent_required，绝不泄露原始 stderr。"""
+        tid = "9f100000-0000-4000-8000-111111111111"
+        path = self.sessions / f"rollout-{tid}.jsonl"
+        rows = make_0180_session(tid, str(self.workdir), 1, 10, unclosed=True)
+        rows.append({"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}})
+        write_jsonl(path, rows)
+
+        fake_bin = self.workdir / ("mock_subagent.cmd" if os.name == "nt" else "mock_subagent.sh")
+        if os.name == "nt":
+            fake_bin.write_text(
+                "@echo off\r\necho ERROR: multi-agent v2 sub-agent not loaded; resume parent session first secret-marker-xyz 1>&2\r\nexit /b 1\r\n",
+                encoding="utf-8",
+            )
+        else:
+            fake_bin.write_text(
+                "#!/bin/sh\necho 'ERROR: multi-agent v2 sub-agent not loaded; resume parent session first secret-marker-xyz' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+
+        res = run_cli(self.home, "resume", tid, "--codex-bin", str(fake_bin), "--jitter", "0", "--prompt", "continue")
+        self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+        self.assertIn("subagent_parent_required", res.stderr)
+        self.assertNotIn("secret-marker-xyz", res.stdout + res.stderr)
+
+        chk = json.loads(run_cli(self.home, "check", tid, "--json").stdout)
+        self.assertEqual((chk["status"], chk["unrecoverable_kind"]), ("UNRECOVERABLE", "subagent_parent_required"))
+
+        # clear-retry-caps 绝不误清 subagent_parent_required
+        clr = json.loads(run_cli(self.home, "unrecoverable", "clear-retry-caps", "--json").stdout)
+        self.assertEqual(clr, {"cleared_count": 0, "remaining_count": 1})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

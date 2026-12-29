@@ -2697,16 +2697,34 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         effective_cap = min(effective_cap, args.reboot_warmup_concurrency)
 
     floor = effective_min_rounds(args.min_assistant_rounds)
+    now_ts = time.time()
+
+    def _deadline_sort_key(r: dict[str, Any]) -> tuple[int, int, int]:
+        """Earliest-Deadline-First for Pirten's 30-minute settlement window:
+        - Tier 0 (10~29 min old, approaching 30-min cliff): oldest first (earliest deadline first)
+        - Tier 1 (<10 min old, still plenty of cushion): newest first
+        - Tier 2 (>=29 min old, already past 30-min cliff): newest first
+        """
+        mt = float(r.get("mtime") or 0.0)
+        age = max(0.0, now_ts - mt)
+        bucket = int(mt // 60)
+        rounds = int(r.get("assistant_rounds") or 0)
+        round_tie = -rounds if rounds < floor else rounds
+        if 600.0 <= age < 1740.0:
+            return (0, bucket, round_tie)
+        if age < 600.0:
+            return (1, -bucket, round_tie)
+        return (2, -bucket, round_tie)
+
     need_resume = sorted(
         [r for r in records if r["status"] == "NEED_RESUME"],
-        key=lambda r: (-r["assistant_rounds"], -float(r.get("mtime") or 0.0)),
+        key=lambda r: _deadline_sort_key(r),
     )
     interrupted_clean = sorted(
         [r for r in records if r["status"] == "INTERRUPTED_RESUMABLE" and r["missing_tool_count"] == 0],
         key=lambda r: (
             r["assistant_rounds"] >= floor,
-            -int(float(r.get("mtime") or 0.0) // 60),
-            -r["assistant_rounds"] if r["assistant_rounds"] < floor else r["assistant_rounds"],
+            *_deadline_sort_key(r),
         ),
     )
     interrupted_missing = sorted(
@@ -2714,8 +2732,7 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
         key=lambda r: (
             r["assistant_rounds"] >= floor,
             r["missing_tool_count"],
-            -int(float(r.get("mtime") or 0.0) // 60),
-            -r["assistant_rounds"] if r["assistant_rounds"] < floor else r["assistant_rounds"],
+            *_deadline_sort_key(r),
         ),
     )
     interrupted = interrupted_clean + interrupted_missing

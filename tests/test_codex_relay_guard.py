@@ -1654,6 +1654,26 @@ print("slow ok")
         chk_above = json.loads(run_cli(self.home, "check", tid_above_18, "--json").stdout)
         self.assertEqual((chk_above["status"], chk_above["tail_kind"]), ("REVIEW_REQUIRED", "open_after_message"))
 
+    def test_edf_30min_deadline_prioritizes_expiring_interruption_before_fresher_ones(self) -> None:
+        """实测回归：临近站方 30 分钟自动结算线(10~29 分钟前)的中断单必须早截止优先(EDF)，优先于刚断不久(<10 分钟)与已超 30 分钟的单子。"""
+        tid_expiring = "9f300001-0000-4000-8000-111111111111"   # 26 min ago -> 4 min left!
+        tid_mid = "9f300002-0000-4000-8000-111111111111"        # 16 min ago -> 14 min left
+        tid_fresh = "9f300003-0000-4000-8000-111111111111"      # 5 min ago -> 25 min left
+        tid_expired = "9f300004-0000-4000-8000-111111111111"    # 38 min ago -> past 30 min cliff
+        for tid, age_sec, rounds in (
+            (tid_expiring, 26 * 60, 10),
+            (tid_mid, 16 * 60, 8),
+            (tid_fresh, 5 * 60, 6),
+            (tid_expired, 38 * 60, 5),
+        ):
+            rows = make_0180_session(tid, str(self.workdir), 2, rounds, unclosed=True)
+            rows.append({"type": "event_msg", "payload": {"type": "agent_message", "message": "partial"}})
+            write_jsonl(self.sessions / f"rollout-{tid}.jsonl", rows, age_sec=age_sec)
+
+        plan = json.loads(run_cli(self.home, "--max-concurrency", "4", "plan", "--hours", "4", "--json").stdout)
+        order = [item["thread_id"] for item in plan["dispatch_resume_queue"]]
+        self.assertEqual(order, [tid_expiring, tid_mid, tid_fresh, tid_expired])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

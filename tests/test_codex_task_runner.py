@@ -1051,6 +1051,92 @@ class TestCodexTaskRunner(unittest.TestCase):
             self.assertEqual(c["args"][c["args"].index("-m") + 1], "gpt-6.3-astra")
             self.assertIn('model_reasoning_effort="ultra"', c["args"])
 
+    def test_zero_progress_exit0_short_reply_breaks_watch_loop_and_enforces_cooldown(self) -> None:
+        """实测回归（防 Muse 60 秒空转死循环把用户轮数刷到 6 轮）：
+        1) 正常收尾短会话(4 轮 NEED_RESUME)回补后若模型 exit=0 只回纯文字(0 工具调用、轮数仍=4)，
+           必须第 1 次立刻熔断拉入 UNRECOVERABLE(retry_cap)，下一次 tick/watch 绝不再重派；
+        2) 中途断流会话(6 轮 INTERRUPTED)回补后若仅微增 1 轮仍未达标，下一次 tick 必须命中 resume_cooldown(180s) 不得每分钟狂刷，
+           且累计回补到上限后自动熔断。
+        """
+        tid_short_stubborn = "ffff0001-0000-4000-8000-888888888888"
+        tid_intr_creep = "ffff0002-0000-4000-8000-888888888888"
+
+        # 构造 4 轮正常收尾短会话
+        rows_short = [
+            {"type": "session_meta", "payload": {"id": tid_short_stubborn, "cwd": str(self.proj), "source": "exec"}},
+            {"type": "turn_context", "payload": {"turn": 0}},
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+        ]
+        for i in range(4):
+            rows_short.append({"type": "token_usage_record", "payload": {"total_tokens": (i + 1) * 100}})
+            rows_short.append({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": f"s_{i}"}})
+            rows_short.append({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": f"s_{i}"}})
+        rows_short.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "all done"}})
+        rows_short.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "all done"}})
+        write_jsonl(self.sessions / f"rollout-{tid_short_stubborn}.jsonl", rows_short, age_sec=120)
+
+        # 构造 6 轮断流中断会话
+        write_jsonl(self.sessions / f"rollout-{tid_intr_creep}.jsonl", make_interrupted_session(tid_intr_creep, str(self.proj), 6), age_sec=120)
+
+        # Mock codex：
+        # - 对 tid_short_stubborn：exit=0 但仅写一条纯文字回复（不调工具 -> 有效工具轮仍为 4，用户轮变 2）
+        # - 对 tid_intr_creep：exit=0 且仅增 1 轮工具调用（6 -> 7，仍未满 15，但未闭合/未达标）
+        py = self.root / "mock_codex_short_reply.py"
+        py.write_text(
+            "import json, pathlib, sys\n"
+            f"sdir = pathlib.Path({str(self.sessions)!r})\n"
+            f"t_short = {tid_short_stubborn!r}\n"
+            f"t_intr = {tid_intr_creep!r}\n"
+            "args = sys.argv[1:]\n"
+            "tid = args[args.index('resume') + 1]\n"
+            "p = sdir / f'rollout-{tid}.jsonl'\n"
+            "with p.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'type': 'turn_context', 'payload': {'turn': 9}}) + '\\n')\n"
+            "    fh.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'task_started'}}) + '\\n')\n"
+            "    fh.write(json.dumps({'type': 'token_usage_record', 'payload': {'total_tokens': 5000}}) + '\\n')\n"
+            "    if tid == t_intr:\n"
+            "        fh.write(json.dumps({'type': 'response_item', 'payload': {'type': 'custom_tool_call', 'call_id': 'creep_1'}}) + '\\n')\n"
+            "        fh.write(json.dumps({'type': 'response_item', 'payload': {'type': 'custom_tool_call_output', 'call_id': 'creep_1'}}) + '\\n')\n"
+            "    fh.write(json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': 'nothing left'}}) + '\\n')\n"
+            "    fh.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': 'nothing left'}}) + '\\n')\n"
+            "print('short reply ok')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            mock_bin = self.root / "mock_codex_short_reply.cmd"
+            mock_bin.write_text(f'@echo off\r\n"{sys.executable}" -B "{py}" %*\r\n', encoding="utf-8")
+        else:
+            mock_bin = self.root / "mock_codex_short_reply.sh"
+            mock_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{py}" "$@"\n', encoding="utf-8")
+            mock_bin.chmod(0o755)
+
+        # Tick 1：派发两条回补（tid_intr_creep 与 tid_short_stubborn）
+        r1 = run_runner(
+            self.home, "--max-concurrency", "4", "tick",
+            "--rescue-only", "--hours", "24", "--max-resume-slots", "4",
+            "--stagger-sec", "0", "--jitter", "0", "--codex-bin", str(mock_bin), "--json",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertEqual(len(json.loads(r1.stdout)["dispatched_resumes"]), 2)
+        workers = self._wait_workers_done(2, timeout=20.0)
+        by_tid = {w["thread_id"]: w for w in workers}
+        # tid_short_stubborn 零进展 exit=0 -> 立刻 exit=3 (unrecoverable/retry_cap)
+        self.assertEqual(by_tid[tid_short_stubborn]["exit_code"], 3)
+        self.assertEqual(by_tid[tid_short_stubborn]["error_kind"], "unrecoverable")
+        self.assertIn(tid_short_stubborn, guard.load_unrecoverable(str(self.home)))
+        # tid_intr_creep 虽有微增(+1轮)，但写下了 last_attempt_at，立即进入 180s 冷却退避
+        self.assertEqual(by_tid[tid_intr_creep]["exit_code"], 2)
+
+        # Tick 2（模拟 60 秒后下一次 watch 巡检）：两条均不得被重复派发！
+        r2 = run_runner(
+            self.home, "--max-concurrency", "4", "tick",
+            "--rescue-only", "--hours", "24", "--max-resume-slots", "4",
+            "--dry-run", "--json",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(json.loads(r2.stdout)["dispatched_resumes"], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

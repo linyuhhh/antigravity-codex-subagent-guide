@@ -996,37 +996,87 @@ def retry_counts_path(codex_home: str | None) -> pathlib.Path:
     return resolve_guard_dir(codex_home) / "retry_counts.json"
 
 
-def bump_thread_retry(codex_home: str | None, thread_id: str) -> int:
+def _normalize_retry_entry(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return {
+            "no_progress": int(raw.get("no_progress") or 0),
+            "total_attempts": int(raw.get("total_attempts") or 0),
+            "short_attempts": int(raw.get("short_attempts") or 0),
+            "last_attempt_at": float(raw.get("last_attempt_at") or 0.0),
+        }
+    cnt = int(raw or 0)
+    return {
+        "no_progress": cnt,
+        "total_attempts": cnt,
+        "short_attempts": 0,
+        "last_attempt_at": 0.0,
+    }
+
+
+def load_thread_retry_map(codex_home: str | None) -> dict[str, dict[str, Any]]:
     rp = retry_counts_path(codex_home)
-    data: dict[str, Any] = {}
-    if rp.exists():
-        try:
-            loaded = json.loads(rp.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except Exception:
-            pass
-    cnt = int(data.get(thread_id) or 0) + 1
-    data[thread_id] = cnt
-    tmp = rp.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(rp)
-    return cnt
+    if not rp.exists():
+        return {}
+    try:
+        loaded = json.loads(rp.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            return {str(k).lower(): _normalize_retry_entry(v) for k, v in loaded.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_thread_retry_map(codex_home: str | None, data: dict[str, Any]) -> None:
+    rp = retry_counts_path(codex_home)
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=rp.parent, prefix="retry_counts_", suffix=".tmp")
+    tmp = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        for attempt in range(10):
+            try:
+                os.replace(tmp, rp)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def record_thread_resume_attempt(
+    codex_home: str | None,
+    thread_id: str,
+    *,
+    progressed: bool,
+    was_closed_short: bool = False,
+) -> dict[str, Any]:
+    tid = thread_id.strip().lower()
+    data = load_thread_retry_map(codex_home)
+    entry = _normalize_retry_entry(data.get(tid))
+    entry["total_attempts"] = int(entry["total_attempts"]) + 1
+    entry["no_progress"] = 0 if progressed else (int(entry["no_progress"]) + 1)
+    if was_closed_short:
+        entry["short_attempts"] = int(entry["short_attempts"]) + 1
+    entry["last_attempt_at"] = time.time()
+    data[tid] = entry
+    _save_thread_retry_map(codex_home, data)
+    return entry
+
+
+def bump_thread_retry(codex_home: str | None, thread_id: str) -> int:
+    entry = record_thread_resume_attempt(codex_home, thread_id, progressed=False, was_closed_short=False)
+    return int(entry["no_progress"])
 
 
 def clear_thread_retry(codex_home: str | None, thread_id: str) -> None:
-    rp = retry_counts_path(codex_home)
-    if not rp.exists():
-        return
-    try:
-        data = json.loads(rp.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and thread_id in data:
-            data.pop(thread_id, None)
-            tmp = rp.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(rp)
-    except Exception:
-        pass
+    tid = thread_id.strip().lower()
+    data = load_thread_retry_map(codex_home)
+    if tid in data:
+        data.pop(tid, None)
+        _save_thread_retry_map(codex_home, data)
 
 
 def scan_cache_path(codex_home: str | None) -> pathlib.Path:
@@ -3146,7 +3196,11 @@ def cmd_record_review(args: argparse.Namespace) -> int:
     return 0
 
 
-def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
+def resume_hold_reason(
+    record: dict[str, Any],
+    args: argparse.Namespace,
+    retry_state: dict[str, Any] | None = None,
+) -> str:
     """Apply the same queue filters at planning time and immediately before resume."""
     if record.get("review_hold"):
         return record["review_hold"]
@@ -3162,6 +3216,11 @@ def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
         return "not_resumable"
     if record.get("handoff_recommended"):
         return "handoff_recommended"
+    cooldown_sec = float(getattr(args, "resume_cooldown_sec", 0.0) or 0.0)
+    if cooldown_sec > 0.0 and retry_state:
+        last_at = float(retry_state.get("last_attempt_at") or 0.0)
+        if last_at > 0.0 and (time.time() - last_at) < cooldown_sec:
+            return "resume_cooldown"
     rounds = record["assistant_rounds"]
     floor = int(
         record.get("effective_min_assistant_rounds")
@@ -3339,9 +3398,11 @@ def _build_plan_payload(args: argparse.Namespace, after_reboot: bool = False, pu
     conflict_counts: dict[str, int] = {}
     tail_report = []
     review_only = [r for r in records if r["status"] == "REVIEW_REQUIRED"]
+    retry_map = load_thread_retry_map(args.codex_home)
     eligible_count = 0
     for r in candidates + review_only:
-        reason = resume_hold_reason(r, args)
+        r_tid = str(r.get("thread_id") or "").lower()
+        reason = resume_hold_reason(r, args, retry_state=retry_map.get(r_tid))
         if not reason:
             eligible_count += 1
             if args.audit_only:
@@ -3886,7 +3947,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
         return 3
 
     if before["status"] != "OK":
-        reason = resume_hold_reason(before, args)
+        retry_map = load_thread_retry_map(args.codex_home)
+        reason = resume_hold_reason(before, args, retry_state=retry_map.get(before["thread_id"].lower()))
         if reason:
             print(f"SKIP [REVIEW]: {reason}，本次未启动 Codex，请复核原会话。", file=sys.stderr)
             return 10
@@ -4139,26 +4201,63 @@ def cmd_resume(args: argparse.Namespace) -> int:
         f"用户={after['user_turns']}轮 助手={after['assistant_rounds']}轮 "
         f"运行中={after['running']} 中断={after['interrupted']} 缺工具={after['missing_tool_count']}"
     )
-    # 严禁粉饰失败：只要 codex 进程非零退出，绝不返回 0 (OK)；若连续多次无进展失败则自动拉黑防通宵死循环
-    if after["status"] == "OK" or after["assistant_rounds"] > before["assistant_rounds"]:
+    # 严禁粉饰失败与防空转死循环：
+    # 1) 达到 OK 时清理重试计数；
+    # 2) 未达到 OK 时（无论 codex exit=0 纯文字短回复还是非零报错），均记录本次回补尝试与时间戳：
+    #    - 正常收尾短会话(NEED_RESUME)若 exit=0 且有效工具轮零增长，或累计短单补跑达到上限(默认 2)，立即熔断防空转刷用户轮数；
+    #    - 任意会话连续无进展达到 max_retries_per_thread（默认 2）或累计非 OK 回补达到 max_total_resumes_per_thread（默认 3），
+    #      一律自动标为 UNRECOVERABLE(retry_cap)，杜绝 watch 每分钟反复空重派同一会话。
+    if after["status"] == "OK":
         clear_thread_retry(args.codex_home, before["thread_id"])
-    if proc.returncode != 0:
-        if after["assistant_rounds"] <= before["assistant_rounds"] and args.max_retries_per_thread > 0:
-            fails = bump_thread_retry(args.codex_home, before["thread_id"])
-            if fails >= args.max_retries_per_thread:
-                mark_unrecoverable(
-                    args.codex_home,
-                    before["thread_id"],
-                    f"连续 {fails} 次回补无进展失败(exit={proc.returncode})，自动熔断跳过防死循环",
-                    kind="retry_cap",
-                )
-                print(
-                    f"\n[UNRECOVERABLE] thread={before['thread_id']} 连续 {fails} 次回补无进展，已自动拉黑跳过。",
-                    file=sys.stderr,
-                )
-                return 3
-        return 2
-    return 0 if after["status"] == "OK" else 2
+        return 0 if proc.returncode == 0 else 2
+
+    progressed = after["assistant_rounds"] > before["assistant_rounds"]
+    was_closed_short = before["status"] == "NEED_RESUME"
+    st = record_thread_resume_attempt(
+        args.codex_home,
+        before["thread_id"],
+        progressed=progressed,
+        was_closed_short=was_closed_short,
+    )
+    max_no_prog = int(getattr(args, "max_retries_per_thread", 2) or 0)
+    max_total = int(getattr(args, "max_total_resumes_per_thread", 3) or 0)
+    max_short_total = min(max_total, 2) if max_total > 0 else 2
+
+    trip_reason = ""
+    if was_closed_short and proc.returncode == 0 and not progressed:
+        trip_reason = (
+            f"已闭合短会话回补正常退出但有效工具轮零增长"
+            f"({before['assistant_rounds']}->{after['assistant_rounds']})，自动熔断跳过防空转"
+        )
+    elif max_no_prog > 0 and not progressed and st["no_progress"] >= max_no_prog:
+        trip_reason = (
+            f"连续 {st['no_progress']} 次回补无进展(exit={proc.returncode}, "
+            f"rounds={before['assistant_rounds']}->{after['assistant_rounds']})，自动熔断跳过防死循环"
+        )
+    elif was_closed_short and st["short_attempts"] >= max_short_total:
+        trip_reason = (
+            f"已闭合短会话累计回补 {st['short_attempts']} 次仍未达标"
+            f"(rounds={after['assistant_rounds']})，自动熔断跳过防刷用户轮数"
+        )
+    elif max_total > 0 and st["total_attempts"] >= max_total:
+        trip_reason = (
+            f"同一会话累计回补 {st['total_attempts']} 次仍未达标"
+            f"(rounds={after['assistant_rounds']})，自动熔断跳过防死循环"
+        )
+
+    if trip_reason:
+        mark_unrecoverable(
+            args.codex_home,
+            before["thread_id"],
+            trip_reason,
+            kind="retry_cap",
+        )
+        print(
+            f"\n[UNRECOVERABLE] thread={before['thread_id']} {trip_reason}",
+            file=sys.stderr,
+        )
+        return 3
+    return 2
 
 
 def add_resume_filters(parser: argparse.ArgumentParser, *, planning: bool) -> None:
@@ -4170,6 +4269,8 @@ def add_resume_filters(parser: argparse.ArgumentParser, *, planning: bool) -> No
                         help="只恢复检测到中断的任务；缺工具结果、末轮限流转复核")
     parser.add_argument("--allow-fresh-short-min", type=float, default=0.0,
                         help="在 --interrupted-only 下，允许额外救回最近 N 分钟内刚正常收尾且严格不足 15 轮的新鲜短会话（0=关闭，绝不降级缺工具/429保护或挖旧单）")
+    parser.add_argument("--resume-cooldown-sec", type=float, default=0.0,
+                        help="同一会话回补未达标后的最小冷却秒数（0=不冷却；watch 调度默认 180s 防每分钟空重试）")
     if planning:
         parser.add_argument("--audit-only", action="store_true",
                             help="只报告，不分配回补槽位，dispatch_resume_queue 恒为空")
@@ -4269,7 +4370,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--timeout", type=int, default=1800, help="单次执行总超时秒数（默认 1800s）")
     pr.add_argument("--jitter", type=float, default=2.5, help="启动前随机错峰抖动上限秒数（默认 2.5s）")
     pr.add_argument("--after-reboot", action="store_true", help="云端刚重启时使用，忽略旧机 90s 假热写入保护")
-    pr.add_argument("--max-retries-per-thread", type=int, default=2, help="同一会话连续无进展失败多少次后自动拉黑 UNRECOVERABLE（默认 2，防通宵巡检死循环）")
+    pr.add_argument("--max-retries-per-thread", type=int, default=2, help="同一会话连续无进展回补多少次后自动拉黑 UNRECOVERABLE（默认 2，含 exit=0 纯文字空回复）")
+    pr.add_argument("--max-total-resumes-per-thread", type=int, default=3, help="同一会话累计未达标回补总次数上限（默认 3；已闭合短单最多 2 次，零进展 1 次即停）")
     pr.add_argument("--force", action="store_true", help="强制续跑已达标(OK)会话（默认拦截防重复回补已合格会话）")
     pr.add_argument("--no-full-access", action="store_true", help="不附加 --dangerously-bypass-approvals-and-sandbox")
     pr.set_defaults(func=cmd_resume)

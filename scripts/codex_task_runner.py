@@ -41,6 +41,8 @@ DEFAULT_MIN_ASSISTANT_ROUNDS = 15
 DEFAULT_MAX_TARGET_ROUNDS = 28
 DEFAULT_MIN_SESSION_TURNS = 2
 DEFAULT_SHORT_RESCUE_WINDOW_MIN = 25.0
+DEFAULT_RESUME_COOLDOWN_SEC = 180.0
+DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD = 3
 VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 _RE_VALID_MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
 _RE_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
@@ -937,6 +939,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 only_under_target=args.only_under_target,
                 interrupted_only=only_interrupted,
                 allow_fresh_short_min=allow_fresh_short_min,
+                resume_cooldown_sec=float(getattr(args, "resume_cooldown_sec", DEFAULT_RESUME_COOLDOWN_SEC) or 0.0),
                 audit_only=False,
                 audit_summary=False,
                 max_resume_slots=args.max_resume_slots,
@@ -1096,6 +1099,8 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 else args.resume_prompt
             )
             if not args.dry_run:
+                prev_r = _read_json(wpath) or {}
+                r_attempts = int(prev_r.get("attempts") or 0) + 1
                 _atomic_write_json(wpath, {
                     "kind": "resume",
                     "id": guard._short_thread(tid),
@@ -1106,7 +1111,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "codex_pid": 0,
                     "started_at": time.time(),
                     "started_str": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "attempts": 1,
+                    "attempts": r_attempts,
                 })
                 wcmd = [sys.executable, "-B", runner_script, "--codex-home", eff_home, "--no-account-isolation"]
                 wcmd.extend([
@@ -1122,6 +1127,8 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "--delay", str(delay),
                     "--prompt", resume_prompt_for_item,
                     "--allow-fresh-short-min", str(allow_fresh_short_min),
+                    "--resume-cooldown-sec", str(float(getattr(args, "resume_cooldown_sec", DEFAULT_RESUME_COOLDOWN_SEC) or 0.0)),
+                    "--max-total-resumes-per-thread", str(int(getattr(args, "max_total_resumes_per_thread", DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD) or 3)),
                 ])
                 if codex_bin:
                     wcmd.extend(["--codex-bin", codex_bin])
@@ -1517,12 +1524,16 @@ def cmd_run_resume_worker(args: argparse.Namespace) -> int:
     fresh_short = float(getattr(args, "allow_fresh_short_min", 0.0) or 0.0)
     if fresh_short > 0.0:
         cmd.extend(["--allow-fresh-short-min", str(fresh_short)])
+    rcool = float(getattr(args, "resume_cooldown_sec", 0.0) or 0.0)
+    if rcool > 0.0:
+        cmd.extend(["--resume-cooldown-sec", str(rcool)])
     if args.only_under_target:
         cmd.append("--only-under-target")
     if args.no_full_access:
         cmd.append("--no-full-access")
     cmd.extend([
         "--max-resume-slots", str(args.max_resume_slots),
+        "--max-total-resumes-per-thread", str(int(getattr(args, "max_total_resumes_per_thread", DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD) or 3)),
         "--timeout", str(args.timeout),
         "--jitter", "0",
         "--prompt", args.prompt,
@@ -1753,6 +1764,8 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--verified-only", action="store_true", help="日常安全锁：仅派发已通过 record-review 核实的中断单")
         parser.add_argument("--interrupted-only", action="store_true", help="严格仅回补中途断流会话（关闭新鲜短会话自动救回）")
         parser.add_argument("--short-rescue-window-min", type=float, default=DEFAULT_SHORT_RESCUE_WINDOW_MIN, help="自动救回刚正常收尾且严格 < 15 轮的新鲜短会话窗口分钟数（默认 25 分钟，0=关闭；绝不碰 >=15 轮或已过结算线老短单，也不降级缺工具/429 保护）")
+        parser.add_argument("--resume-cooldown-sec", type=float, default=DEFAULT_RESUME_COOLDOWN_SEC, help="同一会话回补未达标后的冷却退避秒数（默认 180s，彻底杜绝 watch 每分钟反复空重派）")
+        parser.add_argument("--max-total-resumes-per-thread", type=int, default=DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD, help="同一会话累计未达标回补总次数上限（默认 3；已闭合短单零进展 1 次即停、最多 2 次）")
         parser.add_argument("--include-closed-short", action="store_true", help="兼容开关：显式确保开启新鲜短会话救回（仍受窗口与缺工具/429 安全保护）")
         parser.add_argument("--only-under-target", action="store_true", help="仅回补低于 15 轮的候选")
         parser.add_argument("--min-user-turns", type=int, default=DEFAULT_MIN_USER_TURNS, help="本地用户回合下限（默认 1，不对已正常收尾会话强制追问凑轮）")
@@ -1821,6 +1834,8 @@ def build_parser() -> argparse.ArgumentParser:
     prw.add_argument("--verified-only", action="store_true")
     prw.add_argument("--interrupted-only", action="store_true")
     prw.add_argument("--allow-fresh-short-min", type=float, default=0.0)
+    prw.add_argument("--resume-cooldown-sec", type=float, default=0.0)
+    prw.add_argument("--max-total-resumes-per-thread", type=int, default=DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD)
     prw.add_argument("--only-under-target", action="store_true")
     prw.add_argument("--no-full-access", action="store_true")
     prw.set_defaults(func=cmd_run_resume_worker)

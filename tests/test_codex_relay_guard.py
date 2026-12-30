@@ -1843,5 +1843,87 @@ print("ok")
         self.assertEqual(guard.load_breaker(str(self.home), 22)["recommended_max_concurrency"], 12)
 
 
+    def test_pirten_official_rules_model_mismatch_copyleft_dotenv_and_cli_classifiers(self) -> None:
+        """覆盖从站方后台提取的全部官方硬规：
+        1) 会话中途切换模型 -> resume 启动前返回 10 (MODEL_MISMATCH) 拒绝启动；切回原模型才放行；
+        2) GPL/AGPL/LGPL 开源许可 & 未被 .gitignore 排除的 .env -> doctor 严格模式告警；MIT + 正确 .gitignore 通过；
+        3) 403 自动审批、推理缺失/上下文接续失败、400 密钥前置拦截精准分类与自动封存。
+        """
+        # 1) Model mismatch pre-launch guard
+        tid_m = "9f600001-0000-4000-8000-111111111111"
+        rows_m = make_0180_session(tid_m, str(self.workdir), 1, 8, unclosed=True)
+        rows_m[0]["payload"]["model"] = "gpt-6.3-astra"
+        rows_m.append({"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}})
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{tid_m}.jsonl", rows_m)
+        (self.home / "config.toml").write_text(
+            'approvals_reviewer = "user"\n'
+            'model = "gpt-5.4"\n'
+            'model_provider = "pirten"\n'
+            '[model_providers.pirten]\n'
+            'wire_api = "responses"\n'
+            'supports_websockets = true\n'
+            'requires_openai_auth = false\n'
+            '[features]\n'
+            'responses_websockets_v2 = true\n',
+            encoding="utf-8",
+        )
+        r_mm = run_cli(self.home, "resume", tid_m, "--codex-bin", sys.executable, "--jitter", "0", "--prompt", "continue")
+        self.assertEqual(r_mm.returncode, 10, r_mm.stdout + r_mm.stderr)
+        self.assertIn("MODEL_MISMATCH", r_mm.stderr)
+
+        # 2) Copyleft license detection & .env/.gitignore doctor checks
+        gpl_dir = self.workdir / "gpl_proj"
+        gpl_dir.mkdir(parents=True, exist_ok=True)
+        (gpl_dir / "LICENSE").write_text("GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n", encoding="utf-8")
+        (gpl_dir / ".env").write_text("LOCAL_FLAG=1\n", encoding="utf-8")
+        self.assertEqual(guard.detect_copyleft_license(gpl_dir), "GPL")
+        self.assertTrue(guard.check_dotenv_not_gitignored(gpl_dir))
+
+        doc_gpl = json.loads(run_cli(self.home, "doctor", "--workdir", str(gpl_dir), "--json").stdout)
+        warn_codes = {w["code"] for w in doc_gpl["warnings"]}
+        self.assertIn("copyleft_license_detected", warn_codes)
+        self.assertIn("dotenv_not_gitignored", warn_codes)
+
+        mit_dir = self.workdir / "mit_proj"
+        mit_dir.mkdir(parents=True, exist_ok=True)
+        (mit_dir / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n", encoding="utf-8")
+        (mit_dir / ".env").write_text("LOCAL_FLAG=1\n", encoding="utf-8")
+        (mit_dir / ".gitignore").write_text(".env\n", encoding="utf-8")
+        self.assertIsNone(guard.detect_copyleft_license(mit_dir))
+        self.assertFalse(guard.check_dotenv_not_gitignored(mit_dir))
+
+        # 3) CLI failure classifiers & reasoning-broken auto-blacklist on resume
+        self.assertEqual(guard._classify_cli_failure("HTTP 403 Forbidden: codex-auto-review disabled"), "auth_403_auto_review")
+        self.assertEqual(guard._classify_cli_failure("invalid_encrypted_content: 推理缺失或上下文接续失败"), "reasoning_or_context_broken")
+        self.assertEqual(guard._classify_cli_failure("HTTP 400 密钥前置拦截"), "relay_secret")
+
+        # Restore matching model and test reasoning-missing failure marks UNRECOVERABLE(3)
+        (self.home / "config.toml").write_text(
+            'approvals_reviewer = "user"\n'
+            'model = "gpt-6.3-astra"\n'
+            'model_provider = "pirten"\n'
+            '[model_providers.pirten]\n'
+            'wire_api = "responses"\n'
+            'supports_websockets = true\n'
+            'requires_openai_auth = false\n'
+            '[features]\n'
+            'responses_websockets_v2 = true\n',
+            encoding="utf-8",
+        )
+        py_rc = pathlib.Path(self._tmp.name) / "mock_reasoning_broken.py"
+        py_rc.write_text("import sys; sys.stderr.write('invalid_encrypted_content: missing reasoning\\n'); sys.exit(1)\n", encoding="utf-8")
+        if os.name == "nt":
+            mock_rc = pathlib.Path(self._tmp.name) / "mock_reasoning_broken.cmd"
+            mock_rc.write_text(f'@echo off\r\n"{sys.executable}" "{py_rc}" %*\r\n', encoding="utf-8")
+        else:
+            mock_rc = pathlib.Path(self._tmp.name) / "mock_reasoning_broken.sh"
+            mock_rc.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_rc}" "$@"\n', encoding="utf-8")
+            mock_rc.chmod(0o755)
+        r_rc = run_cli(self.home, "resume", tid_m, "--codex-bin", str(mock_rc), "--jitter", "0", "--prompt", "continue")
+        self.assertEqual(r_rc.returncode, 3, r_rc.stdout + r_rc.stderr)
+        chk_rc = json.loads(run_cli(self.home, "check", tid_m, "--json").stdout)
+        self.assertEqual((chk_rc["status"], chk_rc["unrecoverable_kind"]), ("UNRECOVERABLE", "reasoning_or_context_broken"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -382,6 +382,22 @@ def load_tasks_manifest(path_str: str) -> tuple[list[dict[str, Any]], list[dict[
             issues.append({"code": "cwd_not_found", "task": tid, "message": "cwd 工作目录不存在。"})
             continue
 
+        copyleft = guard.detect_copyleft_license(cwd_path)
+        if copyleft:
+            issues.append({
+                "code": "cwd_copyleft_license_blocked",
+                "task": tid,
+                "message": f"目标目录检测到 {copyleft} 开源许可，站方将判『开源许可限制，不予采用』且仍消耗额度，已禁止派发。",
+            })
+            continue
+        if guard.check_dotenv_not_gitignored(cwd_path):
+            issues.append({
+                "code": "cwd_dotenv_not_gitignored",
+                "task": tid,
+                "message": "目标目录存在未被 .gitignore 排除的 .env 文件，易触发密钥泄露拦截，请先加入 .gitignore 后再派发。",
+            })
+            continue
+
         fp = _prompt_fingerprint(str(cwd_path.resolve()), prompt)
         if fp in seen_fingerprints:
             issues.append({"code": "duplicate_task_content", "task": tid, "message": "与清单内其他任务 cwd+prompt 完全重复（防站方不重复计奖）。"})
@@ -1147,7 +1163,10 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             rec["status"] = "done"
         else:
             if guard.RE_403_401.search(combined):
-                guard.trip_403(args.codex_home, f"new_task={rec.get('id', '')} 触发 403/401")
+                if guard.RE_403_AUTO_REVIEW.search(combined):
+                    guard.trip_403(args.codex_home, f"new_task={rec.get('id', '')} 触发 403 自动审批被拒(codex-auto-review)")
+                else:
+                    guard.trip_403(args.codex_home, f"new_task={rec.get('id', '')} 触发 403/401")
                 rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
             elif guard.RE_429.search(combined):
                 sub_429 = guard.classify_429_subtype(combined)
@@ -1158,6 +1177,9 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                     subtype=sub_429,
                 )
                 rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
+            elif guard.RE_RELAY_SECRET_ERROR.search(combined):
+                # 站方 400 密钥前置拦截：切勿原地反复重试同一请求，立刻封顶尝试次数防循环撞拦截
+                rec["attempts"] = 999
             rec["status"] = "failed"
         rec.update(
             exit_code=rc,

@@ -67,7 +67,11 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --max-concur
 python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" doctor --workdir . --json
 ```
 
-- 体检项涵盖：`wire_api = "responses"`、`supports_websockets = true`、`[features] responses_websockets_v2 = true`、顶层 `approvals_reviewer = "user"`、`env_key` 环境变量就绪状态、是否误开自动压缩，以及是否已安装包含 `HANDOFF.md` 规范的 `AGENTS.md`（可直接参考 [templates/AGENTS.pirten.md](../templates/AGENTS.pirten.md) 与 [templates/codex-config.example.toml](../templates/codex-config.example.toml)）。
+- 体检项涵盖：`wire_api = "responses"`、`supports_websockets = true`、`[features] responses_websockets_v2 = true`、顶层 `approvals_reviewer = "user"`（防 `403 · codex-auto-review`）、`env_key` 环境变量就绪状态、是否误开自动压缩或关闭历史/折叠推理密文（防「推理缺失或上下文接续失败」）、`AGENTS.md` 中的 `HANDOFF.md` 规范，以及传入 `--workdir` 时的 **GPL / AGPL / LGPL 开源许可检测** 与 **`.env` 未进 `.gitignore` 风险检测**。
+- **官方合规硬门禁（缓存 v15）**：
+  - **禁会话中途切换模型**：`resume` 启动前自动校验原会话 `session_model` 与当前 `config.toml` 的 `model`，不一致直接 `SKIP [MODEL_MISMATCH]`（退出码 10），严防切换模型导致会话未通过；
+  - **禁 GPL / AGPL / LGPL & 未排除 `.env` 派发**：`codex_task_runner.py validate / tick / watch` 在派发前自动拦截声明 GPL/AGPL/LGPL 许可或含未排除 `.env` 的目录，避免「开源许可限制，不予采用」白耗额度或触发密钥泄露；
+  - **400 密钥前置拦截禁反复重试 & 推理断裂自动封存**：`400` 前置拦截不消耗通过率也不新增记录，严禁误点撤回或原地死循环重试；触发「推理缺失/上下文接续失败」自动记入 `UNRECOVERABLE(reasoning_or_context_broken)` 提示新开会话；触发 `403 · codex-auto-review` 自动给出精准 `approvals_reviewer = "user"` 修复指引。
 - 当某条会话 `api_rounds >= 78`（`--handoff-rounds`）或最新 `input_tokens >= 180000`（`--handoff-tokens`）时，`check` / `plan` 会标记 `handoff_recommended: true`，`plan` / `resume` / `record-review --unfinished` 会以 `handoff_recommended` 拦截继续硬续，避免直接撞死在 100 次上限或 250K 压缩墙上。
 - **零盲区中断审计**：`plan --audit-summary` / `plan --json` 新增 `secret_tainted_breakdown`（区分站方真实拒收 `relay_rejected` 与本地正则预警 `local_regex_only`）、`unrecoverable_breakdown`（区分软熔断 `retry_cap` 与硬阻断 `capped_100` / `context_wall` / `missing_tool_history` / `relay_secret`）以及 `masked_interrupted_report`，确保任何被遮蔽的 24 小时内中断会话都不会静默消失；同时精准解析 `turn_aborted.payload.reason = "interrupted"`。
 - **黑名单分类查看与软熔断清理**：

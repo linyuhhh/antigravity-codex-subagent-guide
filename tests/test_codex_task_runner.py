@@ -775,5 +775,43 @@ class TestCodexTaskRunner(unittest.TestCase):
             self.assertNotIn(forbidden, rprompt)
 
 
+    def test_validate_blocks_copyleft_license_and_ungitignored_dotenv(self) -> None:
+        """派发预检必须拦截 GPL/AGPL/LGPL 开源许可项目与未进 .gitignore 的 .env 项目，放行干净 MIT 项目。"""
+        gpl_proj = self.root / "proj_gpl"
+        gpl_proj.mkdir(parents=True, exist_ok=True)
+        (gpl_proj / "package.json").write_text('{"name": "demo", "license": "AGPL-3.0-only"}', encoding="utf-8")
+
+        dotenv_proj = self.root / "proj_dotenv"
+        dotenv_proj.mkdir(parents=True, exist_ok=True)
+        (dotenv_proj / ".env").write_text("LOCAL_PORT=8080\n", encoding="utf-8")
+
+        ok_proj = self.root / "proj_mit"
+        ok_proj.mkdir(parents=True, exist_ok=True)
+        (ok_proj / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+        (ok_proj / ".env").write_text("LOCAL_PORT=8080\n", encoding="utf-8")
+        (ok_proj / ".gitignore").write_text(".env\n", encoding="utf-8")
+
+        manifest = self.root / "tasks_rules.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {"id": "ok-mit", "cwd": str(ok_proj), "prompt": "完善 MIT 项目边界校验并运行全量单元测试验收。"},
+                        {"id": "bad-agpl", "cwd": str(gpl_proj), "prompt": "修复 AGPL 项目中的解析器边界异常并补充测试。"},
+                        {"id": "bad-dotenv", "cwd": str(dotenv_proj), "prompt": "重构配置加载模块并验证全部回归测试通过。"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        res = run_runner(self.home, "validate", "--tasks", str(manifest), "--json")
+        self.assertEqual(res.returncode, 2)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["valid_ids"], ["ok-mit"])
+        codes = {iss["code"] for iss in data["issues"]}
+        self.assertEqual(codes, {"cwd_copyleft_license_blocked", "cwd_dotenv_not_gitignored"})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

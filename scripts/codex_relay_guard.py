@@ -119,7 +119,15 @@ RE_429 = re.compile(
     re.IGNORECASE,
 )
 RE_403_401 = re.compile(
-    r"(?:http\s*40[13]|\b403\s*forbidden\b|\b401\s*unauthorized\b|永久停用|account.*disabled|invalid[_ ]api[_ ]key|authentication failed)",
+    r"(?:http\s*40[13]|\b403\s*forbidden\b|\b401\s*unauthorized\b|永久停用|account.*disabled|invalid[_ ]api[_ ]key|authentication failed|codex[-_ ]?auto[-_ ]?review)",
+    re.IGNORECASE,
+)
+RE_403_AUTO_REVIEW = re.compile(
+    r"(?:codex[-_ ]?auto[-_ ]?review|自动审批|approvals_reviewer)",
+    re.IGNORECASE,
+)
+RE_REASONING_OR_CONTEXT_BROKEN = re.compile(
+    r"(?:missing reasoning|reasoning.*missing|invalid_encrypted_content|encrypted_content.*(?:missing|invalid)|推理缺失|上下文接续失败|previous_response_id.*not found|context.*(?:rewrite|rewritten|corrupted))",
     re.IGNORECASE,
 )
 RE_UNRECOVERABLE_HISTORY = re.compile(
@@ -132,13 +140,18 @@ RE_SUBAGENT_PARENT_REQUIRED = re.compile(
 )
 RE_CAPPED_100 = re.compile(r"(?:已达\s*100\s*次上限|100\s*次上限|max_requests_per_session)", re.IGNORECASE)
 RE_RELAY_SECRET_ERROR = re.compile(
-    r"(?:疑似真实密钥|疑似密钥|登录凭据|接口认证头|敏感违规|私钥/凭据)",
+    r"(?:疑似真实密钥|疑似密钥|登录凭据|接口认证头|敏感违规|私钥/凭据|密钥前置拦截|前置拦截.*400|400.*密钥前置|secret_preflight)",
+    re.IGNORECASE,
+)
+RE_COPYLEFT_LICENSE = re.compile(
+    r"(?:\bGNU\s+(?:Affero\s+|Lesser\s+|Library\s+)?General\s+Public\s+License\b"
+    r"|\b(?:A|L)?GPL(?:[-_\s]?v?[23](?:\.0|\.1)?(?:\+|-only|-or-later)?)?\b)",
     re.IGNORECASE,
 )
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 14
+CACHE_SCHEMA_VERSION = 15
 # 站方基础下限为 15 轮；新规明确禁止“机械凑轮/空转无推进”，因此自动判定下限恒封顶在 15 轮，绝不对已正常结束会话强行凑轮。
 ASSISTANT_FLOOR = 15
 DEFAULT_HANDOFF_ROUNDS = 78
@@ -199,6 +212,95 @@ def effective_min_rounds(requested: int, enforce_min_rounds: bool = False) -> in
     _ = enforce_min_rounds  # 保留参数签名兼容旧调用，已禁用高于 15 轮的强制凑轮
     req = max(1, int(requested))
     return min(req, ASSISTANT_FLOOR)
+
+
+def get_configured_model(codex_home: str | None) -> str:
+    """只读读取 config.toml 顶层 model 字段（用于 resume 前校验，防止会话中途切换模型导致未通过）。"""
+    cfg_path = resolve_codex_home(codex_home) / "config.toml"
+    if not cfg_path.is_file():
+        return ""
+    try:
+        cfg = _parse_toml_minimal(cfg_path.read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        return ""
+    return str(cfg.get("model") or "").strip()
+
+
+def detect_copyleft_license(workdir: str | pathlib.Path) -> str | None:
+    """快速只读检测项目顶层是否声明 GPL / AGPL / LGPL 开源许可（命中后站方判『开源许可限制，不予采用』且仍扣额度）。"""
+    root = pathlib.Path(workdir).expanduser()
+    if not root.is_dir():
+        return None
+
+    def _classify_match(text: str) -> str | None:
+        m = RE_COPYLEFT_LICENSE.search(text)
+        if not m:
+            return None
+        tok = m.group(0).upper()
+        if "AFFERO" in tok or "AGPL" in tok:
+            return "AGPL"
+        if "LESSER" in tok or "LIBRARY" in tok or "LGPL" in tok:
+            return "LGPL"
+        return "GPL"
+
+    for name in ("LICENSE", "LICENSE.txt", "LICENSE.md", "COPYING", "COPYING.txt", "COPYING.md", "COPYING.LESSER"):
+        p = root / name
+        if p.is_file():
+            try:
+                head = p.read_text(encoding="utf-8", errors="ignore")[:8192]
+            except OSError:
+                continue
+            hit = _classify_match(head)
+            if hit:
+                return hit
+
+    pkg = root / "package.json"
+    if pkg.is_file():
+        try:
+            obj = json.loads(pkg.read_text(encoding="utf-8", errors="ignore")[:32768])
+            if isinstance(obj, dict):
+                lic = obj.get("license")
+                lic_str = lic.get("type", "") if isinstance(lic, dict) else str(lic or "")
+                hit = _classify_match(lic_str)
+                if hit:
+                    return hit
+        except Exception:
+            pass
+
+    for meta_name in ("pyproject.toml", "Cargo.toml"):
+        mp = root / meta_name
+        if mp.is_file():
+            try:
+                txt = mp.read_text(encoding="utf-8", errors="ignore")[:16384]
+            except OSError:
+                continue
+            for line in txt.splitlines():
+                if "license" in line.lower():
+                    hit = _classify_match(line)
+                    if hit:
+                        return hit
+    return None
+
+
+def check_dotenv_not_gitignored(workdir: str | pathlib.Path) -> bool:
+    """检查工作区是否存在未被 .gitignore 排除的 .env 文件（对齐站方规则：密钥放 .env 并用 .gitignore 排除）。"""
+    root = pathlib.Path(workdir).expanduser()
+    if not (root / ".env").is_file():
+        return False
+    gi = root / ".gitignore"
+    if not gi.is_file():
+        return True
+    try:
+        lines = [ln.strip() for ln in gi.read_text(encoding="utf-8", errors="ignore").splitlines()]
+    except OSError:
+        return True
+    for ln in lines:
+        if not ln or ln.startswith("#"):
+            continue
+        cleaned = ln.lstrip("/")
+        if cleaned in (".env", ".env*", "*.env", ".env.*"):
+            return False
+    return True
 
 
 def find_missing_config_env_keys(codex_home: str | None, env: dict[str, str]) -> list[str]:
@@ -1112,10 +1214,12 @@ def _infer_unrecoverable_kind(info: dict[str, Any] | None) -> str:
     if not isinstance(info, dict):
         return ""
     kind = str(info.get("kind") or "").strip().lower()
-    if kind in ("retry_cap", "missing_tool_history", "capped_100", "relay_secret", "context_wall", "subagent_parent_required", "other"):
+    if kind in ("retry_cap", "missing_tool_history", "capped_100", "relay_secret", "context_wall", "subagent_parent_required", "reasoning_or_context_broken", "other"):
         return kind
     reason = str(info.get("reason") or "")
     low = reason.lower()
+    if "推理" in reason or "接续失败" in reason or "encrypted_content" in low or "reasoning" in low:
+        return "reasoning_or_context_broken"
     if "父会话" in reason or "sub-agent" in low or "subagent" in low:
         return "subagent_parent_required"
     if "无进展" in reason or "retry" in low:
@@ -1724,6 +1828,8 @@ def _classify_cli_failure(text: str) -> str:
     if not text:
         return "unknown"
     if RE_403_401.search(text):
+        if RE_403_AUTO_REVIEW.search(text):
+            return "auth_403_auto_review"
         return "auth_403_401"
     if RE_429.search(text):
         return classify_429_subtype(text)
@@ -1735,6 +1841,8 @@ def _classify_cli_failure(text: str) -> str:
         return "capped_100"
     if RE_SUBAGENT_PARENT_REQUIRED.search(text):
         return "subagent_parent_required"
+    if RE_REASONING_OR_CONTEXT_BROKEN.search(text):
+        return "reasoning_or_context_broken"
     if RE_UNRECOVERABLE_HISTORY.search(text):
         return "unrecoverable_history"
     if re.search(r"no session found|thread not found|rollout not found|session.*not found", text, re.I):
@@ -1769,6 +1877,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     thread_id = ""
     cwd = ""
     is_subagent = False
+    models_seen: list[str] = []
     turn_context_count = 0
     user_msg_event_count = 0
     top_token_usage_count = 0
@@ -1828,6 +1937,9 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                 if t == "session_meta":
                     thread_id = p.get("id", thread_id)
                     cwd = p.get("cwd", cwd)
+                    m_meta = str(p.get("model") or "").strip()
+                    if m_meta and m_meta not in models_seen:
+                        models_seen.append(m_meta)
                     src = p.get("source")
                     if src is not None:
                         if isinstance(src, str):
@@ -1839,6 +1951,13 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                 elif t == "turn_context":
                     turn_context_count += 1
                     in_tool_burst = False
+                    m_tc = str(p.get("model") or "").strip()
+                    if not m_tc and isinstance(p.get("collaboration_mode"), dict):
+                        cm_settings = p["collaboration_mode"].get("settings")
+                        if isinstance(cm_settings, dict):
+                            m_tc = str(cm_settings.get("model") or "").strip()
+                    if m_tc and m_tc not in models_seen:
+                        models_seen.append(m_tc)
                 elif t == "token_usage_record":
                     top_token_usage_count += 1
                     rounds_in_current_turn += 1
@@ -2049,6 +2168,8 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         "thread_id": thread_id,
         "cwd": cwd,
         "is_subagent": is_subagent,
+        "session_model": models_seen[0] if models_seen else "",
+        "model_switched": len(models_seen) > 1,
         "user_turns": user_turns,
         "assistant_rounds": assistant_rounds,
         "api_rounds": api_rounds,
@@ -2312,6 +2433,8 @@ def inspect_rollout(
         "idle_seconds": int(max(0.0, time.time() - mtime)),
         "thread_id": thread_id,
         "cwd": cwd,
+        "session_model": str(static_rec.get("session_model") or ""),
+        "model_switched": bool(static_rec.get("model_switched", False)),
         "user_turns": user_turns,
         "assistant_rounds": assistant_rounds,
         "api_rounds": api_rounds,
@@ -3481,6 +3604,12 @@ def run_doctor_report(codex_home: str | pathlib.Path | None, *, workdir: str | N
         if cfg.get("model_auto_compact_token_limit") or features.get("auto_compact") is True:
             warnings.append({"code": "compaction_enabled", "message": "中转站不支持上下文压缩，建议移除自动压缩配置并改用 78~80 轮 HANDOFF.md 交接。"})
 
+        if cfg.get("disable_response_storage") is True or features.get("hide_reasoning") is True:
+            warnings.append({"code": "history_or_reasoning_stripped", "message": "检测到关闭历史存储或折叠推理密文配置，易触发站方『推理缺失或上下文接续失败』，请保留完整历史与推理密文。"})
+
+        if not str(cfg.get("model") or "").strip():
+            info.append({"code": "model_unpinned", "message": "建议在 config.toml 顶层固定 model 字段，避免客户端自动切换模型触发『会话中途切换模型』未通过。"})
+
         env_key = str(provider_cfg.get("env_key") or "").strip()
         has_inline_bearer = bool(str(provider_cfg.get("experimental_bearer_token") or "").strip())
         if env_key:
@@ -3508,6 +3637,20 @@ def run_doctor_report(codex_home: str | pathlib.Path | None, *, workdir: str | N
             continue
     if is_relay and not agents_handoff_installed:
         warnings.append({"code": "missing_handoff_agents", "message": "未在 CODEX_HOME 或工作目录检测到包含 HANDOFF.md 交接规范的 AGENTS.md，建议参考 templates/AGENTS.pirten.md 安装。"})
+
+    if workdir:
+        wd_path = pathlib.Path(workdir).expanduser().resolve()
+        copyleft = detect_copyleft_license(wd_path)
+        if copyleft:
+            warnings.append({
+                "code": "copyleft_license_detected",
+                "message": f"工作目录检测到 {copyleft} 开源许可代码，站方将判『开源许可限制，不予采用』且仍消耗额度，请改用本人有权授权或宽松许可项目。",
+            })
+        if check_dotenv_not_gitignored(wd_path):
+            warnings.append({
+                "code": "dotenv_not_gitignored",
+                "message": "工作目录存在 .env 文件但未被 .gitignore 排除，易触发密钥泄露拦截；请将 .env 加入 .gitignore 并禁止工具读取。",
+            })
 
     return {
         "mode": mode,
@@ -3739,6 +3882,17 @@ def cmd_resume(args: argparse.Namespace) -> int:
             print(f"SKIP [REVIEW]: {reason}，本次未启动 Codex，请复核原会话。", file=sys.stderr)
             return 10
 
+    # 启动前校验模型一致性：站方规则严禁会话中途切换模型（切换模型请新开会话）
+    session_model = str(before.get("session_model") or "").strip()
+    configured_model = get_configured_model(args.codex_home)
+    if session_model and configured_model and session_model.lower() != configured_model.lower():
+        print(
+            f"SKIP [MODEL_MISMATCH]: 原会话模型={session_model}，当前 config.toml 模型={configured_model}；"
+            "站方规则严禁会话中途切换模型（会导致未通过），请切回原模型再续跑或新开会话。",
+            file=sys.stderr,
+        )
+        return 10
+
     codex_bin = args.codex_bin or shutil.which("codex")
     if not codex_bin:
         print("ERROR: 未找到 codex 可执行文件，请通过 --codex-bin 指定路径。", file=sys.stderr)
@@ -3885,8 +4039,15 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
             if proc.returncode != 0:
                 if RE_403_401.search(combined):
-                    st = trip_403(args.codex_home, f"thread={before['thread_id']} 触发 403/401")
-                    print(f"\n[HALT_403] 检测到 403/401！已触发全局硬停机。状态={st}", file=sys.stderr)
+                    if RE_403_AUTO_REVIEW.search(combined):
+                        st = trip_403(args.codex_home, f"thread={before['thread_id']} 触发 403 自动审批被拒(codex-auto-review)")
+                        print(
+                            f"\n[HALT_403] 检测到 403 Codex 自动审批被拒！请在 config.toml 顶层设置 approvals_reviewer = \"user\" 后再解除停机。状态={st}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        st = trip_403(args.codex_home, f"thread={before['thread_id']} 触发 403/401")
+                        print(f"\n[HALT_403] 检测到 403/401！已触发全局硬停机。状态={st}", file=sys.stderr)
                     return 8
                 if RE_429.search(combined):
                     sub_429 = classify_429_subtype(combined)
@@ -3927,6 +4088,18 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     )
                     print(
                         f"\n[UNRECOVERABLE] thread={before['thread_id']} 为 multi-agent v2 子代理线程，Codex CLI 不支持直接 resume，已标记跳过。",
+                        file=sys.stderr,
+                    )
+                    return 3
+                if RE_REASONING_OR_CONTEXT_BROKEN.search(combined):
+                    mark_unrecoverable(
+                        args.codex_home,
+                        before["thread_id"],
+                        "推理密文缺失或上下文接续失败（不可续跑，请新开会话）",
+                        kind="reasoning_or_context_broken",
+                    )
+                    print(
+                        f"\n[UNRECOVERABLE] thread={before['thread_id']} 触发推理缺失/上下文接续失败，已标记跳过，请新开会话。",
                         file=sys.stderr,
                     )
                     return 3

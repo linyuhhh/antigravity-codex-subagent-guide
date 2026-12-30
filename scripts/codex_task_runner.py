@@ -38,6 +38,13 @@ import codex_relay_guard as guard  # noqa: E402
 
 DEFAULT_MIN_USER_TURNS = 1
 DEFAULT_MIN_ASSISTANT_ROUNDS = 15
+DEFAULT_MAX_TARGET_ROUNDS = 35
+VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
+_RE_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+_RE_SESSION_ID_LINE = re.compile(
+    r"(?:session[_\s-]*id|thread[_\s-]*id)\s*[:=]\s*['\"]?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    re.IGNORECASE,
+)
 
 DEFAULT_RESUME_PROMPT = (
     "刚才连接中断，请检查当前工作区已有的改动和进度，继续完成原任务中尚未完成的实现、验证与测试，"
@@ -357,7 +364,9 @@ def load_tasks_manifest(path_str: str) -> tuple[list[dict[str, Any]], list[dict[
             continue
         tid = str(item.get("id") or "").strip()
         cwd = str(item.get("cwd") or "").strip()
+        raw_turns = item.get("turns")
         prompt = str(item.get("prompt") or "").strip()
+        effort = str(item.get("reasoning_effort") or "").strip().lower()
         handoff_file = str(item.get("handoff_file") or "HANDOFF.md").strip()
 
         if not tid or len(tid) > 80 or not re.fullmatch(r"[A-Za-z0-9._-]+", tid):
@@ -368,12 +377,43 @@ def load_tasks_manifest(path_str: str) -> tuple[list[dict[str, Any]], list[dict[
             continue
         seen_ids.add(tid)
 
-        if not prompt or len(prompt) < 12:
-            issues.append({"code": "prompt_too_short", "task": tid, "message": "prompt 过短（至少 12 字真实任务描述）。"})
+        if effort and effort not in VALID_REASONING_EFFORTS:
+            issues.append({
+                "code": "invalid_reasoning_effort",
+                "task": tid,
+                "message": f"reasoning_effort 必须为 {sorted(VALID_REASONING_EFFORTS)} 之一。",
+            })
             continue
-        if guard.detect_secret_hits(prompt) > 0:
-            issues.append({"code": "prompt_secret_blocked", "task": tid, "message": "prompt 命中疑似密钥/凭据/认证头特征，已禁止派发。"})
-            continue
+
+        turns_list: list[str] = []
+        if raw_turns is not None:
+            if not isinstance(raw_turns, list) or not (1 <= len(raw_turns) <= 6):
+                issues.append({"code": "invalid_turns_list", "task": tid, "message": "turns 必须为包含 1~6 条提示词的非空数组。"})
+                continue
+            bad_turn = False
+            for t_i, raw_t in enumerate(raw_turns, 1):
+                t_str = str(raw_t or "").strip()
+                if not t_str or len(t_str) < 12:
+                    issues.append({"code": "prompt_too_short", "task": tid, "message": f"turns[{t_i}] 过短（至少 12 字真实任务描述）。"})
+                    bad_turn = True
+                    break
+                if guard.detect_secret_hits(t_str) > 0:
+                    issues.append({"code": "prompt_secret_blocked", "task": tid, "message": f"turns[{t_i}] 命中疑似密钥/凭据/认证头特征，已禁止派发。"})
+                    bad_turn = True
+                    break
+                turns_list.append(t_str)
+            if bad_turn:
+                continue
+            prompt = turns_list[0]
+        else:
+            if not prompt or len(prompt) < 12:
+                issues.append({"code": "prompt_too_short", "task": tid, "message": "prompt 过短（至少 12 字真实任务描述）。"})
+                continue
+            if guard.detect_secret_hits(prompt) > 0:
+                issues.append({"code": "prompt_secret_blocked", "task": tid, "message": "prompt 命中疑似密钥/凭据/认证头特征，已禁止派发。"})
+                continue
+            turns_list = [prompt]
+
         if not cwd:
             issues.append({"code": "missing_cwd", "task": tid, "message": "缺少 cwd 工作目录。"})
             continue
@@ -398,7 +438,7 @@ def load_tasks_manifest(path_str: str) -> tuple[list[dict[str, Any]], list[dict[
             })
             continue
 
-        fp = _prompt_fingerprint(str(cwd_path.resolve()), prompt)
+        fp = _prompt_fingerprint(str(cwd_path.resolve()), "\n---\n".join(turns_list))
         if fp in seen_fingerprints:
             issues.append({"code": "duplicate_task_content", "task": tid, "message": "与清单内其他任务 cwd+prompt 完全重复（防站方不重复计奖）。"})
             continue
@@ -409,6 +449,8 @@ def load_tasks_manifest(path_str: str) -> tuple[list[dict[str, Any]], list[dict[
             "task_key": f"new_{_task_state_key(tid)}",
             "cwd": str(cwd_path.resolve()),
             "prompt": prompt,
+            "turns": turns_list,
+            "reasoning_effort": effort,
             "prompt_sha256": fp,
             "handoff_file": handoff_file,
         })
@@ -420,6 +462,94 @@ def wrap_task_prompt(task: dict[str, Any], raw_prompt: bool = True) -> str:
     """原样返回规范化空白后的真实工程提示词，不再附加固定模板尾巴或轮数要求。"""
     _ = raw_prompt
     return re.sub(r"[\r\n]+", " ", task["prompt"].strip())
+
+
+def _clean_turn_prompt(text: str) -> str:
+    return re.sub(r"[\r\n]+", " ", text.strip())
+
+
+def _extract_thread_id_from_output(stdout_text: str, stderr_text: str) -> str:
+    """Extract Codex thread_id from --json JSONL stdout or plain CLI stdout/stderr."""
+    for line in (stdout_text or "").splitlines():
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            tid = obj.get("thread_id") or obj.get("session_id")
+            if isinstance(tid, str) and _RE_UUID.fullmatch(tid.strip()):
+                return tid.strip().lower()
+            payload = obj.get("payload")
+            if isinstance(payload, dict):
+                ptid = payload.get("thread_id") or payload.get("id")
+                if isinstance(ptid, str) and _RE_UUID.fullmatch(ptid.strip()):
+                    return ptid.strip().lower()
+    combined = f"{stdout_text or ''}\n{stderr_text or ''}"
+    m = _RE_SESSION_ID_LINE.search(combined)
+    if m:
+        return m.group(1).lower()
+    return ""
+
+
+def _find_recent_thread_id(codex_home: str | None, cwd: str, started_at: float) -> str:
+    """Fallback: locate newly created non-subagent rollout matching cwd after started_at."""
+    sdir = guard.resolve_codex_home(codex_home) / "sessions"
+    if not sdir.is_dir():
+        return ""
+    norm_target = os.path.normcase(os.path.normpath(os.path.abspath(cwd)))
+    candidates: list[tuple[float, str, bool]] = []
+    for fp in sdir.rglob("*.jsonl"):
+        try:
+            mtime = fp.stat().st_mtime
+        except OSError:
+            continue
+        if mtime < started_at - 3.0:
+            continue
+        try:
+            with fp.open("r", encoding="utf-8", errors="ignore") as fh:
+                for _ in range(8):
+                    ln = fh.readline()
+                    if not ln:
+                        break
+                    obj = json.loads(ln)
+                    if isinstance(obj, dict) and obj.get("type") == "session_meta":
+                        pl = obj.get("payload") or {}
+                        tid = str(pl.get("id") or "").strip().lower()
+                        if not _RE_UUID.fullmatch(tid):
+                            break
+                        if str(pl.get("source") or "").lower() == "subagent" or pl.get("parent_thread_id"):
+                            break
+                        rcwd = str(pl.get("cwd") or "")
+                        cwd_match = bool(rcwd) and os.path.normcase(os.path.normpath(os.path.abspath(rcwd))) == norm_target
+                        candidates.append((mtime, tid, cwd_match))
+                        break
+        except Exception:
+            continue
+    if not candidates:
+        return ""
+    cwd_hits = [c for c in candidates if c[2]]
+    pool = cwd_hits if cwd_hits else candidates
+    pool.sort(key=lambda x: x[0], reverse=True)
+    return pool[0][1]
+
+
+def _inspect_thread_progress(codex_home: str | None, thread_id: str) -> dict[str, Any] | None:
+    """Read current assistant_rounds and handoff flags from local rollout without launching any process."""
+    if not thread_id:
+        return None
+    sdir = guard.resolve_codex_home(codex_home) / "sessions"
+    if not sdir.is_dir():
+        return None
+    paths = guard.find_rollouts(sdir, hours=24.0, thread_id=thread_id)
+    if not paths:
+        return None
+    try:
+        return guard.inspect_thread_paths(paths, codex_home=codex_home)
+    except Exception:
+        return None
 
 
 def _spawn_detached(cmd: list[str], env: dict[str, str]) -> int:
@@ -905,6 +1035,10 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 prev = existing_by_id.get(t["id"])
                 if prev and prev.get("status") == "failed" and int(prev.get("attempts") or 0) >= args.max_task_retries:
                     continue
+                # If a prior worker already produced a real Codex thread (e.g., interrupted after Turn 1 or rebooted),
+                # let codex_relay_guard.py rescue that thread instead of spawning a duplicate brand-new session.
+                if prev and (str(prev.get("thread_id") or "").strip() or int(prev.get("completed_turns") or 0) >= 1):
+                    continue
                 if t["prompt_sha256"] in claimed_fps:
                     continue
                 pending_tasks.append(t)
@@ -981,12 +1115,16 @@ def cmd_tick(args: argparse.Namespace) -> int:
             attempts = int(prev.get("attempts") or 0) + 1
             delay = round(stagger_idx * args.stagger_sec + random.uniform(0.0, args.jitter), 2) if (args.stagger_sec > 0 or args.jitter > 0) else 0.0
             stagger_idx += 1
+            task_turns = [_clean_turn_prompt(t) for t in (task.get("turns") or [wrap_task_prompt(task, raw_prompt=args.raw_prompt)])]
+            eff_effort = str(task.get("reasoning_effort") or getattr(args, "reasoning_effort", "") or "").strip().lower()
             if not args.dry_run:
-                wrapped = wrap_task_prompt(task, raw_prompt=args.raw_prompt)
                 prompt_tmp_dir = guard.resolve_guard_dir(eff_home) / "runner_prompts"
                 prompt_tmp_dir.mkdir(parents=True, exist_ok=True)
-                pfile = prompt_tmp_dir / f"{task['task_key']}.txt"
-                pfile.write_text(wrapped, encoding="utf-8")
+                pfile = prompt_tmp_dir / f"{task['task_key']}.json"
+                pfile.write_text(
+                    json.dumps({"turns": task_turns, "reasoning_effort": eff_effort}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
                 if os.name != "nt":
                     try:
                         os.chmod(pfile, 0o600)
@@ -1001,6 +1139,10 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "boot_id": guard.get_boot_id(),
                     "worker_pid": 0,
                     "codex_pid": 0,
+                    "thread_id": "",
+                    "total_turns": len(task_turns),
+                    "completed_turns": 0,
+                    "reasoning_effort": eff_effort,
                     "started_at": time.time(),
                     "started_str": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "attempts": attempts,
@@ -1015,12 +1157,17 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "--codex-bin", str(codex_bin),
                     "--timeout", str(args.timeout),
                     "--delay", str(delay),
+                    "--max-target-rounds", str(getattr(args, "max_target_rounds", DEFAULT_MAX_TARGET_ROUNDS)),
                 ])
+                if eff_effort:
+                    wcmd.extend(["--reasoning-effort", eff_effort])
                 if args.no_full_access:
                     wcmd.append("--no-full-access")
                 _spawn_detached(wcmd, env)
             dispatched_new.append({
                 "id": task["id"],
+                "turns": len(task_turns),
+                "reasoning_effort": eff_effort,
                 "attempts": attempts,
                 "delay_sec": delay,
             })
@@ -1116,51 +1263,140 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             return 0
 
         try:
-            prompt_text = pfile.read_text(encoding="utf-8")
-            cmd = [args.codex_bin, "exec", "-C", args.cwd, "--skip-git-repo-check"]
-            if not args.no_full_access:
-                cmd.append("--dangerously-bypass-approvals-and-sandbox")
-            cmd.append(prompt_text)
+            raw_payload = pfile.read_text(encoding="utf-8")
+            turns_list: list[str] = []
+            payload_effort = ""
+            if raw_payload.lstrip().startswith("{"):
+                try:
+                    parsed = json.loads(raw_payload)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("turns"), list):
+                        turns_list = [_clean_turn_prompt(str(x)) for x in parsed["turns"] if str(x or "").strip()]
+                        payload_effort = str(parsed.get("reasoning_effort") or "").strip().lower()
+                except ValueError:
+                    turns_list = []
+            if not turns_list:
+                turns_list = [raw_payload]
+
+            effort = str(getattr(args, "reasoning_effort", "") or payload_effort or "").strip().lower()
+            max_target_rounds = max(0, int(getattr(args, "max_target_rounds", DEFAULT_MAX_TARGET_ROUNDS)))
+            is_multi_turn = len(turns_list) > 1
 
             env = os.environ.copy()
             if args.codex_home:
                 env["CODEX_HOME"] = str(guard.resolve_codex_home(args.codex_home))
 
-            proc = subprocess.Popen(
-                cmd,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            guard.update_concurrency_slot_pid(slot_path, int(proc.pid))
-            rec["status"] = "running"
-            rec["codex_pid"] = int(proc.pid)
-            _atomic_write_json(wpath, rec)
+            deadline = time.time() + max(30, int(args.timeout))
+            thread_id = ""
+            rc = 0
+            combined = ""
+            completed_turns = 0
+            early_stop_reason = ""
+            last_assistant_rounds = 0
 
-            try:
-                stdout, stderr = proc.communicate(timeout=args.timeout)
-                rc = int(proc.returncode)
-            except subprocess.TimeoutExpired:
-                # Never silently leave hung test mocks; only terminate if hard timeout exceeded
-                proc.terminate()
+            for turn_idx, turn_prompt in enumerate(turns_list, 1):
+                if turn_idx > 1:
+                    # Re-check shared 403/429 breaker before every follow-up turn
+                    brk_mid = guard.load_breaker(args.codex_home, args.max_concurrency)
+                    if brk_mid["state"] in ("HALT_403", "COOLDOWN_429"):
+                        rc = 8 if brk_mid["state"] == "HALT_403" else 7
+                        combined = f"breaker_{brk_mid['state'].lower()}"
+                        break
+                    # Check rollout rounds: if already reached target rounds or handoff cap, stop cleanly as done
+                    prog = _inspect_thread_progress(args.codex_home, thread_id)
+                    if prog:
+                        last_assistant_rounds = int(prog.get("assistant_rounds") or 0)
+                        rec["last_assistant_rounds"] = last_assistant_rounds
+                        if (
+                            (max_target_rounds > 0 and last_assistant_rounds >= max_target_rounds)
+                            or prog.get("handoff_recommended")
+                            or prog.get("capped_100")
+                            or prog.get("context_wall_hit")
+                        ):
+                            early_stop_reason = "target_rounds_reached"
+                            rc = 0
+                            break
+
+                remaining_sec = deadline - time.time()
+                if remaining_sec < 10.0:
+                    rc = 124
+                    break
+
+                turn_started = time.time()
+                if turn_idx == 1:
+                    cmd = [args.codex_bin, "exec", "-C", args.cwd, "--skip-git-repo-check"]
+                    if is_multi_turn:
+                        cmd.append("--json")
+                    if effort:
+                        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+                    if not args.no_full_access:
+                        cmd.append("--dangerously-bypass-approvals-and-sandbox")
+                    cmd.append(turn_prompt)
+                    popen_cwd = None
+                else:
+                    cmd = [args.codex_bin, "exec", "resume", thread_id, "--skip-git-repo-check"]
+                    if effort:
+                        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+                    if not args.no_full_access:
+                        cmd.append("--dangerously-bypass-approvals-and-sandbox")
+                    cmd.append(turn_prompt)
+                    popen_cwd = args.cwd
+
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=popen_cwd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                guard.update_concurrency_slot_pid(slot_path, int(proc.pid))
+                rec["status"] = "running"
+                rec["codex_pid"] = int(proc.pid)
+                rec["current_turn"] = turn_idx
+                rec["total_turns"] = len(turns_list)
+                _atomic_write_json(wpath, rec)
+
                 try:
-                    stdout, stderr = proc.communicate(timeout=10)
+                    stdout, stderr = proc.communicate(timeout=remaining_sec)
+                    rc = int(proc.returncode)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    stdout, stderr = proc.communicate()
-                rc = 124
+                    proc.terminate()
+                    try:
+                        stdout, stderr = proc.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        stdout, stderr = proc.communicate()
+                    rc = 124
+
+                combined = f"{stdout or ''}\n{stderr or ''}"
+                if rc != 0:
+                    break
+
+                completed_turns = turn_idx
+                rec["completed_turns"] = completed_turns
+                if turn_idx == 1 and is_multi_turn:
+                    thread_id = _extract_thread_id_from_output(stdout or "", stderr or "")
+                    if not thread_id:
+                        thread_id = _find_recent_thread_id(args.codex_home, args.cwd, turn_started)
+                    rec["thread_id"] = thread_id
+                    _atomic_write_json(wpath, rec)
+                    if not thread_id:
+                        early_stop_reason = "thread_id_unavailable"
+                        break
+                else:
+                    _atomic_write_json(wpath, rec)
         finally:
             guard.release_concurrency_slot(slot_path)
 
-        combined = f"{stdout or ''}\n{stderr or ''}"
         err_kind = "" if rc == 0 else ("timeout" if rc == 124 else guard._classify_cli_failure(combined))
 
         if rc == 0:
             guard.record_success(args.codex_home, args.max_concurrency)
             rec["status"] = "done"
+            if early_stop_reason:
+                rec["early_stop_reason"] = early_stop_reason
         else:
             if guard.RE_403_401.search(combined):
                 if guard.RE_403_AUTO_REVIEW.search(combined):
@@ -1184,6 +1420,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
         rec.update(
             exit_code=rc,
             error_kind=err_kind,
+            completed_turns=completed_turns,
             finished_at=time.time(),
             finished_str=time.strftime("%Y-%m-%d %H:%M:%S"),
         )
@@ -1468,6 +1705,8 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--handoff-tokens", type=int, default=guard.DEFAULT_HANDOFF_TOKENS)
         parser.add_argument("--skip-subagent", action="store_true")
         parser.add_argument("--codex-bin", default=None, help="codex 可执行文件路径")
+        parser.add_argument("--reasoning-effort", default="", choices=("", "low", "medium", "high", "xhigh", "max", "ultra"), help="可选：覆盖新任务的默认推理档位（如 medium 提速到约 10 分钟）")
+        parser.add_argument("--max-target-rounds", type=int, default=DEFAULT_MAX_TARGET_ROUNDS, help="多回合任务在续跑下一轮前的助手轮数软上限（默认 35，已达标则自然收尾不拖时长）")
         parser.add_argument("--timeout", type=int, default=1800, help="单任务总超时秒数（默认 1800s）")
         parser.add_argument("--stagger-sec", type=float, default=2.5, help="同批多路启动间隔基数秒（默认 2.5s）")
         parser.add_argument("--jitter", type=float, default=1.5, help="随机抖动秒数（默认 1.5s）")
@@ -1495,6 +1734,8 @@ def build_parser() -> argparse.ArgumentParser:
     pnw.add_argument("--prompt-file", required=True)
     pnw.add_argument("--cwd", required=True)
     pnw.add_argument("--codex-bin", required=True)
+    pnw.add_argument("--reasoning-effort", default="")
+    pnw.add_argument("--max-target-rounds", type=int, default=DEFAULT_MAX_TARGET_ROUNDS)
     pnw.add_argument("--timeout", type=int, default=1800)
     pnw.add_argument("--delay", type=float, default=0.0)
     pnw.add_argument("--no-full-access", action="store_true")

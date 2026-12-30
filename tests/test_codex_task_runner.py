@@ -812,6 +812,123 @@ class TestCodexTaskRunner(unittest.TestCase):
         codes = {iss["code"] for iss in data["issues"]}
         self.assertEqual(codes, {"cwd_copyleft_license_blocked", "cwd_dotenv_not_gitignored"})
 
+    def test_multi_turn_progressive_session_reasoning_effort_and_round_cap(self) -> None:
+        """验证单任务多回合递进（turns: [t1, t2, t3] + reasoning_effort）与达到 max_target_rounds 时优雅早停。"""
+        tid_full = "bbbb1111-2222-4333-8444-555555555555"
+        tid_cap = "cccc1111-2222-4333-8444-666666666666"
+        py = self.root / "mock_codex_mt.py"
+        code = (
+            "import json, pathlib, sys, time\n"
+            f"cap_dir = pathlib.Path({str(self.capture_dir)!r})\n"
+            f"sdir = pathlib.Path({str(self.sessions)!r})\n"
+            f"tid_full = {tid_full!r}\n"
+            f"tid_cap = {tid_cap!r}\n"
+            "args = sys.argv[1:]\n"
+            "idx = len(list(cap_dir.glob('mt_*.json')))\n"
+            "(cap_dir / f'mt_{idx}_{int(time.time()*1000)}.json').write_text(json.dumps({'args': args}, ensure_ascii=False), encoding='utf-8')\n"
+            "prompt = args[-1]\n"
+            "if 'resume' not in args:\n"
+            "    tid = tid_cap if 'CAP_TASK' in prompt else tid_full\n"
+            "    p = sdir / f'rollout-{tid}.jsonl'\n"
+            "    rows = [\n"
+            "        {'type': 'session_meta', 'payload': {'id': tid, 'cwd': str(pathlib.Path.cwd()), 'source': 'exec'}},\n"
+            "        {'type': 'turn_context', 'payload': {'turn': 0}},\n"
+            "        {'type': 'event_msg', 'payload': {'type': 'task_started'}},\n"
+            "    ]\n"
+            "    n_rounds = 18 if tid == tid_cap else 9\n"
+            "    for i in range(n_rounds):\n"
+            "        rows.append({'type': 'token_usage_record', 'payload': {'total_tokens': (i + 1) * 100}})\n"
+            "        rows.append({'type': 'response_item', 'payload': {'type': 'custom_tool_call', 'call_id': f't1_{i}'}})\n"
+            "        rows.append({'type': 'response_item', 'payload': {'type': 'custom_tool_call_output', 'call_id': f't1_{i}'}})\n"
+            "    rows.append({'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': 't1 done'}})\n"
+            "    rows.append({'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': 't1 done'}})\n"
+            "    p.write_text('\\n'.join(json.dumps(r) for r in rows) + '\\n', encoding='utf-8')\n"
+            "    print(json.dumps({'type': 'thread.started', 'thread_id': tid}))\n"
+            "else:\n"
+            "    tid = args[args.index('resume') + 1]\n"
+            "    p = sdir / f'rollout-{tid}.jsonl'\n"
+            "    add_rounds = 20 if tid == tid_cap else 9\n"
+            "    with p.open('a', encoding='utf-8') as fh:\n"
+            "        fh.write(json.dumps({'type': 'turn_context', 'payload': {'turn': 1}}) + '\\n')\n"
+            "        fh.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'task_started'}}) + '\\n')\n"
+            "        for i in range(add_rounds):\n"
+            "            fh.write(json.dumps({'type': 'token_usage_record', 'payload': {'total_tokens': 9000 + i}}) + '\\n')\n"
+            "            fh.write(json.dumps({'type': 'response_item', 'payload': {'type': 'custom_tool_call', 'call_id': f'tk_{idx}_{i}'}}) + '\\n')\n"
+            "            fh.write(json.dumps({'type': 'response_item', 'payload': {'type': 'custom_tool_call_output', 'call_id': f'tk_{idx}_{i}'}}) + '\\n')\n"
+            "        fh.write(json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': 'ok'}}) + '\\n')\n"
+            "        fh.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': 'ok'}}) + '\\n')\n"
+            "    print('resumed ok')\n"
+            "sys.exit(0)\n"
+        )
+        py.write_text(code, encoding="utf-8")
+        if os.name == "nt":
+            mock_mt = self.root / "mock_codex_mt.cmd"
+            mock_mt.write_text(f'@echo off\r\n"{sys.executable}" -B "{py}" %*\r\n', encoding="utf-8")
+        else:
+            mock_mt = self.root / "mock_codex_mt.sh"
+            mock_mt.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{py}" "$@"\n', encoding="utf-8")
+            mock_mt.chmod(0o755)
+
+        manifest = self.root / "tasks_mt.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "mt-full-3",
+                            "cwd": str(self.proj),
+                            "reasoning_effort": "medium",
+                            "turns": [
+                                "FULL_TASK 第一回合定位解析器边界缺陷并只跑定向单测验证修复生效。",
+                                "FULL_TASK 第二回合核查调用链异常分支并补充回归用例复跑定向测试。",
+                                "FULL_TASK 第三回合执行轻量静态检查与 diff 核对确认零告警后收尾。",
+                            ],
+                        },
+                        {
+                            "id": "mt-cap-early",
+                            "cwd": str(self.proj),
+                            "reasoning_effort": "medium",
+                            "turns": [
+                                "CAP_TASK 第一回合定位复杂状态机边界问题并跑定向单测修复。",
+                                "CAP_TASK 第二回合补齐关联并发路径回归测试并验证全绿。",
+                                "CAP_TASK 第三回合应该因累计轮数已满 35 轮而被软上限优雅早停。",
+                            ],
+                        },
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        rv = run_runner(self.home, "validate", "--tasks", str(manifest), "--json")
+        self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
+        self.assertEqual(json.loads(rv.stdout)["valid_count"], 2)
+
+        rt = run_runner(
+            self.home, "--max-concurrency", "2", "tick",
+            "--tasks", str(manifest), "--max-target-rounds", "35",
+            "--stagger-sec", "0", "--jitter", "0",
+            "--codex-bin", str(mock_mt), "--json",
+        )
+        self.assertEqual(rt.returncode, 0, rt.stdout + rt.stderr)
+        workers = self._wait_workers_done(2, timeout=20.0)
+        by_id = {w["id"]: w for w in workers}
+        self.assertEqual(by_id["mt-full-3"]["status"], "done")
+        self.assertEqual(by_id["mt-full-3"]["completed_turns"], 3)
+        self.assertEqual(by_id["mt-full-3"]["thread_id"], tid_full)
+
+        # mt-cap-early ran Turn 1 (18 rounds) + Turn 2 (20 rounds = 38 >= 35), so Turn 3 stops gracefully as done!
+        self.assertEqual(by_id["mt-cap-early"]["status"], "done")
+        self.assertEqual(by_id["mt-cap-early"]["completed_turns"], 2)
+        self.assertEqual(by_id["mt-cap-early"].get("early_stop_reason"), "target_rounds_reached")
+
+        caps = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(self.capture_dir.glob("mt_*.json"))]
+        # Total CLI calls: 3 for mt-full-3 + 2 for mt-cap-early = 5
+        self.assertEqual(len(caps), 5)
+        for c in caps:
+            self.assertIn('model_reasoning_effort="medium"', c["args"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

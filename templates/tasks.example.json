@@ -3,7 +3,12 @@
     {
       "id": "module-a-parser-tests",
       "cwd": "/path/to/your/project",
-      "prompt": "梳理 src/parser 模块的边界输入与异常处理逻辑，修复空输入与编码边界问题，补充完整单元测试并运行全量测试验收；修改控制在 parser 与对应 tests 目录内。"
+      "reasoning_effort": "medium",
+      "turns": [
+        "梳理 src/parser 模块的边界输入与异常处理逻辑，修复空输入与编码边界问题，补充最小复现单元测试并只运行 parser 定向单测验证修复生效。",
+        "顺着 parser 首轮改动检查调用链异常分支与非 UTF-8 混合输入，补齐回归测试用例并复跑 parser 定向测试确认全部通过。",
+        "对本次改动的 parser 源码与测试文件执行轻量静态类型/语法检查及 git diff --check，清理临时文件并最后复跑定向单测验收收尾。"
+      ]
     },
     {
       "id": "module-b-cache-eviction",

@@ -969,6 +969,8 @@ class TestCodexTaskRunner(unittest.TestCase):
 
     def test_multi_turn_enforces_min_two_user_turns_and_consistent_model_flag(self) -> None:
         """即使第一回合助手轮数已超 max_target_rounds，也必须至少完成 2 个用户回合后再优雅早停；且全程透传同一 -m 模型参数。"""
+        self.assertEqual(runner.DEFAULT_MAX_TARGET_ROUNDS, 25)
+        self.assertEqual(runner.DEFAULT_MIN_SESSION_TURNS, 2)
         tid_heavy = "dddd1111-2222-4333-8444-777777777777"
         py = self.root / "mock_codex_model.py"
         code = (

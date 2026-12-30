@@ -38,7 +38,7 @@ import codex_relay_guard as guard  # noqa: E402
 
 DEFAULT_MIN_USER_TURNS = 1
 DEFAULT_MIN_ASSISTANT_ROUNDS = 15
-DEFAULT_MAX_TARGET_ROUNDS = 28
+DEFAULT_MAX_TARGET_ROUNDS = 25
 DEFAULT_MIN_SESSION_TURNS = 2
 DEFAULT_SHORT_RESCUE_WINDOW_MIN = 1440.0
 DEFAULT_RESUME_COOLDOWN_SEC = 180.0
@@ -2003,7 +2003,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--codex-bin", default=None, help="codex 可执行文件路径")
         parser.add_argument("--model", default="", help="可选：为新任务全程锁定同一模型（如 gpt-6.3-astra，单会话全回合一致、绝不中途切模型）")
         parser.add_argument("--reasoning-effort", default="", choices=("", "low", "medium", "high", "xhigh", "max", "ultra"), help="可选：覆盖新任务的默认推理档位（默认建议保持 ultra 或沿用 config.toml）")
-        parser.add_argument("--max-target-rounds", type=int, default=DEFAULT_MAX_TARGET_ROUNDS, help="多回合任务在续跑下一轮前的助手轮数软上限（默认 28，在满足最少用户回合后自然收口到约 25~35 轮）")
+        parser.add_argument("--max-target-rounds", type=int, default=DEFAULT_MAX_TARGET_ROUNDS, help="多回合任务在续跑下一轮前的助手轮数软上限（默认 25，满足最少用户回合后 ≥25 轮即自然刹车跳过第 3 轮，兼顾安全余量与周转速度）")
         parser.add_argument("--min-session-turns", type=int, default=DEFAULT_MIN_SESSION_TURNS, help="多回合任务触发软上限早停前至少完成的用户回合数（默认 2，确保满足用户 ≥ 2 轮规则）")
         parser.add_argument("--timeout", type=int, default=1800, help="单任务总超时秒数（默认 1800s）")
         parser.add_argument("--stagger-sec", type=float, default=2.5, help="同批多路启动间隔基数秒（默认 2.5s）")

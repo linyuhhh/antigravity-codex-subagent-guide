@@ -778,11 +778,12 @@ class TestCodexTaskRunner(unittest.TestCase):
         self.assertEqual(r_strict.returncode, 0, r_strict.stdout + r_strict.stderr)
         self.assertEqual([x["thread"] for x in json.loads(r_strict.stdout)["dispatched_resumes"]], [tid_interrupted_11[:12]])
 
-        # 2) 默认模式（25 分钟新鲜短单窗口）：同时救 tid_interrupted_11 与新鲜短单 tid_closed_12_fresh；
-        #    绝不碰 >=15 轮(18/28)、绝不碰超 25 分钟老短单(40min)、绝不放行缺工具单(tid_missing_tool)
+        # 2) 默认模式（24 小时可救短单窗口）：24 小时内新鲜/40 分钟前未满 15 轮短单均按 EDF 救回；
+        #    绝不碰 >=15 轮(18/28)、绝不放行缺工具单(tid_missing_tool)
         r = run_runner(
             self.home, "--max-concurrency", "4", "tick",
             "--rescue-only", "--hours", "24", "--max-resume-slots", "4",
+            "--short-rescue-window-min", "25",
             "--stagger-sec", "0", "--jitter", "0", "--codex-bin", str(mock_ok), "--json",
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -792,6 +793,15 @@ class TestCodexTaskRunner(unittest.TestCase):
             [tid_interrupted_11[:12], tid_closed_12_fresh[:12]],
         )
         self._wait_workers_done(2, codex_home=self.home)
+
+        # 3) 不传 --short-rescue-window-min（默认 24 小时）：40 分钟前的 tid_closed_12_old 也必须被拾取回补！
+        r_24h = run_runner(
+            self.home, "--max-concurrency", "4", "tick",
+            "--rescue-only", "--hours", "24", "--max-resume-slots", "4",
+            "--dry-run", "--json",
+        )
+        self.assertEqual(r_24h.returncode, 0, r_24h.stdout + r_24h.stderr)
+        self.assertEqual([x["thread"] for x in json.loads(r_24h.stdout)["dispatched_resumes"]], [tid_closed_12_old[:12]])
 
         caps = [json.loads(p.read_text(encoding="utf-8")) for p in self.capture_dir.glob("cap_*.json")]
         resume_caps = {c["args"][c["args"].index("resume") + 1]: c["args"][-1] for c in caps if "resume" in c["args"]}

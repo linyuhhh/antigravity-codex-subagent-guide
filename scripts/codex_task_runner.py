@@ -40,7 +40,7 @@ DEFAULT_MIN_USER_TURNS = 1
 DEFAULT_MIN_ASSISTANT_ROUNDS = 15
 DEFAULT_MAX_TARGET_ROUNDS = 28
 DEFAULT_MIN_SESSION_TURNS = 2
-DEFAULT_SHORT_RESCUE_WINDOW_MIN = 25.0
+DEFAULT_SHORT_RESCUE_WINDOW_MIN = 1440.0
 DEFAULT_RESUME_COOLDOWN_SEC = 180.0
 DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD = 3
 VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
@@ -912,8 +912,8 @@ def cmd_tick(args: argparse.Namespace) -> int:
 
         # Build guard plan using the exact same concurrency/breaker/filter semantics as codex_relay_guard.py
         # 始终保持 only_interrupted=True（绝不卸掉缺工具历史与末轮 429 保护）；
-        # 同时默认开启 25 分钟新鲜短会话窗口（allow_fresh_short_min），自动救回刚正常收尾但严格 < 15 轮的新鲜短单，
-        # 绝不重跑 >= 15 轮已合格单，也绝不挖超过 25 分钟（临近/已过站方 30 分钟结算线）的陈年旧短单。
+        # 同时默认开启 24 小时短会话回补窗口（allow_fresh_short_min=1440），确保 24 小时内所有严格 < 15 轮且可救的短单均按 EDF 优先回补，
+        # 绝不重跑 >= 15 轮已合格单，并受零进展立即熔断 + 冷却 + 总次数封顶保护。
         only_interrupted = True
         short_win_raw = float(getattr(args, "short_rescue_window_min", DEFAULT_SHORT_RESCUE_WINDOW_MIN) or 0.0)
         if args.verified_only or args.interrupted_only:
@@ -1763,7 +1763,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--max-launch-per-tick", type=int, default=0, help="单轮最多新拉起多少路（0=按空槽全部错峰拉起）")
         parser.add_argument("--verified-only", action="store_true", help="日常安全锁：仅派发已通过 record-review 核实的中断单")
         parser.add_argument("--interrupted-only", action="store_true", help="严格仅回补中途断流会话（关闭新鲜短会话自动救回）")
-        parser.add_argument("--short-rescue-window-min", type=float, default=DEFAULT_SHORT_RESCUE_WINDOW_MIN, help="自动救回刚正常收尾且严格 < 15 轮的新鲜短会话窗口分钟数（默认 25 分钟，0=关闭；绝不碰 >=15 轮或已过结算线老短单，也不降级缺工具/429 保护）")
+        parser.add_argument("--short-rescue-window-min", type=float, default=DEFAULT_SHORT_RESCUE_WINDOW_MIN, help="自动救回正常收尾且严格 < 15 轮可救短会话的回溯分钟数（默认 1440 分钟即 24 小时，0=关闭；绝不碰 >=15 轮已合格单，也不降级缺工具/429 保护与零进展熔断）")
         parser.add_argument("--resume-cooldown-sec", type=float, default=DEFAULT_RESUME_COOLDOWN_SEC, help="同一会话回补未达标后的冷却退避秒数（默认 180s，彻底杜绝 watch 每分钟反复空重派）")
         parser.add_argument("--max-total-resumes-per-thread", type=int, default=DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD, help="同一会话累计未达标回补总次数上限（默认 3；已闭合短单零进展 1 次即停、最多 2 次）")
         parser.add_argument("--include-closed-short", action="store_true", help="兼容开关：显式确保开启新鲜短会话救回（仍受窗口与缺工具/429 安全保护）")

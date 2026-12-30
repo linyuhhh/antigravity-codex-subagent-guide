@@ -38,8 +38,10 @@ import codex_relay_guard as guard  # noqa: E402
 
 DEFAULT_MIN_USER_TURNS = 1
 DEFAULT_MIN_ASSISTANT_ROUNDS = 15
-DEFAULT_MAX_TARGET_ROUNDS = 35
+DEFAULT_MAX_TARGET_ROUNDS = 28
+DEFAULT_MIN_SESSION_TURNS = 2
 VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
+_RE_VALID_MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
 _RE_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
 _RE_SESSION_ID_LINE = re.compile(
     r"(?:session[_\s-]*id|thread[_\s-]*id)\s*[:=]\s*['\"]?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
@@ -367,6 +369,7 @@ def load_tasks_manifest(path_str: str) -> tuple[list[dict[str, Any]], list[dict[
         raw_turns = item.get("turns")
         prompt = str(item.get("prompt") or "").strip()
         effort = str(item.get("reasoning_effort") or "").strip().lower()
+        model_name = str(item.get("model") or "").strip()
         handoff_file = str(item.get("handoff_file") or "HANDOFF.md").strip()
 
         if not tid or len(tid) > 80 or not re.fullmatch(r"[A-Za-z0-9._-]+", tid):
@@ -382,6 +385,13 @@ def load_tasks_manifest(path_str: str) -> tuple[list[dict[str, Any]], list[dict[
                 "code": "invalid_reasoning_effort",
                 "task": tid,
                 "message": f"reasoning_effort 必须为 {sorted(VALID_REASONING_EFFORTS)} 之一。",
+            })
+            continue
+        if model_name and not _RE_VALID_MODEL_NAME.fullmatch(model_name):
+            issues.append({
+                "code": "invalid_model_name",
+                "task": tid,
+                "message": "model 名称格式不合法（仅允许字母/数字及 . _ : / -，最长 80 字符）。",
             })
             continue
 
@@ -451,6 +461,7 @@ def load_tasks_manifest(path_str: str) -> tuple[list[dict[str, Any]], list[dict[
             "prompt": prompt,
             "turns": turns_list,
             "reasoning_effort": effort,
+            "model": model_name,
             "prompt_sha256": fp,
             "handoff_file": handoff_file,
         })
@@ -1117,12 +1128,13 @@ def cmd_tick(args: argparse.Namespace) -> int:
             stagger_idx += 1
             task_turns = [_clean_turn_prompt(t) for t in (task.get("turns") or [wrap_task_prompt(task, raw_prompt=args.raw_prompt)])]
             eff_effort = str(task.get("reasoning_effort") or getattr(args, "reasoning_effort", "") or "").strip().lower()
+            eff_model = str(task.get("model") or getattr(args, "model", "") or "").strip()
             if not args.dry_run:
                 prompt_tmp_dir = guard.resolve_guard_dir(eff_home) / "runner_prompts"
                 prompt_tmp_dir.mkdir(parents=True, exist_ok=True)
                 pfile = prompt_tmp_dir / f"{task['task_key']}.json"
                 pfile.write_text(
-                    json.dumps({"turns": task_turns, "reasoning_effort": eff_effort}, ensure_ascii=False),
+                    json.dumps({"turns": task_turns, "reasoning_effort": eff_effort, "model": eff_model}, ensure_ascii=False),
                     encoding="utf-8",
                 )
                 if os.name != "nt":
@@ -1143,6 +1155,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "total_turns": len(task_turns),
                     "completed_turns": 0,
                     "reasoning_effort": eff_effort,
+                    "model": eff_model,
                     "started_at": time.time(),
                     "started_str": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "attempts": attempts,
@@ -1158,9 +1171,12 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "--timeout", str(args.timeout),
                     "--delay", str(delay),
                     "--max-target-rounds", str(getattr(args, "max_target_rounds", DEFAULT_MAX_TARGET_ROUNDS)),
+                    "--min-session-turns", str(getattr(args, "min_session_turns", DEFAULT_MIN_SESSION_TURNS)),
                 ])
                 if eff_effort:
                     wcmd.extend(["--reasoning-effort", eff_effort])
+                if eff_model:
+                    wcmd.extend(["--model", eff_model])
                 if args.no_full_access:
                     wcmd.append("--no-full-access")
                 _spawn_detached(wcmd, env)
@@ -1168,6 +1184,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 "id": task["id"],
                 "turns": len(task_turns),
                 "reasoning_effort": eff_effort,
+                "model": eff_model,
                 "attempts": attempts,
                 "delay_sec": delay,
             })
@@ -1266,19 +1283,23 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             raw_payload = pfile.read_text(encoding="utf-8")
             turns_list: list[str] = []
             payload_effort = ""
+            payload_model = ""
             if raw_payload.lstrip().startswith("{"):
                 try:
                     parsed = json.loads(raw_payload)
                     if isinstance(parsed, dict) and isinstance(parsed.get("turns"), list):
                         turns_list = [_clean_turn_prompt(str(x)) for x in parsed["turns"] if str(x or "").strip()]
                         payload_effort = str(parsed.get("reasoning_effort") or "").strip().lower()
+                        payload_model = str(parsed.get("model") or "").strip()
                 except ValueError:
                     turns_list = []
             if not turns_list:
                 turns_list = [raw_payload]
 
             effort = str(getattr(args, "reasoning_effort", "") or payload_effort or "").strip().lower()
+            model_name = str(getattr(args, "model", "") or payload_model or "").strip()
             max_target_rounds = max(0, int(getattr(args, "max_target_rounds", DEFAULT_MAX_TARGET_ROUNDS)))
+            min_session_turns = max(1, int(getattr(args, "min_session_turns", DEFAULT_MIN_SESSION_TURNS)))
             is_multi_turn = len(turns_list) > 1
 
             env = os.environ.copy()
@@ -1301,18 +1322,23 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                         rc = 8 if brk_mid["state"] == "HALT_403" else 7
                         combined = f"breaker_{brk_mid['state'].lower()}"
                         break
-                    # Check rollout rounds: if already reached target rounds or handoff cap, stop cleanly as done
+                    # Check rollout rounds: hard safety caps always stop; target_rounds soft cap stops only after min_session_turns (>=2)
                     prog = _inspect_thread_progress(args.codex_home, thread_id)
                     if prog:
                         last_assistant_rounds = int(prog.get("assistant_rounds") or 0)
                         rec["last_assistant_rounds"] = last_assistant_rounds
-                        if (
-                            (max_target_rounds > 0 and last_assistant_rounds >= max_target_rounds)
-                            or prog.get("handoff_recommended")
+                        hard_cap = bool(
+                            prog.get("handoff_recommended")
                             or prog.get("capped_100")
                             or prog.get("context_wall_hit")
-                        ):
-                            early_stop_reason = "target_rounds_reached"
+                        )
+                        soft_cap = (
+                            max_target_rounds > 0
+                            and last_assistant_rounds >= max_target_rounds
+                            and completed_turns >= min_session_turns
+                        )
+                        if hard_cap or soft_cap:
+                            early_stop_reason = "handoff_or_context_cap" if hard_cap else "target_rounds_reached"
                             rc = 0
                             break
 
@@ -1326,6 +1352,8 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                     cmd = [args.codex_bin, "exec", "-C", args.cwd, "--skip-git-repo-check"]
                     if is_multi_turn:
                         cmd.append("--json")
+                    if model_name:
+                        cmd.extend(["-m", model_name])
                     if effort:
                         cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
                     if not args.no_full_access:
@@ -1334,6 +1362,8 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                     popen_cwd = None
                 else:
                     cmd = [args.codex_bin, "exec", "resume", thread_id, "--skip-git-repo-check"]
+                    if model_name:
+                        cmd.extend(["-m", model_name])
                     if effort:
                         cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
                     if not args.no_full_access:
@@ -1387,6 +1417,10 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                         break
                 else:
                     _atomic_write_json(wpath, rec)
+            if rc == 0 and thread_id:
+                final_prog = _inspect_thread_progress(args.codex_home, thread_id)
+                if final_prog:
+                    rec["last_assistant_rounds"] = int(final_prog.get("assistant_rounds") or 0)
         finally:
             guard.release_concurrency_slot(slot_path)
 
@@ -1705,8 +1739,10 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--handoff-tokens", type=int, default=guard.DEFAULT_HANDOFF_TOKENS)
         parser.add_argument("--skip-subagent", action="store_true")
         parser.add_argument("--codex-bin", default=None, help="codex 可执行文件路径")
-        parser.add_argument("--reasoning-effort", default="", choices=("", "low", "medium", "high", "xhigh", "max", "ultra"), help="可选：覆盖新任务的默认推理档位（如 medium 提速到约 10 分钟）")
-        parser.add_argument("--max-target-rounds", type=int, default=DEFAULT_MAX_TARGET_ROUNDS, help="多回合任务在续跑下一轮前的助手轮数软上限（默认 35，已达标则自然收尾不拖时长）")
+        parser.add_argument("--model", default="", help="可选：为新任务全程锁定同一模型（如 gpt-6.3-astra，单会话全回合一致、绝不中途切模型）")
+        parser.add_argument("--reasoning-effort", default="", choices=("", "low", "medium", "high", "xhigh", "max", "ultra"), help="可选：覆盖新任务的默认推理档位（默认建议保持 ultra 或沿用 config.toml）")
+        parser.add_argument("--max-target-rounds", type=int, default=DEFAULT_MAX_TARGET_ROUNDS, help="多回合任务在续跑下一轮前的助手轮数软上限（默认 28，在满足最少用户回合后自然收口到约 25~35 轮）")
+        parser.add_argument("--min-session-turns", type=int, default=DEFAULT_MIN_SESSION_TURNS, help="多回合任务触发软上限早停前至少完成的用户回合数（默认 2，确保满足用户 ≥ 2 轮规则）")
         parser.add_argument("--timeout", type=int, default=1800, help="单任务总超时秒数（默认 1800s）")
         parser.add_argument("--stagger-sec", type=float, default=2.5, help="同批多路启动间隔基数秒（默认 2.5s）")
         parser.add_argument("--jitter", type=float, default=1.5, help="随机抖动秒数（默认 1.5s）")
@@ -1734,8 +1770,10 @@ def build_parser() -> argparse.ArgumentParser:
     pnw.add_argument("--prompt-file", required=True)
     pnw.add_argument("--cwd", required=True)
     pnw.add_argument("--codex-bin", required=True)
+    pnw.add_argument("--model", default="")
     pnw.add_argument("--reasoning-effort", default="")
     pnw.add_argument("--max-target-rounds", type=int, default=DEFAULT_MAX_TARGET_ROUNDS)
+    pnw.add_argument("--min-session-turns", type=int, default=DEFAULT_MIN_SESSION_TURNS)
     pnw.add_argument("--timeout", type=int, default=1800)
     pnw.add_argument("--delay", type=float, default=0.0)
     pnw.add_argument("--no-full-access", action="store_true")

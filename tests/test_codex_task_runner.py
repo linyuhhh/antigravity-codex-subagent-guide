@@ -929,6 +929,100 @@ class TestCodexTaskRunner(unittest.TestCase):
         for c in caps:
             self.assertIn('model_reasoning_effort="medium"', c["args"])
 
+    def test_multi_turn_enforces_min_two_user_turns_and_consistent_model_flag(self) -> None:
+        """即使第一回合助手轮数已超 max_target_rounds，也必须至少完成 2 个用户回合后再优雅早停；且全程透传同一 -m 模型参数。"""
+        tid_heavy = "dddd1111-2222-4333-8444-777777777777"
+        py = self.root / "mock_codex_model.py"
+        code = (
+            "import json, pathlib, sys, time\n"
+            f"cap_dir = pathlib.Path({str(self.capture_dir)!r})\n"
+            f"sdir = pathlib.Path({str(self.sessions)!r})\n"
+            f"tid = {tid_heavy!r}\n"
+            "args = sys.argv[1:]\n"
+            "idx = len(list(cap_dir.glob('m2_*.json')))\n"
+            "(cap_dir / f'm2_{idx}_{int(time.time()*1000)}.json').write_text(json.dumps({'args': args}, ensure_ascii=False), encoding='utf-8')\n"
+            "p = sdir / f'rollout-{tid}.jsonl'\n"
+            "if 'resume' not in args:\n"
+            "    rows = [\n"
+            "        {'type': 'session_meta', 'payload': {'id': tid, 'cwd': str(pathlib.Path.cwd()), 'source': 'exec'}},\n"
+            "        {'type': 'turn_context', 'payload': {'turn': 0}},\n"
+            "        {'type': 'event_msg', 'payload': {'type': 'task_started'}},\n"
+            "    ]\n"
+            "    for i in range(30):\n"
+            "        rows.append({'type': 'token_usage_record', 'payload': {'total_tokens': (i + 1) * 100}})\n"
+            "        rows.append({'type': 'response_item', 'payload': {'type': 'custom_tool_call', 'call_id': f'h1_{i}'}})\n"
+            "        rows.append({'type': 'response_item', 'payload': {'type': 'custom_tool_call_output', 'call_id': f'h1_{i}'}})\n"
+            "    rows.append({'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': 't1 done'}})\n"
+            "    rows.append({'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': 't1 done'}})\n"
+            "    p.write_text('\\n'.join(json.dumps(r) for r in rows) + '\\n', encoding='utf-8')\n"
+            "    print(json.dumps({'type': 'thread.started', 'thread_id': tid}))\n"
+            "else:\n"
+            "    with p.open('a', encoding='utf-8') as fh:\n"
+            "        fh.write(json.dumps({'type': 'turn_context', 'payload': {'turn': 1}}) + '\\n')\n"
+            "        fh.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'task_started'}}) + '\\n')\n"
+            "        for i in range(5):\n"
+            "            fh.write(json.dumps({'type': 'token_usage_record', 'payload': {'total_tokens': 5000 + i}}) + '\\n')\n"
+            "            fh.write(json.dumps({'type': 'response_item', 'payload': {'type': 'custom_tool_call', 'call_id': f'h2_{i}'}}) + '\\n')\n"
+            "            fh.write(json.dumps({'type': 'response_item', 'payload': {'type': 'custom_tool_call_output', 'call_id': f'h2_{i}'}}) + '\\n')\n"
+            "        fh.write(json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': 't2 done'}}) + '\\n')\n"
+            "        fh.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': 't2 done'}}) + '\\n')\n"
+            "    print('resumed ok')\n"
+            "sys.exit(0)\n"
+        )
+        py.write_text(code, encoding="utf-8")
+        if os.name == "nt":
+            mock_bin = self.root / "mock_codex_model.cmd"
+            mock_bin.write_text(f'@echo off\r\n"{sys.executable}" -B "{py}" %*\r\n', encoding="utf-8")
+        else:
+            mock_bin = self.root / "mock_codex_model.sh"
+            mock_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{py}" "$@"\n', encoding="utf-8")
+            mock_bin.chmod(0o755)
+
+        manifest = self.root / "tasks_model_min2.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "mt-min2-ultra",
+                            "cwd": str(self.proj),
+                            "model": "gpt-6.3-astra",
+                            "reasoning_effort": "ultra",
+                            "turns": [
+                                "只读排查目标模块边界问题并确认现有定向单测基线，暂不改源码。",
+                                "实施最小源码修复并跑定向单测验证核心问题已解决。",
+                                "补充边界回归测试并修通全部新增用例。",
+                                "执行轻量静态检查与 diff 核对完成验收收尾。",
+                            ],
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        rt = run_runner(
+            self.home, "--max-concurrency", "2", "tick",
+            "--tasks", str(manifest), "--max-target-rounds", "28",
+            "--stagger-sec", "0", "--jitter", "0",
+            "--codex-bin", str(mock_bin), "--json",
+        )
+        self.assertEqual(rt.returncode, 0, rt.stdout + rt.stderr)
+        workers = self._wait_workers_done(1, timeout=20.0)
+        w = workers[0]
+        self.assertEqual(w["status"], "done")
+        # Turn 1 hit 30 >= 28, but min_session_turns=2 forces Turn 2 to run; Turn 3 then stops gracefully!
+        self.assertEqual(w["completed_turns"], 2)
+        self.assertEqual(w.get("early_stop_reason"), "target_rounds_reached")
+        self.assertEqual(w.get("last_assistant_rounds"), 35)
+        self.assertEqual(w.get("model"), "gpt-6.3-astra")
+        caps = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(self.capture_dir.glob("m2_*.json"))]
+        self.assertEqual(len(caps), 2)
+        for c in caps:
+            self.assertIn("-m", c["args"])
+            self.assertEqual(c["args"][c["args"].index("-m") + 1], "gpt-6.3-astra")
+            self.assertIn('model_reasoning_effort="ultra"', c["args"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

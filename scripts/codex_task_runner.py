@@ -42,6 +42,7 @@ DEFAULT_MAX_TARGET_ROUNDS = 28
 DEFAULT_MIN_SESSION_TURNS = 2
 DEFAULT_SHORT_RESCUE_WINDOW_MIN = 1440.0
 DEFAULT_RESUME_COOLDOWN_SEC = 180.0
+DEFAULT_FINISH_GRACE_SEC = 60.0
 DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD = 3
 VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 _RE_VALID_MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
@@ -52,12 +53,12 @@ _RE_SESSION_ID_LINE = re.compile(
 )
 
 DEFAULT_RESUME_PROMPT = (
-    "刚才连接中断，请检查当前工作区已有的改动和进度，继续完成原任务中尚未完成的实现、验证与测试，"
-    "确认无遗漏问题后给出最终结果摘要。"
+    "刚才连接中断，请先运行 git status 与 git diff 检查当前工作区已有的改动和进度，继续完成原任务中尚未完成的实现、回归测试与定向验证，"
+    "确认无遗漏问题后输出修改文件清单与实测通过摘要。"
 )
 DEFAULT_SHORT_FOLLOWUP_PROMPT = (
-    "请顺着刚才的改动继续核查关联调用链与次级异常边界，补充遗漏的定向回归单元测试并执行轻量静态与 git diff 检查，"
-    "修通发现的问题后更新最终结果摘要。"
+    "请先运行 git status 与 git diff 复核你刚改动的所有文件，顺着关联调用链逐项排查边界异常、空值与错误处理缺口，"
+    "在对应测试文件中补充新的可复现回归用例，运行本模块定向单元测试与轻量静态/类型检查并修通所有报错或告警，最后输出修改文件清单与实测通过日志。"
 )
 
 
@@ -486,6 +487,83 @@ def _clean_turn_prompt(text: str) -> str:
     return re.sub(r"[\r\n]+", " ", text.strip())
 
 
+def _norm_cwd_key(cwd: str) -> str:
+    s = str(cwd or "").strip()
+    if not s:
+        return ""
+    return os.path.normcase(os.path.normpath(os.path.abspath(s)))
+
+
+def _safe_task_summary(text: str, limit: int = 220) -> str:
+    s = _clean_turn_prompt(text)
+    if not s or guard.detect_secret_hits(s) > 0:
+        return ""
+    return (s[:limit].rstrip() + "…") if len(s) > limit else s
+
+
+def _build_resume_prompt_for_item(
+    item: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    tasks_by_id: dict[str, dict[str, Any]],
+    unique_task_by_cwd: dict[str, dict[str, Any]],
+    worker_by_tid: dict[str, dict[str, Any]],
+) -> tuple[str, str]:
+    """Build a concrete, task-grounded, tool-driving resume prompt (zero generic filler).
+    Returns (prompt_text, prompt_source).
+    """
+    is_short = item.get("status") == "NEED_RESUME"
+    custom_resume = args.resume_prompt != DEFAULT_RESUME_PROMPT
+    if custom_resume:
+        return args.resume_prompt, "custom_resume_prompt"
+
+    tid = str(item.get("thread_id") or "").lower()
+    wrec = worker_by_tid.get(tid) or {}
+    matched_task: dict[str, Any] | None = None
+    wid = str(wrec.get("id") or "")
+    if wid and wid in tasks_by_id:
+        matched_task = tasks_by_id[wid]
+    elif item.get("cwd"):
+        matched_task = unique_task_by_cwd.get(_norm_cwd_key(str(item.get("cwd") or "")))
+
+    # 1) If matched task has remaining unused V3 multi-turn stages, continue directly with the real next stage!
+    turns_pool: list[str] = []
+    if matched_task and isinstance(matched_task.get("turns"), list):
+        turns_pool = [str(x) for x in matched_task["turns"] if str(x or "").strip()]
+    elif isinstance(wrec.get("turns"), list):
+        turns_pool = [str(x) for x in wrec["turns"] if str(x or "").strip()]
+    comp_turns = int(wrec.get("completed_turns") or 0)
+    if len(turns_pool) > 1 and 0 < comp_turns < len(turns_pool):
+        nxt = _clean_turn_prompt(turns_pool[comp_turns])
+        if nxt and guard.detect_secret_hits(nxt) == 0:
+            return nxt, f"task_next_turn_{comp_turns + 1}"
+
+    # 2) Otherwise anchor the follow-up to the exact original task summary so the model performs real tool work
+    raw_summary = ""
+    if matched_task:
+        raw_summary = str(matched_task.get("prompt") or "")
+    elif wrec.get("prompt_preview"):
+        raw_summary = str(wrec.get("prompt_preview") or "")
+    task_summary = _safe_task_summary(raw_summary)
+
+    if task_summary:
+        if is_short:
+            return (
+                f"围绕原任务「{task_summary}」继续深化验证：请先用 git status 与 git diff 复核当前改动，"
+                "顺着关联调用链逐项排查边界异常、空值与错误处理缺口，在对应测试文件中补充新的可复现回归用例，"
+                "运行本模块定向单元测试与轻量静态/类型检查并修通所有报错或告警，最后输出改动文件清单与实测日志。"
+            ), "task_grounded_short_followup"
+        return (
+            f"刚才处理原任务「{task_summary}」时连接中断：请先用 git status 与 git diff 检查工作区已有改动与进度，"
+            "接着继续完成该任务尚未收尾的源码修改、边界回归单测编写与本模块定向测试/静态验证，"
+            "修通全部问题后输出改动清单与实测结果。"
+        ), "task_grounded_interrupted_resume"
+
+    if is_short:
+        return getattr(args, "short_followup_prompt", DEFAULT_SHORT_FOLLOWUP_PROMPT), "default_short_followup"
+    return args.resume_prompt, "default_resume_prompt"
+
+
 def _extract_thread_id_from_output(stdout_text: str, stderr_text: str) -> str:
     """Extract Codex thread_id from --json JSONL stdout or plain CLI stdout/stderr."""
     for line in (stdout_text or "").splitlines():
@@ -802,6 +880,8 @@ def cmd_switch_account(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
+    if getattr(args, "env_file", None):
+        _load_env_file_into_environ(args.env_file)
     try:
         base_home, eff_home, acct = _resolve_runner_account(args, auto_create=False)
     except (KeyError, ValueError) as exc:
@@ -826,25 +906,93 @@ def cmd_status(args: argparse.Namespace) -> int:
     slot_recs = guard.list_active_concurrency_slots(str(base_home))
     extra = _count_live_uncounted_workers(workers + sib_workers, active_procs, reserved_all)
     occupied = max(guard.occupied_slots(active_procs, reserved_all, slot_recs), len(slot_recs)) + extra
+    effective_cap = min(args.max_concurrency, int(brk.get("recommended_max_concurrency") or args.max_concurrency)) if brk.get("state") != "HALT_403" else 0
 
+    cur_boot = guard.get_boot_id()
     by_status: dict[str, int] = {}
+    stale_prior_boot_count = 0
     new_workers = []
     resume_workers = []
+    all_workers_timeline = []
     for w in workers:
         st = str(w.get("status") or "unknown")
         by_status[st] = by_status.get(st, 0) + 1
+        is_prior_boot_stale = bool(st == "stale_exited" and w.get("boot_id") and str(w.get("boot_id")) != cur_boot)
+        if is_prior_boot_stale:
+            stale_prior_boot_count += 1
+        sort_ts = max(float(w.get("finished_at") or 0.0), float(w.get("started_at") or 0.0))
         item_view = {
+            "kind": w.get("kind", ""),
             "id": w.get("id", ""),
             "status": st,
+            "attempts": int(w.get("attempts") or 0),
             "exit_code": w.get("exit_code"),
             "error_kind": w.get("error_kind", ""),
             "started_str": w.get("started_str", ""),
             "finished_str": w.get("finished_str", ""),
+            "_sort_ts": sort_ts,
+            "_prior_stale": is_prior_boot_stale,
         }
         if w.get("kind") == "new":
             new_workers.append(item_view)
         elif w.get("kind") == "resume":
             resume_workers.append(item_view)
+        all_workers_timeline.append(item_view)
+
+    def _strip_internal(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+        ordered = sorted(items, key=lambda x: (x["_sort_ts"], x.get("started_str") or ""), reverse=True)[:limit]
+        return [{k: v for k, v in it.items() if not k.startswith("_")} for it in ordered]
+
+    # Transparent resume queue & policy overview (same exact filters as tick/watch)
+    short_win = float(getattr(args, "short_rescue_window_min", DEFAULT_SHORT_RESCUE_WINDOW_MIN) or 0.0)
+    rcool = float(getattr(args, "resume_cooldown_sec", DEFAULT_RESUME_COOLDOWN_SEC) or 0.0)
+    fgrace = float(getattr(args, "finish_grace_sec", DEFAULT_FINISH_GRACE_SEC) or 0.0)
+    hours_win = float(getattr(args, "hours", 24.0) or 24.0)
+    resume_overview: dict[str, Any] = {
+        "short_rescue_enabled": short_win > 0.0,
+        "short_rescue_window_min": short_win,
+        "resume_cooldown_sec": rcool,
+        "finish_grace_sec": fgrace,
+        "candidates_total": 0,
+        "eligible_now": 0,
+        "blocked_by_reason": {},
+        "unrecoverable_retry_cap": 0,
+    }
+    if eff_exists and (pathlib.Path(eff_home) / "sessions").is_dir():
+        try:
+            st_plan_ns = argparse.Namespace(
+                codex_home=eff_home,
+                min_user_turns=DEFAULT_MIN_USER_TURNS,
+                min_assistant_rounds=DEFAULT_MIN_ASSISTANT_ROUNDS,
+                enforce_min_rounds=False,
+                enforce_window_min=0.0,
+                max_concurrency=args.max_concurrency,
+                active_grace_sec=300,
+                handoff_rounds=guard.DEFAULT_HANDOFF_ROUNDS,
+                handoff_tokens=guard.DEFAULT_HANDOFF_TOKENS,
+                skip_subagent=False,
+                hours=hours_win,
+                verified_only=False,
+                only_under_target=False,
+                interrupted_only=True,
+                allow_fresh_short_min=short_win,
+                resume_cooldown_sec=rcool,
+                finish_grace_sec=fgrace,
+                audit_only=False,
+                audit_summary=False,
+                max_resume_slots=0,
+                reboot_warmup_concurrency=args.max_concurrency,
+            )
+            st_plan, _ = guard._build_plan_payload(st_plan_ns, after_reboot=False, purged_locks=0)
+            unrec_bd = st_plan.get("unrecoverable_breakdown") or {}
+            resume_overview.update({
+                "candidates_total": int(st_plan.get("total_resumable_candidates") or 0),
+                "eligible_now": int(st_plan.get("eligible_resume_count") or 0),
+                "blocked_by_reason": dict(st_plan.get("review_counts") or {}),
+                "unrecoverable_retry_cap": int(unrec_bd.get("retry_cap") or 0),
+            })
+        except Exception:
+            pass
 
     manifest_summary = None
     if args.tasks:
@@ -860,29 +1008,39 @@ def cmd_status(args: argparse.Namespace) -> int:
             "issue_count": len(issues),
         }
 
+    current_boot_timeline = [w for w in all_workers_timeline if not w["_prior_stale"]]
     payload = {
-        "boot_id": guard.get_boot_id(),
+        "boot_id": cur_boot,
         "account": _account_summary(acct),
         "paused": ctrl["paused"],
         "pause_reason": ctrl["reason"],
         "breaker": brk,
+        "effective_max_concurrency": effective_cap,
         "live_codex_procs": len(active_procs),
         "active_resume_locks": len(reserved),
         "active_resume_locks_all_accounts": len(reserved_all),
         "active_global_slots": len(slot_recs),
         "occupied_total_slots": occupied,
         "worker_counts": by_status,
+        "stale_exited_prior_boot_count": stale_prior_boot_count,
+        "resume_overview": resume_overview,
         "manifest": manifest_summary,
-        "recent_new_workers": sorted(new_workers, key=lambda x: x.get("started_str") or "", reverse=True)[:20],
-        "recent_resume_workers": sorted(resume_workers, key=lambda x: x.get("started_str") or "", reverse=True)[:10],
+        "recent_all_workers": _strip_internal(current_boot_timeline or all_workers_timeline, 20),
+        "recent_new_workers": _strip_internal(new_workers, 20),
+        "recent_resume_workers": _strip_internal(resume_workers, 10),
     }
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         aid = acct.get("account_id") or "-"
+        lbl = acct.get("label") or ""
+        lbl_tag = f"({lbl})" if lbl and lbl != aid else ""
         print(
-            f"[status] account={aid} | paused={ctrl['paused']} | breaker={brk['state']} | "
-            f"occupied={occupied}/{args.max_concurrency} (codex={len(active_procs)}, locks={len(reserved)}, starting={extra}) | "
+            f"[status] account={aid}{lbl_tag} [{acct.get('reason','')}] | paused={ctrl['paused']} | "
+            f"breaker={brk['state']}(cap={effective_cap}) | "
+            f"occupied={occupied}/{effective_cap} (codex={len(active_procs)}, locks={len(reserved)}, starting={extra}) | "
+            f"resume_eligible={resume_overview['eligible_now']}/{resume_overview['candidates_total']} "
+            f"(blocked={resume_overview['blocked_by_reason'] or '无'}, short_win={int(short_win)}m) | "
             f"workers={by_status}"
         )
     return 0
@@ -940,6 +1098,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 interrupted_only=only_interrupted,
                 allow_fresh_short_min=allow_fresh_short_min,
                 resume_cooldown_sec=float(getattr(args, "resume_cooldown_sec", DEFAULT_RESUME_COOLDOWN_SEC) or 0.0),
+                finish_grace_sec=float(getattr(args, "finish_grace_sec", DEFAULT_FINISH_GRACE_SEC) or 0.0),
                 audit_only=False,
                 audit_summary=False,
                 max_resume_slots=args.max_resume_slots,
@@ -1030,8 +1189,25 @@ def cmd_tick(args: argparse.Namespace) -> int:
             else remaining_after_resumes
         )
 
-        # 2) New task slots (blocked if --rescue-only, paused, or no --tasks manifest)
+        # 2) Load manifest for task-grounded resume prompts AND (when permitted) new task dispatch
         manifest_issues: list[dict[str, str]] = []
+        manifest_tasks: list[dict[str, Any]] = []
+        if args.tasks:
+            manifest_tasks, manifest_issues = load_tasks_manifest(args.tasks)
+
+        tasks_by_id = {t["id"]: t for t in manifest_tasks}
+        cwd_buckets: dict[str, list[dict[str, Any]]] = {}
+        for t in manifest_tasks:
+            ck = _norm_cwd_key(t["cwd"])
+            if ck:
+                cwd_buckets.setdefault(ck, []).append(t)
+        unique_task_by_cwd = {ck: lst[0] for ck, lst in cwd_buckets.items() if len(lst) == 1}
+        worker_by_tid = {
+            str(w.get("thread_id") or "").lower(): w
+            for w in (workers + sib_workers)
+            if w.get("kind") == "new" and str(w.get("thread_id") or "").strip()
+        }
+
         selected_new: list[dict[str, Any]] = []
         pending_count = 0
         new_block_reason = ""
@@ -1043,7 +1219,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
         elif not args.tasks:
             new_block_reason = "no_tasks_manifest"
         else:
-            tasks, manifest_issues = load_tasks_manifest(args.tasks)
+            tasks = manifest_tasks
             existing_by_id = {w.get("id"): w for w in workers if w.get("kind") == "new"}
             # Cross-account dedup: never duplicate a task already running or completed in any sibling account
             all_new_workers = [w for w in (workers + sib_workers) if w.get("kind") == "new"]
@@ -1093,10 +1269,12 @@ def cmd_tick(args: argparse.Namespace) -> int:
             wpath = worker_file_path(eff_home, wkey)
             delay = round(stagger_idx * args.stagger_sec + random.uniform(0.0, args.jitter), 2) if (args.stagger_sec > 0 or args.jitter > 0) else 0.0
             stagger_idx += 1
-            resume_prompt_for_item = (
-                getattr(args, "short_followup_prompt", DEFAULT_SHORT_FOLLOWUP_PROMPT)
-                if item.get("status") == "NEED_RESUME" and args.resume_prompt == DEFAULT_RESUME_PROMPT
-                else args.resume_prompt
+            resume_prompt_for_item, prompt_src = _build_resume_prompt_for_item(
+                item,
+                args,
+                tasks_by_id=tasks_by_id,
+                unique_task_by_cwd=unique_task_by_cwd,
+                worker_by_tid=worker_by_tid,
             )
             if not args.dry_run:
                 prev_r = _read_json(wpath) or {}
@@ -1109,6 +1287,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "boot_id": guard.get_boot_id(),
                     "worker_pid": 0,
                     "codex_pid": 0,
+                    "prompt_source": prompt_src,
                     "started_at": time.time(),
                     "started_str": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "attempts": r_attempts,
@@ -1128,6 +1307,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "--prompt", resume_prompt_for_item,
                     "--allow-fresh-short-min", str(allow_fresh_short_min),
                     "--resume-cooldown-sec", str(float(getattr(args, "resume_cooldown_sec", DEFAULT_RESUME_COOLDOWN_SEC) or 0.0)),
+                    "--finish-grace-sec", str(float(getattr(args, "finish_grace_sec", DEFAULT_FINISH_GRACE_SEC) or 0.0)),
                     "--max-total-resumes-per-thread", str(int(getattr(args, "max_total_resumes_per_thread", DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD) or 3)),
                 ])
                 if codex_bin:
@@ -1145,6 +1325,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 "thread": guard._short_thread(tid),
                 "status": item["status"],
                 "assistant_rounds": item["assistant_rounds"],
+                "prompt_source": prompt_src,
                 "delay_sec": delay,
             })
 
@@ -1174,7 +1355,10 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "kind": "new",
                     "id": task["id"],
                     "task_key": task["task_key"],
+                    "cwd": task["cwd"],
                     "prompt_sha256": task["prompt_sha256"],
+                    "prompt_preview": _safe_task_summary(task["prompt"]),
+                    "turns": task_turns if all(guard.detect_secret_hits(x) == 0 for x in task_turns) else [],
                     "status": "starting",
                     "boot_id": guard.get_boot_id(),
                     "worker_pid": 0,
@@ -1226,7 +1410,15 @@ def cmd_tick(args: argparse.Namespace) -> int:
             "effective_max_concurrency": effective_cap,
             "occupied_before_tick": occupied,
             "free_slots_before_tick": free_slots,
+            "resume_policy": {
+                "short_rescue_enabled": allow_fresh_short_min > 0.0,
+                "short_rescue_window_min": allow_fresh_short_min,
+                "resume_cooldown_sec": float(getattr(args, "resume_cooldown_sec", DEFAULT_RESUME_COOLDOWN_SEC) or 0.0),
+                "finish_grace_sec": float(getattr(args, "finish_grace_sec", DEFAULT_FINISH_GRACE_SEC) or 0.0),
+            },
+            "resume_candidates_total": int(plan.get("total_resumable_candidates") or 0),
             "resume_queue_available": len(resume_candidates),
+            "resume_blocked_by_reason": dict(plan.get("review_counts") or {}),
             "dispatched_resumes": dispatched_resumes,
             "pending_new_tasks_before_tick": pending_count,
             "dispatched_new_tasks": dispatched_new,
@@ -1527,6 +1719,9 @@ def cmd_run_resume_worker(args: argparse.Namespace) -> int:
     rcool = float(getattr(args, "resume_cooldown_sec", 0.0) or 0.0)
     if rcool > 0.0:
         cmd.extend(["--resume-cooldown-sec", str(rcool)])
+    fgrace = float(getattr(args, "finish_grace_sec", 0.0) or 0.0)
+    if fgrace > 0.0:
+        cmd.extend(["--finish-grace-sec", str(fgrace)])
     if args.only_under_target:
         cmd.append("--only-under-target")
     if args.no_full_access:
@@ -1749,8 +1944,13 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--json", action="store_true", help="输出 JSON")
     pr.set_defaults(func=cmd_resume_dispatch)
 
-    ps = sub.add_parser("status", help="只读查看当前并发占槽、暂停状态、熔断器与任务进度")
+    ps = sub.add_parser("status", help="只读查看当前并发占槽、暂停状态、熔断器、短单回补状态与任务进度")
     ps.add_argument("--tasks", default=None, help="可选：同时统计该清单剩余待派发任务数")
+    ps.add_argument("--hours", type=float, default=24.0, help="回补候选统计回溯小时数（默认 24）")
+    ps.add_argument("--env-file", default=None, help="可选：安全加载 KEY=VALUE 密钥文件定位账号（不传也自动回退到最近活跃账号）")
+    ps.add_argument("--short-rescue-window-min", type=float, default=DEFAULT_SHORT_RESCUE_WINDOW_MIN, help="短单回补窗口分钟数（默认 1440）")
+    ps.add_argument("--resume-cooldown-sec", type=float, default=DEFAULT_RESUME_COOLDOWN_SEC, help="回补冷却退避秒数（默认 180）")
+    ps.add_argument("--finish-grace-sec", type=float, default=DEFAULT_FINISH_GRACE_SEC, help="刚结束结算宽限秒数（默认 60）")
     ps.add_argument("--json", action="store_true", help="输出结构化 JSON")
     ps.set_defaults(func=cmd_status)
 
@@ -1765,6 +1965,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--interrupted-only", action="store_true", help="严格仅回补中途断流会话（关闭新鲜短会话自动救回）")
         parser.add_argument("--short-rescue-window-min", type=float, default=DEFAULT_SHORT_RESCUE_WINDOW_MIN, help="自动救回正常收尾且严格 < 15 轮可救短会话的回溯分钟数（默认 1440 分钟即 24 小时，0=关闭；绝不碰 >=15 轮已合格单，也不降级缺工具/429 保护与零进展熔断）")
         parser.add_argument("--resume-cooldown-sec", type=float, default=DEFAULT_RESUME_COOLDOWN_SEC, help="同一会话回补未达标后的冷却退避秒数（默认 180s，彻底杜绝 watch 每分钟反复空重派）")
+        parser.add_argument("--finish-grace-sec", type=float, default=DEFAULT_FINISH_GRACE_SEC, help="正常收尾短会话刚结束后的结算宽限秒数（默认 60s，宽限期内不重复派回补）")
         parser.add_argument("--max-total-resumes-per-thread", type=int, default=DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD, help="同一会话累计未达标回补总次数上限（默认 3；已闭合短单零进展 1 次即停、最多 2 次）")
         parser.add_argument("--include-closed-short", action="store_true", help="兼容开关：显式确保开启新鲜短会话救回（仍受窗口与缺工具/429 安全保护）")
         parser.add_argument("--only-under-target", action="store_true", help="仅回补低于 15 轮的候选")
@@ -1835,6 +2036,7 @@ def build_parser() -> argparse.ArgumentParser:
     prw.add_argument("--interrupted-only", action="store_true")
     prw.add_argument("--allow-fresh-short-min", type=float, default=0.0)
     prw.add_argument("--resume-cooldown-sec", type=float, default=0.0)
+    prw.add_argument("--finish-grace-sec", type=float, default=0.0)
     prw.add_argument("--max-total-resumes-per-thread", type=int, default=DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD)
     prw.add_argument("--only-under-target", action="store_true")
     prw.add_argument("--no-full-access", action="store_true")

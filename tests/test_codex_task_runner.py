@@ -1147,6 +1147,106 @@ class TestCodexTaskRunner(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
         self.assertEqual(json.loads(r2.stdout)["dispatched_resumes"], [])
 
+    def test_muse_field_bugs_status_active_fallback_breaker_nonzero_task_grounded_resume_and_finish_grace(self) -> None:
+        """覆盖 Muse 线上复盘全部 4 类新坑：
+        1) status 不传密钥/账号时自动回退到当前 active_account（绝不再误读基础空账号导致 paused 口径相反）；
+        2) breaker 恢复后落盘 recommended_max_concurrency 绝不写 0；
+        3) 刚结束(<60s)短会话受 finish_grace 保护，并在 status/tick 的 blocked_by_reason 里明确公示原因；
+        4) 回补已过宽限期的短会话时自动从 --tasks 清单注入原任务具体内容（驱动模型真干活涨轮数）。
+        """
+        self._write_clean_relay_config("TEST_MUSE_KEY")
+        env_a = {"TEST_MUSE_KEY": "muse_acct_primary_val"}
+        env_b = {"TEST_MUSE_KEY": "muse_acct_second_val"}
+        self.assertEqual(run_runner(self.home, "accounts", "--bind-primary", "--json", extra_env=env_a).returncode, 0)
+        r_sw = run_runner(self.home, "switch-account", "--label", "acc2", "--json", extra_env=env_b)
+        self.assertEqual(r_sw.returncode, 0, r_sw.stdout + r_sw.stderr)
+        iso_b = pathlib.Path(json.loads(r_sw.stdout)["account"]["effective_home"])
+
+        # 暂停 acc2 并触发一次 record_success 验证磁盘 breaker 不写 0
+        self.assertEqual(run_runner(self.home, "pause", "--reason", "muse_hold", "--json", extra_env=env_b).returncode, 0)
+        guard.record_success(str(iso_b), 2)
+        raw_brk = json.loads(guard.breaker_path(str(iso_b)).read_text(encoding="utf-8"))
+        self.assertEqual(raw_brk["recommended_max_concurrency"], 2)
+
+        # 不传 env_b、不传 --account 调 status -> 必须自动落到当前活跃账号 acc2 且 paused=True！
+        r_st_noenv = run_runner(self.home, "--max-concurrency", "2", "status", "--json")
+        self.assertEqual(r_st_noenv.returncode, 0, r_st_noenv.stdout + r_st_noenv.stderr)
+        dst = json.loads(r_st_noenv.stdout)
+        self.assertEqual(dst["account"]["label"], "acc2")
+        self.assertEqual(dst["account"]["reason"], "active_account_fallback_no_key_in_env")
+        self.assertTrue(dst["paused"])
+        self.assertEqual(dst["effective_max_concurrency"], 2)
+
+        # 构造两个短会话：一个刚结束 15 秒（应被 finish_grace 拦截），一个已结束 180 秒（应带原任务内容回补）
+        proj_grace = self.root / "proj_grace"
+        proj_ready = self.root / "proj_ready"
+        proj_grace.mkdir(parents=True, exist_ok=True)
+        proj_ready.mkdir(parents=True, exist_ok=True)
+        t_grace = "aaaa9901-0000-4000-8000-999999999999"
+        t_ready = "aaaa9902-0000-4000-8000-999999999999"
+
+        def make_short_closed(tid: str, cwd: pathlib.Path, rounds: int) -> list[dict]:
+            rows = [
+                {"type": "session_meta", "payload": {"id": tid, "cwd": str(cwd), "source": "exec"}},
+                {"type": "turn_context", "payload": {"turn": 0}},
+                {"type": "event_msg", "payload": {"type": "task_started"}},
+            ]
+            for i in range(rounds):
+                rows.append({"type": "token_usage_record", "payload": {"total_tokens": (i + 1) * 100}})
+                rows.append({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": f"m_{i}"}})
+                rows.append({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": f"m_{i}"}})
+            rows.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "done"}})
+            rows.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "done"}})
+            return rows
+
+        b_sessions = iso_b / "sessions"
+        b_sessions.mkdir(parents=True, exist_ok=True)
+        write_jsonl(b_sessions / f"rollout-{t_grace}.jsonl", make_short_closed(t_grace, proj_grace, 8), age_sec=15)
+        write_jsonl(b_sessions / f"rollout-{t_ready}.jsonl", make_short_closed(t_ready, proj_ready, 10), age_sec=180)
+
+        manifest = self.root / "tasks_muse.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {"id": "t-grace", "cwd": str(proj_grace), "prompt": "修补路由缓存过期清理并发边界并补充回归测试。"},
+                        {"id": "t-ready", "cwd": str(proj_ready), "prompt": "修复流式分块解码器在畸形长度头下的越界异常并补充边界单测。"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        # status 必须明示候选=2、可派=1、blocked_by_reason={"finish_grace": 1}
+        r_st2 = run_runner(self.home, "--max-concurrency", "2", "status", "--tasks", str(manifest), "--json")
+        self.assertEqual(r_st2.returncode, 0, r_st2.stdout + r_st2.stderr)
+        rov = json.loads(r_st2.stdout)["resume_overview"]
+        self.assertEqual(rov["candidates_total"], 2)
+        self.assertEqual(rov["eligible_now"], 1)
+        self.assertEqual(rov["blocked_by_reason"].get("finish_grace"), 1)
+
+        # tick --rescue-only 必须跳过刚结束的 t_grace，只派 t_ready，且回补提示词内直接携带原任务关键词！
+        mock_ok = self._create_mock_codex("ok")
+        r_tk = run_runner(
+            self.home, "--max-concurrency", "2", "tick",
+            "--rescue-only", "--tasks", str(manifest), "--hours", "24",
+            "--stagger-sec", "0", "--jitter", "0", "--codex-bin", str(mock_ok), "--json",
+            extra_env=env_b,
+        )
+        self.assertEqual(r_tk.returncode, 0, r_tk.stdout + r_tk.stderr)
+        dtk = json.loads(r_tk.stdout)
+        self.assertEqual([x["thread"] for x in dtk["dispatched_resumes"]], [t_ready[:12]])
+        self.assertEqual(dtk["dispatched_resumes"][0]["prompt_source"], "task_grounded_short_followup")
+        self.assertEqual(dtk["resume_blocked_by_reason"].get("finish_grace"), 1)
+        self._wait_workers_done(1, codex_home=iso_b)
+
+        caps = [json.loads(p.read_text(encoding="utf-8")) for p in self.capture_dir.glob("cap_*.json")]
+        resume_caps = [c for c in caps if "resume" in c["args"]]
+        self.assertEqual(len(resume_caps), 1)
+        sent_prompt = resume_caps[0]["args"][-1]
+        self.assertIn("流式分块解码器", sent_prompt)
+        self.assertIn("git diff", sent_prompt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

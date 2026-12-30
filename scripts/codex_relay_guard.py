@@ -812,6 +812,24 @@ def resolve_effective_codex_home(
         key_material = pinfo["inline_bearer"]
 
     if not key_material:
+        active_id = str(reg.get("active_account_id") or "")
+        if not env_key_override and not auto_create and active_id and active_id in accounts:
+            rec = accounts[active_id]
+            target = pathlib.Path(rec["codex_home"]).resolve()
+            return {
+                "effective_home": str(target),
+                "base_home": str(base),
+                "isolated": target != base,
+                "account_id": active_id,
+                "label": str(rec.get("label") or active_id),
+                "switched": False,
+                "created": False,
+                "previous_account_id": "",
+                "previous_home": "",
+                "env_key": str(rec.get("env_key") or effective_env_key),
+                "synced_files": [],
+                "reason": "active_account_fallback_no_key_in_env",
+            }
         return {
             "effective_home": str(base),
             "base_home": str(base),
@@ -1740,14 +1758,15 @@ def record_success(codex_home: str | None, base_max_concurrency: int = 20) -> di
     if st["state"] in ("HALT_403", "COOLDOWN_429"):
         return st
     if not st.get("throttled_by_429"):
-        # 未触发 429 降速时，成功回调绝不允许把上限锁死到旧的较小并发值
+        # 未触发 429 降速时，load_breaker 仍以 throttled_by_429=False 为准返回调用方并发上限；
+        # 磁盘上同步写入正数 base_max_concurrency（而非 0），避免外部脚本直读 circuit_breaker.json 误判推荐并发=0。
         st.update(
             {
                 "state": "OPEN",
                 "consecutive_429": 0,
                 "cooldown_until": 0.0,
                 "throttled_by_429": False,
-                "recommended_max_concurrency": 0,
+                "recommended_max_concurrency": base_max_concurrency,
             }
         )
         st.pop("throttle_ceiling", None)
@@ -1766,7 +1785,7 @@ def record_success(codex_home: str | None, base_max_concurrency: int = 20) -> di
             "consecutive_429": 0,
             "cooldown_until": 0.0,
             "throttled_by_429": not recovered_full,
-            "recommended_max_concurrency": 0 if recovered_full else new_cap,
+            "recommended_max_concurrency": ceiling if recovered_full else new_cap,
         }
     )
     if recovered_full:
@@ -1782,7 +1801,7 @@ def reset_breaker(codex_home: str | None, base_max_concurrency: int = 20) -> dic
         "consecutive_429": 0,
         "cooldown_until": 0.0,
         "throttled_by_429": False,
-        "recommended_max_concurrency": 0,
+        "recommended_max_concurrency": base_max_concurrency,
         "last_reason": "manual_reset",
     }
     save_breaker(codex_home, st)
@@ -3221,6 +3240,11 @@ def resume_hold_reason(
         last_at = float(retry_state.get("last_attempt_at") or 0.0)
         if last_at > 0.0 and (time.time() - last_at) < cooldown_sec:
             return "resume_cooldown"
+    finish_grace_sec = float(getattr(args, "finish_grace_sec", 0.0) or 0.0)
+    if finish_grace_sec > 0.0 and record.get("status") == "NEED_RESUME":
+        idle_sec = float(record.get("idle_seconds") or 0.0)
+        if idle_sec < finish_grace_sec:
+            return "finish_grace"
     rounds = record["assistant_rounds"]
     floor = int(
         record.get("effective_min_assistant_rounds")
@@ -4271,6 +4295,8 @@ def add_resume_filters(parser: argparse.ArgumentParser, *, planning: bool) -> No
                         help="在 --interrupted-only 下，允许额外救回最近 N 分钟内刚正常收尾且严格不足 15 轮的新鲜短会话（0=关闭，绝不降级缺工具/429保护或挖旧单）")
     parser.add_argument("--resume-cooldown-sec", type=float, default=0.0,
                         help="同一会话回补未达标后的最小冷却秒数（0=不冷却；watch 调度默认 180s 防每分钟空重试）")
+    parser.add_argument("--finish-grace-sec", type=float, default=0.0,
+                        help="正常收尾短会话刚结束后的结算宽限秒数（0=不宽限；watch 调度默认 60s 防刚落盘就误重派）")
     if planning:
         parser.add_argument("--audit-only", action="store_true",
                             help="只报告，不分配回补槽位，dispatch_resume_queue 恒为空")

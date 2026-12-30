@@ -756,20 +756,22 @@ class TestCodexTaskRunner(unittest.TestCase):
             rows.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "done"}})
             return rows
 
-        def make_missing_tool_interrupted(tid: str) -> list[dict]:
-            rows = make_interrupted_session(tid, str(self.proj), 9)
+        def make_missing_tool_interrupted(tid: str, rounds: int = 9) -> list[dict]:
+            rows = make_interrupted_session(tid, str(self.proj), rounds)
             rows.append({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "dangling_call"}})
             return rows
 
+        tid_missing_tool_over = "eeee0010-0000-4000-8000-555555555555"
         write_jsonl(self.sessions / f"rollout-{tid_closed_18}.jsonl", make_closed_session(tid_closed_18, 2, 18), age_sec=120)
         write_jsonl(self.sessions / f"rollout-{tid_closed_u1_28}.jsonl", make_closed_session(tid_closed_u1_28, 1, 28), age_sec=120)
         write_jsonl(self.sessions / f"rollout-{tid_closed_12_fresh}.jsonl", make_closed_session(tid_closed_12_fresh, 1, 12), age_sec=120)
         write_jsonl(self.sessions / f"rollout-{tid_closed_12_old}.jsonl", make_closed_session(tid_closed_12_old, 1, 12), age_sec=2400)
-        write_jsonl(self.sessions / f"rollout-{tid_missing_tool}.jsonl", make_missing_tool_interrupted(tid_missing_tool), age_sec=120)
+        write_jsonl(self.sessions / f"rollout-{tid_missing_tool}.jsonl", make_missing_tool_interrupted(tid_missing_tool, 9), age_sec=240)
+        write_jsonl(self.sessions / f"rollout-{tid_missing_tool_over}.jsonl", make_missing_tool_interrupted(tid_missing_tool_over, 16), age_sec=240)
         write_jsonl(self.sessions / f"rollout-{tid_interrupted_11}.jsonl", make_interrupted_session(tid_interrupted_11, str(self.proj), 11), age_sec=120)
         mock_ok = self._create_mock_codex("ok")
 
-        # 1) 显式 --interrupted-only 时，严格仅救真正断流的 tid_interrupted_11
+        # 1) 显式 --interrupted-only 时，严格仅救真正断流且无缺工具的 tid_interrupted_11
         r_strict = run_runner(
             self.home, "--max-concurrency", "4", "tick",
             "--rescue-only", "--interrupted-only", "--hours", "24", "--max-resume-slots", "4",
@@ -778,8 +780,8 @@ class TestCodexTaskRunner(unittest.TestCase):
         self.assertEqual(r_strict.returncode, 0, r_strict.stdout + r_strict.stderr)
         self.assertEqual([x["thread"] for x in json.loads(r_strict.stdout)["dispatched_resumes"]], [tid_interrupted_11[:12]])
 
-        # 2) 默认模式（24 小时可救短单窗口）：24 小时内新鲜/40 分钟前未满 15 轮短单均按 EDF 救回；
-        #    绝不碰 >=15 轮(18/28)、绝不放行缺工具单(tid_missing_tool)
+        # 2) 默认模式：干净中断单 > 新鲜短单 > 严格 <15 轮已冷却缺工具单(1 次试救)；
+        #    绝不碰 >=15 轮已闭合单(18/28)与 >=15 轮缺工具单(tid_missing_tool_over)！
         r = run_runner(
             self.home, "--max-concurrency", "4", "tick",
             "--rescue-only", "--hours", "24", "--max-resume-slots", "4",
@@ -790,11 +792,13 @@ class TestCodexTaskRunner(unittest.TestCase):
         data = json.loads(r.stdout)
         self.assertEqual(
             [x["thread"] for x in data["dispatched_resumes"]],
-            [tid_interrupted_11[:12], tid_closed_12_fresh[:12]],
+            [tid_interrupted_11[:12], tid_closed_12_fresh[:12], tid_missing_tool[:12]],
         )
-        self._wait_workers_done(2, codex_home=self.home)
+        self.assertEqual(data["resume_blocked_by_reason"].get("missing_tool_output"), 1)
+        self._wait_workers_done(3, codex_home=self.home)
 
-        # 3) 不传 --short-rescue-window-min（默认 24 小时）：40 分钟前的 tid_closed_12_old 也必须被拾取回补！
+        # 3) 不传 --short-rescue-window-min（默认 24 小时）：40 分钟前的 tid_closed_12_old 必须被拾取，
+        #    且已试救过 1 次的 tid_missing_tool 若仍未达标也绝不再重复试救！
         r_24h = run_runner(
             self.home, "--max-concurrency", "4", "tick",
             "--rescue-only", "--hours", "24", "--max-resume-slots", "4",
@@ -805,7 +809,7 @@ class TestCodexTaskRunner(unittest.TestCase):
 
         caps = [json.loads(p.read_text(encoding="utf-8")) for p in self.capture_dir.glob("cap_*.json")]
         resume_caps = {c["args"][c["args"].index("resume") + 1]: c["args"][-1] for c in caps if "resume" in c["args"]}
-        self.assertEqual(set(resume_caps.keys()), {tid_interrupted_11, tid_closed_12_fresh})
+        self.assertEqual(set(resume_caps.keys()), {tid_interrupted_11, tid_closed_12_fresh, tid_missing_tool})
         self.assertIn("连接中断", resume_caps[tid_interrupted_11])
         self.assertNotIn("连接中断", resume_caps[tid_closed_12_fresh])
         for rprompt in resume_caps.values():
@@ -1283,7 +1287,7 @@ class TestCodexTaskRunner(unittest.TestCase):
         # 6 hours ago (well within 24h and past 180s cooldown)
         write_jsonl(sessions / f"rollout-{t_429_short}.jsonl", make_429_session(t_429_short, proj_429, 9), age_sec=21600)
         write_jsonl(sessions / f"rollout-{t_429_over}.jsonl", make_429_session(t_429_over, proj_429, 16, unclosed=True), age_sec=21600)
-        write_jsonl(sessions / f"rollout-{t_missing}.jsonl", make_429_session(t_missing, proj_429, 7, missing_tool=True), age_sec=21600)
+        write_jsonl(sessions / f"rollout-{t_missing}.jsonl", make_429_session(t_missing, proj_429, 16, unclosed=True, missing_tool=True), age_sec=21600)
 
         manifest = self.root / "tasks_429_prio.json"
         manifest.write_text(

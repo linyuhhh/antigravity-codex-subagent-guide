@@ -2025,6 +2025,73 @@ print("ok")
         chk_after = json.loads(run_cli(self.home, "check", tid_live, "--json").stdout)
         self.assertEqual(chk_after["status"], "UNRECOVERABLE")
 
+    def test_prior_turn_missing_tool_cleared_on_later_server_progress_and_under_floor_trial(self) -> None:
+        # 1) 早期回合留过未闭合 call_id，但后续新回合已正常收到服务端响应(token_usage_record)跑到 13 轮（即使末轮非干净结束）
+        #    -> missing_tool_count 必须为 0（不再误报为缺工具）
+        tid_prior_healed = "83838383-1111-4111-8111-000000000001"
+        rows_ph = [
+            {"type": "session_meta", "payload": {"id": tid_prior_healed, "cwd": str(self.workdir), "source": "exec"}},
+            {"type": "turn_context", "payload": {"turn": 0}},
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+            {"type": "token_usage_record", "payload": {"total_tokens": 100}},
+            {"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "stale_old_call"}},
+            {"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}},
+            {"type": "turn_context", "payload": {"turn": 1}},
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+        ]
+        for i in range(12):
+            rows_ph.append({"type": "token_usage_record", "payload": {"total_tokens": (i + 2) * 100}})
+            rows_ph.append({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": f"new_c_{i}"}})
+            rows_ph.append({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": f"new_c_{i}"}})
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{tid_prior_healed}.jsonl", rows_ph, age_sec=600)
+        chk_ph = json.loads(run_cli(self.home, "check", tid_prior_healed, "--json").stdout)
+        self.assertEqual((chk_ph["status"], chk_ph["missing_tool_count"]), ("INTERRUPTED_RESUMABLE", 0))
+
+        # 2) 当前末回合真缺工具：<15 轮(11轮)在开启 --allow-under-floor-missing-tool-trial 时允许 1 次试救；
+        #    >=15 轮(16轮)真缺工具永远保持 missing_tool_output 拦截！
+        tid_mt_short = "83838383-1111-4111-8111-000000000002"
+        tid_mt_over = "83838383-1111-4111-8111-000000000003"
+        write_jsonl(
+            self.sessions / f"rollout-{_recent_stamp(600)}-{tid_mt_short}.jsonl",
+            make_0180_session(tid_mt_short, str(self.workdir), 2, 11, unclosed=True, missing_tool=True),
+            age_sec=600,
+        )
+        write_jsonl(
+            self.sessions / f"rollout-{_recent_stamp(600)}-{tid_mt_over}.jsonl",
+            make_0180_session(tid_mt_over, str(self.workdir), 2, 16, unclosed=True, missing_tool=True),
+            age_sec=600,
+        )
+        p_off = json.loads(run_cli(self.home, "plan", "--hours", "24", "--interrupted-only", "--json").stdout)
+        self.assertEqual([x["thread_id"] for x in p_off["dispatch_resume_queue"]], [tid_prior_healed])
+        self.assertEqual(p_off["review_counts"].get("missing_tool_output"), 2)
+
+        p_on = json.loads(run_cli(
+            self.home, "plan", "--hours", "24", "--interrupted-only",
+            "--allow-under-floor-missing-tool-trial", "--resume-cooldown-sec", "180", "--json",
+        ).stdout)
+        # 干净中断单排第一，尾部缺工具短单排最后；>=15 轮缺工具继续拦住
+        self.assertEqual([x["thread_id"] for x in p_on["dispatch_resume_queue"]], [tid_prior_healed, tid_mt_short])
+        self.assertEqual(p_on["review_counts"].get("missing_tool_output"), 1)
+
+        # 试救若遭服务端拒收(No tool output found) -> 立即标 UNRECOVERABLE(missing_tool_history) 永不重试
+        py_rej = pathlib.Path(self._tmp.name) / "mock_mt_reject.py"
+        py_rej.write_text("import sys; sys.stderr.write('400 No tool output found for function call\\n'); sys.exit(1)\n", encoding="utf-8")
+        if os.name == "nt":
+            mock_rej = pathlib.Path(self._tmp.name) / "mock_mt_reject.cmd"
+            mock_rej.write_text(f'@echo off\r\n"{sys.executable}" "{py_rej}" %*\r\n', encoding="utf-8")
+        else:
+            mock_rej = pathlib.Path(self._tmp.name) / "mock_mt_reject.sh"
+            mock_rej.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_rej}" "$@"\n', encoding="utf-8")
+            mock_rej.chmod(0o755)
+        r_rej = run_cli(
+            self.home, "resume", tid_mt_short, "--interrupted-only",
+            "--allow-under-floor-missing-tool-trial", "--resume-cooldown-sec", "180",
+            "--codex-bin", str(mock_rej), "--prompt", "continue", "--jitter", "0",
+        )
+        self.assertEqual(r_rej.returncode, 3, r_rej.stdout + r_rej.stderr)
+        chk_mt = json.loads(run_cli(self.home, "check", tid_mt_short, "--json").stdout)
+        self.assertEqual((chk_mt["status"], chk_mt["unrecoverable_kind"]), ("UNRECOVERABLE", "missing_tool_history"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

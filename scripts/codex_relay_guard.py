@@ -155,7 +155,7 @@ RE_COPYLEFT_LICENSE = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 16
+CACHE_SCHEMA_VERSION = 17
 # 站方基础下限为 15 轮；新规明确禁止“机械凑轮/空转无推进”，因此自动判定下限恒封顶在 15 轮，绝不对已正常结束会话强行凑轮。
 ASSISTANT_FLOOR = 15
 DEFAULT_HANDOFF_ROUNDS = 78
@@ -1979,6 +1979,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     capped_100 = False
     context_wall_hit = False
     rounds_in_current_turn = 0
+    turn_server_progressed = False
     failed_empty_turns = 0
     task_started = 0
     task_complete = 0
@@ -2041,6 +2042,11 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                 elif t == "token_usage_record":
                     top_token_usage_count += 1
                     rounds_in_current_turn += 1
+                    if task_started > 0 and not turn_server_progressed:
+                        # 服务端已实际接受并响应本回合请求，说明此前旧回合遗留的未闭合 call_id 已被 CLI 清理/忽略
+                        turn_server_progressed = True
+                        call_ids.intersection_update(current_calls)
+                        output_ids.intersection_update(current_calls)
                     usage_obj = p.get("usage") if isinstance(p.get("usage"), dict) else {}
                     inp = usage_obj.get("input_tokens")
                     if isinstance(inp, int) and inp > 0:
@@ -2059,6 +2065,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                         turn_has_output = False
                         last_meaningful_kind = ""
                         rounds_in_current_turn = 0
+                        turn_server_progressed = False
                     elif pt == "task_complete":
                         task_complete += 1
                         terminal_event = "task_complete"
@@ -2155,6 +2162,10 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                                 event_token_count_unique += 1
                                 last_total_tokens = tt
                                 rounds_in_current_turn += 1
+                                if task_started > 0 and not turn_server_progressed:
+                                    turn_server_progressed = True
+                                    call_ids.intersection_update(current_calls)
+                                    output_ids.intersection_update(current_calls)
                 elif t == "response_item":
                     if pt in ("function_call", "custom_tool_call", "function_call_output",
                               "custom_tool_call_output", "reasoning") or (pt == "message" and p.get("role") == "assistant"):
@@ -3279,7 +3290,21 @@ def resume_hold_reason(
     under_user_floor = int(record.get("user_turns") or 0) < user_floor
     fresh_short_min = float(getattr(args, "allow_fresh_short_min", 0.0) or 0.0)
     if args.interrupted_only and record["missing_tool_count"]:
-        return "missing_tool_output"
+        allow_mt = bool(getattr(args, "allow_under_floor_missing_tool_trial", False))
+        api_rounds = int(record.get("api_rounds") or 0)
+        idle_sec = float(record.get("idle_seconds") or 0.0)
+        min_mt_idle = max(60.0, cooldown_sec)
+        prior_attempts = int((retry_state or {}).get("total_attempts") or 0)
+        can_trial_missing_tool = (
+            allow_mt
+            and not args.verified_only
+            and rounds < floor
+            and (api_rounds == 0 or api_rounds < floor)
+            and idle_sec >= min_mt_idle
+            and prior_attempts == 0
+        )
+        if not can_trial_missing_tool:
+            return "missing_tool_output"
     if args.interrupted_only and record.get("ended_on_429"):
         allow_429 = bool(getattr(args, "allow_under_floor_429_rescue", False))
         api_rounds = int(record.get("api_rounds") or 0)
@@ -4344,6 +4369,8 @@ def add_resume_filters(parser: argparse.ArgumentParser, *, planning: bool) -> No
                         help="在 --interrupted-only 下，允许额外救回最近 N 分钟内刚正常收尾且严格不足 15 轮的新鲜短会话（0=关闭，绝不降级缺工具/429保护或挖旧单）")
     parser.add_argument("--allow-under-floor-429-rescue", action="store_true",
                         help="在 --interrupted-only 下，允许在冷却后自动救回严格 <15 轮、无缺工具且因 429 限流断流的未达标会话（仍严格拦截 >=15 轮已可能豁免会话及缺工具会话）")
+    parser.add_argument("--allow-under-floor-missing-tool-trial", action="store_true",
+                        help="在 --interrupted-only 下，允许对严格 <15 轮且已冷却的尾部缺工具中断单做最低优先级 1 次原地试救（>=15 轮仍严禁放行；若中转站拒收立刻标 UNRECOVERABLE 绝不重复试）")
     parser.add_argument("--resume-cooldown-sec", type=float, default=0.0,
                         help="同一会话回补未达标后的最小冷却秒数（0=不冷却；watch 调度默认 180s 防每分钟空重试）")
     parser.add_argument("--finish-grace-sec", type=float, default=0.0,

@@ -40,6 +40,7 @@ DEFAULT_MIN_USER_TURNS = 1
 DEFAULT_MIN_ASSISTANT_ROUNDS = 15
 DEFAULT_MAX_TARGET_ROUNDS = 28
 DEFAULT_MIN_SESSION_TURNS = 2
+DEFAULT_SHORT_RESCUE_WINDOW_MIN = 25.0
 VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 _RE_VALID_MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
 _RE_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
@@ -51,6 +52,10 @@ _RE_SESSION_ID_LINE = re.compile(
 DEFAULT_RESUME_PROMPT = (
     "刚才连接中断，请检查当前工作区已有的改动和进度，继续完成原任务中尚未完成的实现、验证与测试，"
     "确认无遗漏问题后给出最终结果摘要。"
+)
+DEFAULT_SHORT_FOLLOWUP_PROMPT = (
+    "请顺着刚才的改动继续核查关联调用链与次级异常边界，补充遗漏的定向回归单元测试并执行轻量静态与 git diff 检查，"
+    "修通发现的问题后更新最终结果摘要。"
 )
 
 
@@ -904,8 +909,17 @@ def cmd_tick(args: argparse.Namespace) -> int:
         sib_workers = _collect_sibling_workers(base_home, eff_home)
 
         # Build guard plan using the exact same concurrency/breaker/filter semantics as codex_relay_guard.py
-        # 默认仅恢复真正中途断流/未闭合会话（INTERRUPTED_RESUMABLE），绝不对已正常结束会话机械凑轮。
-        only_interrupted = bool(args.verified_only or not getattr(args, "include_closed_short", False))
+        # 始终保持 only_interrupted=True（绝不卸掉缺工具历史与末轮 429 保护）；
+        # 同时默认开启 25 分钟新鲜短会话窗口（allow_fresh_short_min），自动救回刚正常收尾但严格 < 15 轮的新鲜短单，
+        # 绝不重跑 >= 15 轮已合格单，也绝不挖超过 25 分钟（临近/已过站方 30 分钟结算线）的陈年旧短单。
+        only_interrupted = True
+        short_win_raw = float(getattr(args, "short_rescue_window_min", DEFAULT_SHORT_RESCUE_WINDOW_MIN) or 0.0)
+        if args.verified_only or args.interrupted_only:
+            allow_fresh_short_min = 0.0
+        elif getattr(args, "include_closed_short", False):
+            allow_fresh_short_min = max(DEFAULT_SHORT_RESCUE_WINDOW_MIN, short_win_raw)
+        else:
+            allow_fresh_short_min = max(0.0, short_win_raw)
         if eff_exists:
             plan_ns = argparse.Namespace(
                 codex_home=eff_home,
@@ -922,6 +936,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 verified_only=args.verified_only,
                 only_under_target=args.only_under_target,
                 interrupted_only=only_interrupted,
+                allow_fresh_short_min=allow_fresh_short_min,
                 audit_only=False,
                 audit_summary=False,
                 max_resume_slots=args.max_resume_slots,
@@ -1075,6 +1090,11 @@ def cmd_tick(args: argparse.Namespace) -> int:
             wpath = worker_file_path(eff_home, wkey)
             delay = round(stagger_idx * args.stagger_sec + random.uniform(0.0, args.jitter), 2) if (args.stagger_sec > 0 or args.jitter > 0) else 0.0
             stagger_idx += 1
+            resume_prompt_for_item = (
+                getattr(args, "short_followup_prompt", DEFAULT_SHORT_FOLLOWUP_PROMPT)
+                if item.get("status") == "NEED_RESUME" and args.resume_prompt == DEFAULT_RESUME_PROMPT
+                else args.resume_prompt
+            )
             if not args.dry_run:
                 _atomic_write_json(wpath, {
                     "kind": "resume",
@@ -1100,7 +1120,8 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "--max-resume-slots", str(args.max_resume_slots),
                     "--timeout", str(args.timeout),
                     "--delay", str(delay),
-                    "--prompt", args.resume_prompt,
+                    "--prompt", resume_prompt_for_item,
+                    "--allow-fresh-short-min", str(allow_fresh_short_min),
                 ])
                 if codex_bin:
                     wcmd.extend(["--codex-bin", codex_bin])
@@ -1493,6 +1514,9 @@ def cmd_run_resume_worker(args: argparse.Namespace) -> int:
         cmd.append("--verified-only")
     if args.interrupted_only:
         cmd.append("--interrupted-only")
+    fresh_short = float(getattr(args, "allow_fresh_short_min", 0.0) or 0.0)
+    if fresh_short > 0.0:
+        cmd.extend(["--allow-fresh-short-min", str(fresh_short)])
     if args.only_under_target:
         cmd.append("--only-under-target")
     if args.no_full_access:
@@ -1727,8 +1751,9 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--max-new-slots", type=int, default=0, help="新任务最大并行槽位（0=用完剩余槽位）")
         parser.add_argument("--max-launch-per-tick", type=int, default=0, help="单轮最多新拉起多少路（0=按空槽全部错峰拉起）")
         parser.add_argument("--verified-only", action="store_true", help="日常安全锁：仅派发已通过 record-review 核实的中断单")
-        parser.add_argument("--interrupted-only", action="store_true", help="仅回补无缺工具的中断会话（现已为默认行为，保留参数兼容旧命令）")
-        parser.add_argument("--include-closed-short", action="store_true", help="可选：允许把未中断但低于 15 轮的会话也纳入回补（默认关闭，防机械凑轮）")
+        parser.add_argument("--interrupted-only", action="store_true", help="严格仅回补中途断流会话（关闭新鲜短会话自动救回）")
+        parser.add_argument("--short-rescue-window-min", type=float, default=DEFAULT_SHORT_RESCUE_WINDOW_MIN, help="自动救回刚正常收尾且严格 < 15 轮的新鲜短会话窗口分钟数（默认 25 分钟，0=关闭；绝不碰 >=15 轮或已过结算线老短单，也不降级缺工具/429 保护）")
+        parser.add_argument("--include-closed-short", action="store_true", help="兼容开关：显式确保开启新鲜短会话救回（仍受窗口与缺工具/429 安全保护）")
         parser.add_argument("--only-under-target", action="store_true", help="仅回补低于 15 轮的候选")
         parser.add_argument("--min-user-turns", type=int, default=DEFAULT_MIN_USER_TURNS, help="本地用户回合下限（默认 1，不对已正常收尾会话强制追问凑轮）")
         parser.add_argument("--min-assistant-rounds", type=int, default=DEFAULT_MIN_ASSISTANT_ROUNDS, help="助手轮数基础下限（默认 15，严禁强制凑轮）")
@@ -1748,6 +1773,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--jitter", type=float, default=1.5, help="随机抖动秒数（默认 1.5s）")
         parser.add_argument("--max-task-retries", type=int, default=2, help="单条新任务失败后最多自动重试次数（默认 2）")
         parser.add_argument("--resume-prompt", default=DEFAULT_RESUME_PROMPT, help="断流中断续跑提示词（默认仅自然续接未完成工程工作，不含凑轮话术）")
+        parser.add_argument("--short-followup-prompt", default=DEFAULT_SHORT_FOLLOWUP_PROMPT, help="新鲜 <15 轮正常收尾短会话的自然工程深化跟进提示词（不含中断字样或凑轮话术）")
         parser.add_argument("--raw-prompt", action="store_true", help=argparse.SUPPRESS)
         parser.add_argument("--no-full-access", action="store_true", help="不附加 --dangerously-bypass-approvals-and-sandbox")
         parser.add_argument("--dry-run", action="store_true", help="只演练计算本轮派发队列，不真正启动任何进程")
@@ -1794,6 +1820,7 @@ def build_parser() -> argparse.ArgumentParser:
     prw.add_argument("--codex-bin", default=None)
     prw.add_argument("--verified-only", action="store_true")
     prw.add_argument("--interrupted-only", action="store_true")
+    prw.add_argument("--allow-fresh-short-min", type=float, default=0.0)
     prw.add_argument("--only-under-target", action="store_true")
     prw.add_argument("--no-full-access", action="store_true")
     prw.set_defaults(func=cmd_run_resume_worker)

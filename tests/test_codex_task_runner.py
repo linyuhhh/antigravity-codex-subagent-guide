@@ -727,12 +727,18 @@ class TestCodexTaskRunner(unittest.TestCase):
             runner._release_watch_lock(str(self.home))
 
     def test_runner_never_pads_closed_sessions_and_only_rescues_genuinely_interrupted(self) -> None:
-        """去凑轮回归：runner 默认绝不对任何已正常结束的会话（无论 12/18/28 轮或 1 个用户回合）自动补跑凑轮；
-        仅真正中途断流/异常中断的会话（INTERRUPTED_RESUMABLE）进入自动回补，且续跑话术不含任何凑轮或轮数要求字样。
+        """新鲜短单安全回补与去凑轮回归：
+        1) 任何已正常结束且 >= 15 轮的会话（如 18/28 轮）绝不回补凑轮；
+        2) 超过 25 分钟结算窗口的老旧 < 15 轮正常收尾短会话绝不挖坟重跑（closed_short_expired）；
+        3) 缺工具历史（missing_tool_count > 0）即使开启短单回补也绝不放行；
+        4) 最近 25 分钟内刚正常收尾且严格 < 15 轮的新鲜短会话（12 轮）默认自动拾取，并发送自然工程深化跟进提示（非“刚才连接中断”、零凑轮词）；
+        5) 显式传入 --interrupted-only 时严格只救断流会话。
         """
         tid_closed_18 = "eeee0004-0000-4000-8000-555555555555"
         tid_closed_u1_28 = "eeee0006-0000-4000-8000-555555555555"
-        tid_closed_12 = "eeee0005-0000-4000-8000-555555555555"
+        tid_closed_12_fresh = "eeee0005-0000-4000-8000-555555555555"
+        tid_closed_12_old = "eeee0008-0000-4000-8000-555555555555"
+        tid_missing_tool = "eeee0009-0000-4000-8000-555555555555"
         tid_interrupted_11 = "eeee0007-0000-4000-8000-555555555555"
 
         def make_closed_session(tid: str, user_turns: int, rounds: int) -> list[dict]:
@@ -750,12 +756,30 @@ class TestCodexTaskRunner(unittest.TestCase):
             rows.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "done"}})
             return rows
 
+        def make_missing_tool_interrupted(tid: str) -> list[dict]:
+            rows = make_interrupted_session(tid, str(self.proj), 9)
+            rows.append({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "dangling_call"}})
+            return rows
+
         write_jsonl(self.sessions / f"rollout-{tid_closed_18}.jsonl", make_closed_session(tid_closed_18, 2, 18), age_sec=120)
         write_jsonl(self.sessions / f"rollout-{tid_closed_u1_28}.jsonl", make_closed_session(tid_closed_u1_28, 1, 28), age_sec=120)
-        write_jsonl(self.sessions / f"rollout-{tid_closed_12}.jsonl", make_closed_session(tid_closed_12, 1, 12), age_sec=120)
+        write_jsonl(self.sessions / f"rollout-{tid_closed_12_fresh}.jsonl", make_closed_session(tid_closed_12_fresh, 1, 12), age_sec=120)
+        write_jsonl(self.sessions / f"rollout-{tid_closed_12_old}.jsonl", make_closed_session(tid_closed_12_old, 1, 12), age_sec=2400)
+        write_jsonl(self.sessions / f"rollout-{tid_missing_tool}.jsonl", make_missing_tool_interrupted(tid_missing_tool), age_sec=120)
         write_jsonl(self.sessions / f"rollout-{tid_interrupted_11}.jsonl", make_interrupted_session(tid_interrupted_11, str(self.proj), 11), age_sec=120)
         mock_ok = self._create_mock_codex("ok")
 
+        # 1) 显式 --interrupted-only 时，严格仅救真正断流的 tid_interrupted_11
+        r_strict = run_runner(
+            self.home, "--max-concurrency", "4", "tick",
+            "--rescue-only", "--interrupted-only", "--hours", "24", "--max-resume-slots", "4",
+            "--dry-run", "--json",
+        )
+        self.assertEqual(r_strict.returncode, 0, r_strict.stdout + r_strict.stderr)
+        self.assertEqual([x["thread"] for x in json.loads(r_strict.stdout)["dispatched_resumes"]], [tid_interrupted_11[:12]])
+
+        # 2) 默认模式（25 分钟新鲜短单窗口）：同时救 tid_interrupted_11 与新鲜短单 tid_closed_12_fresh；
+        #    绝不碰 >=15 轮(18/28)、绝不碰超 25 分钟老短单(40min)、绝不放行缺工具单(tid_missing_tool)
         r = run_runner(
             self.home, "--max-concurrency", "4", "tick",
             "--rescue-only", "--hours", "24", "--max-resume-slots", "4",
@@ -763,16 +787,20 @@ class TestCodexTaskRunner(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         data = json.loads(r.stdout)
-        self.assertEqual([x["thread"] for x in data["dispatched_resumes"]], [tid_interrupted_11[:12]])
-        self._wait_workers_done(1, codex_home=self.home)
+        self.assertEqual(
+            [x["thread"] for x in data["dispatched_resumes"]],
+            [tid_interrupted_11[:12], tid_closed_12_fresh[:12]],
+        )
+        self._wait_workers_done(2, codex_home=self.home)
 
         caps = [json.loads(p.read_text(encoding="utf-8")) for p in self.capture_dir.glob("cap_*.json")]
-        resume_caps = [c for c in caps if "resume" in c["args"]]
-        self.assertEqual(len(resume_caps), 1)
-        self.assertEqual(resume_caps[0]["args"][resume_caps[0]["args"].index("resume") + 1], tid_interrupted_11)
-        rprompt = resume_caps[0]["args"][-1]
-        for forbidden in ("35 轮", "25 轮", "15 轮", "安全冗余", "凑轮"):
-            self.assertNotIn(forbidden, rprompt)
+        resume_caps = {c["args"][c["args"].index("resume") + 1]: c["args"][-1] for c in caps if "resume" in c["args"]}
+        self.assertEqual(set(resume_caps.keys()), {tid_interrupted_11, tid_closed_12_fresh})
+        self.assertIn("连接中断", resume_caps[tid_interrupted_11])
+        self.assertNotIn("连接中断", resume_caps[tid_closed_12_fresh])
+        for rprompt in resume_caps.values():
+            for forbidden in ("35 轮", "25 轮", "15 轮", "安全冗余", "凑轮"):
+                self.assertNotIn(forbidden, rprompt)
 
 
     def test_validate_blocks_copyleft_license_and_ungitignored_dotenv(self) -> None:

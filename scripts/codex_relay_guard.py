@@ -3169,6 +3169,7 @@ def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
     )
     user_floor = int(record.get("effective_min_user_turns") or 1)
     under_user_floor = int(record.get("user_turns") or 0) < user_floor
+    fresh_short_min = float(getattr(args, "allow_fresh_short_min", 0.0) or 0.0)
     if args.interrupted_only and record["missing_tool_count"]:
         return "missing_tool_output"
     if args.interrupted_only and record.get("ended_on_429"):
@@ -3178,7 +3179,15 @@ def resume_hold_reason(record: dict[str, Any], args: argparse.Namespace) -> str:
     if args.only_under_target and rounds >= floor and not under_user_floor:
         return "at_or_above_floor"
     if args.interrupted_only:
-        if record["status"] != "INTERRUPTED_RESUMABLE" and not verified_review_ok:
+        if record["status"] == "NEED_RESUME" and fresh_short_min > 0.0 and not args.verified_only:
+            # 仅放行仍在站方 30 分钟结算窗口内、且严格低于 15 轮的新鲜短会话；
+            # 严禁重跑已满 15 轮会话、已过结算窗口的老短会话，且绝不降级缺工具/429 保护。
+            if rounds >= floor:
+                return "at_or_above_floor"
+            idle_sec = float(record.get("idle_seconds") or 0.0)
+            if idle_sec > fresh_short_min * 60.0:
+                return "closed_short_expired"
+        elif record["status"] != "INTERRUPTED_RESUMABLE" and not verified_review_ok:
             return "no_interruption"
     if args.only_under_target and record["api_rounds"] >= floor and not under_user_floor:
         # 两种本地估计分居下限两侧，不能由工具批次数单方面决定自动续跑。
@@ -4159,6 +4168,8 @@ def add_resume_filters(parser: argparse.ArgumentParser, *, planning: bool) -> No
                         help="仅放行本地轮数与 API 估计均低于有效下限的会话，其他候选转复核")
     parser.add_argument("--interrupted-only", action="store_true",
                         help="只恢复检测到中断的任务；缺工具结果、末轮限流转复核")
+    parser.add_argument("--allow-fresh-short-min", type=float, default=0.0,
+                        help="在 --interrupted-only 下，允许额外救回最近 N 分钟内刚正常收尾且严格不足 15 轮的新鲜短会话（0=关闭，绝不降级缺工具/429保护或挖旧单）")
     if planning:
         parser.add_argument("--audit-only", action="store_true",
                             help="只报告，不分配回补槽位，dispatch_resume_queue 恒为空")

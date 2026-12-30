@@ -945,12 +945,14 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     # Transparent resume queue & policy overview (same exact filters as tick/watch)
     short_win = float(getattr(args, "short_rescue_window_min", DEFAULT_SHORT_RESCUE_WINDOW_MIN) or 0.0)
+    allow_429_rescue = not bool(getattr(args, "no_under_floor_429_rescue", False))
     rcool = float(getattr(args, "resume_cooldown_sec", DEFAULT_RESUME_COOLDOWN_SEC) or 0.0)
     fgrace = float(getattr(args, "finish_grace_sec", DEFAULT_FINISH_GRACE_SEC) or 0.0)
     hours_win = float(getattr(args, "hours", 24.0) or 24.0)
     resume_overview: dict[str, Any] = {
         "short_rescue_enabled": short_win > 0.0,
         "short_rescue_window_min": short_win,
+        "under_floor_429_rescue_enabled": allow_429_rescue,
         "resume_cooldown_sec": rcool,
         "finish_grace_sec": fgrace,
         "candidates_total": 0,
@@ -976,6 +978,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 only_under_target=False,
                 interrupted_only=True,
                 allow_fresh_short_min=short_win,
+                allow_under_floor_429_rescue=allow_429_rescue,
                 resume_cooldown_sec=rcool,
                 finish_grace_sec=fgrace,
                 audit_only=False,
@@ -1073,6 +1076,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
         # 同时默认开启 24 小时短会话回补窗口（allow_fresh_short_min=1440），确保 24 小时内所有严格 < 15 轮且可救的短单均按 EDF 优先回补，
         # 绝不重跑 >= 15 轮已合格单，并受零进展立即熔断 + 冷却 + 总次数封顶保护。
         only_interrupted = True
+        allow_429_rescue = (not args.verified_only) and (not bool(getattr(args, "no_under_floor_429_rescue", False)))
         short_win_raw = float(getattr(args, "short_rescue_window_min", DEFAULT_SHORT_RESCUE_WINDOW_MIN) or 0.0)
         if args.verified_only or args.interrupted_only:
             allow_fresh_short_min = 0.0
@@ -1097,6 +1101,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 only_under_target=args.only_under_target,
                 interrupted_only=only_interrupted,
                 allow_fresh_short_min=allow_fresh_short_min,
+                allow_under_floor_429_rescue=allow_429_rescue,
                 resume_cooldown_sec=float(getattr(args, "resume_cooldown_sec", DEFAULT_RESUME_COOLDOWN_SEC) or 0.0),
                 finish_grace_sec=float(getattr(args, "finish_grace_sec", DEFAULT_FINISH_GRACE_SEC) or 0.0),
                 audit_only=False,
@@ -1316,6 +1321,8 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     wcmd.append("--verified-only")
                 if only_interrupted:
                     wcmd.append("--interrupted-only")
+                if allow_429_rescue:
+                    wcmd.append("--allow-under-floor-429-rescue")
                 if args.only_under_target:
                     wcmd.append("--only-under-target")
                 if args.no_full_access:
@@ -1413,6 +1420,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
             "resume_policy": {
                 "short_rescue_enabled": allow_fresh_short_min > 0.0,
                 "short_rescue_window_min": allow_fresh_short_min,
+                "under_floor_429_rescue_enabled": allow_429_rescue,
                 "resume_cooldown_sec": float(getattr(args, "resume_cooldown_sec", DEFAULT_RESUME_COOLDOWN_SEC) or 0.0),
                 "finish_grace_sec": float(getattr(args, "finish_grace_sec", DEFAULT_FINISH_GRACE_SEC) or 0.0),
             },
@@ -1713,6 +1721,8 @@ def cmd_run_resume_worker(args: argparse.Namespace) -> int:
         cmd.append("--verified-only")
     if args.interrupted_only:
         cmd.append("--interrupted-only")
+    if getattr(args, "allow_under_floor_429_rescue", False):
+        cmd.append("--allow-under-floor-429-rescue")
     fresh_short = float(getattr(args, "allow_fresh_short_min", 0.0) or 0.0)
     if fresh_short > 0.0:
         cmd.extend(["--allow-fresh-short-min", str(fresh_short)])
@@ -1949,6 +1959,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--hours", type=float, default=24.0, help="回补候选统计回溯小时数（默认 24）")
     ps.add_argument("--env-file", default=None, help="可选：安全加载 KEY=VALUE 密钥文件定位账号（不传也自动回退到最近活跃账号）")
     ps.add_argument("--short-rescue-window-min", type=float, default=DEFAULT_SHORT_RESCUE_WINDOW_MIN, help="短单回补窗口分钟数（默认 1440）")
+    ps.add_argument("--no-under-floor-429-rescue", action="store_true", help="关闭对 <15 轮无缺工具且已过冷却的 429 断流单自动救回")
     ps.add_argument("--resume-cooldown-sec", type=float, default=DEFAULT_RESUME_COOLDOWN_SEC, help="回补冷却退避秒数（默认 180）")
     ps.add_argument("--finish-grace-sec", type=float, default=DEFAULT_FINISH_GRACE_SEC, help="刚结束结算宽限秒数（默认 60）")
     ps.add_argument("--json", action="store_true", help="输出结构化 JSON")
@@ -1964,6 +1975,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--verified-only", action="store_true", help="日常安全锁：仅派发已通过 record-review 核实的中断单")
         parser.add_argument("--interrupted-only", action="store_true", help="严格仅回补中途断流会话（关闭新鲜短会话自动救回）")
         parser.add_argument("--short-rescue-window-min", type=float, default=DEFAULT_SHORT_RESCUE_WINDOW_MIN, help="自动救回正常收尾且严格 < 15 轮可救短会话的回溯分钟数（默认 1440 分钟即 24 小时，0=关闭；绝不碰 >=15 轮已合格单，也不降级缺工具/429 保护与零进展熔断）")
+        parser.add_argument("--no-under-floor-429-rescue", action="store_true", help="关闭对严格 <15 轮、无缺工具且已过冷却的 429 断流会话自动救回（默认开启，仍严格拦截 >=15 轮 429 会话和缺工具会话）")
         parser.add_argument("--resume-cooldown-sec", type=float, default=DEFAULT_RESUME_COOLDOWN_SEC, help="同一会话回补未达标后的冷却退避秒数（默认 180s，彻底杜绝 watch 每分钟反复空重派）")
         parser.add_argument("--finish-grace-sec", type=float, default=DEFAULT_FINISH_GRACE_SEC, help="正常收尾短会话刚结束后的结算宽限秒数（默认 60s，宽限期内不重复派回补）")
         parser.add_argument("--max-total-resumes-per-thread", type=int, default=DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD, help="同一会话累计未达标回补总次数上限（默认 3；已闭合短单零进展 1 次即停、最多 2 次）")
@@ -2034,6 +2046,7 @@ def build_parser() -> argparse.ArgumentParser:
     prw.add_argument("--codex-bin", default=None)
     prw.add_argument("--verified-only", action="store_true")
     prw.add_argument("--interrupted-only", action="store_true")
+    prw.add_argument("--allow-under-floor-429-rescue", action="store_true")
     prw.add_argument("--allow-fresh-short-min", type=float, default=0.0)
     prw.add_argument("--resume-cooldown-sec", type=float, default=0.0)
     prw.add_argument("--finish-grace-sec", type=float, default=0.0)

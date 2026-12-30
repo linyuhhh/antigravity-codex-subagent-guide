@@ -1247,6 +1247,80 @@ class TestCodexTaskRunner(unittest.TestCase):
         self.assertIn("流式分块解码器", sent_prompt)
         self.assertIn("git diff", sent_prompt)
 
+    def test_under_floor_429_backfill_prioritized_over_new_tasks(self) -> None:
+        """24h 内因 429 断流且严格 <15 轮、无缺工具的旧会话，在额度/限流恢复后应优先于新任务回补；
+        同时 >=15 轮 429 会话和缺工具会话必须继续被安全挡住。"""
+        proj_429 = self.root / "proj_429_rescue"
+        proj_new = self.root / "proj_new_task"
+        proj_429.mkdir(parents=True, exist_ok=True)
+        proj_new.mkdir(parents=True, exist_ok=True)
+
+        t_429_short = "bbbb4291-0000-4000-8000-111111111111"
+        t_429_over = "bbbb4292-0000-4000-8000-222222222222"
+        t_missing = "bbbb4293-0000-4000-8000-333333333333"
+
+        def make_429_session(tid: str, cwd: pathlib.Path, rounds: int, *, unclosed: bool = False, missing_tool: bool = False) -> list[dict]:
+            rows = [
+                {"type": "session_meta", "payload": {"id": tid, "cwd": str(cwd), "source": "exec"}},
+                {"type": "turn_context", "payload": {"turn": 0}},
+                {"type": "event_msg", "payload": {"type": "task_started"}},
+            ]
+            for i in range(rounds):
+                rows.append({"type": "token_usage_record", "payload": {"total_tokens": (i + 1) * 100}})
+                rows.append({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": f"c_{i}"}})
+                if not (missing_tool and i == rounds - 1):
+                    rows.append({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": f"c_{i}"}})
+            if not unclosed:
+                rows.append({"type": "event_msg", "payload": {"type": "task_complete", "error": "HTTP 429 Too Many Requests"}})
+            else:
+                rows.append({"type": "event_msg", "payload": {"type": "error", "message": "HTTP 429 Too Many Requests"}})
+            return rows
+
+        sessions = self.home / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        # 6 hours ago (well within 24h and past 180s cooldown)
+        write_jsonl(sessions / f"rollout-{t_429_short}.jsonl", make_429_session(t_429_short, proj_429, 9), age_sec=21600)
+        write_jsonl(sessions / f"rollout-{t_429_over}.jsonl", make_429_session(t_429_over, proj_429, 16, unclosed=True), age_sec=21600)
+        write_jsonl(sessions / f"rollout-{t_missing}.jsonl", make_429_session(t_missing, proj_429, 7, missing_tool=True), age_sec=21600)
+
+        manifest = self.root / "tasks_429_prio.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {"id": "new-1", "cwd": str(proj_new), "prompt": "检查并修复配置合并器的空字段边界问题并补单测。"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # status shows 1 eligible (<15 429), 1 check_rate_limit (>=15), 1 missing_tool_output
+        r_st = run_runner(self.home, "--max-concurrency", "1", "status", "--tasks", str(manifest), "--json")
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+        rov = json.loads(r_st.stdout)["resume_overview"]
+        self.assertTrue(rov["under_floor_429_rescue_enabled"])
+        self.assertEqual(rov["eligible_now"], 1)
+        self.assertEqual(rov["blocked_by_reason"].get("check_rate_limit"), 1)
+        self.assertEqual(rov["blocked_by_reason"].get("missing_tool_output"), 1)
+
+        # tick with concurrency=1 MUST allocate the sole slot to the <15 429 backfill instead of new-1!
+        mock_ok = self._create_mock_codex("ok")
+        r_tk = run_runner(
+            self.home, "--max-concurrency", "1", "tick",
+            "--tasks", str(manifest), "--hours", "24",
+            "--stagger-sec", "0", "--jitter", "0", "--codex-bin", str(mock_ok), "--json",
+        )
+        self.assertEqual(r_tk.returncode, 0, r_tk.stdout + r_tk.stderr)
+        dtk = json.loads(r_tk.stdout)
+        self.assertEqual([x["thread"] for x in dtk["dispatched_resumes"]], [t_429_short[:12]])
+        self.assertEqual(dtk["dispatched_new_tasks"], [])
+        self._wait_workers_done(1, codex_home=self.home)
+
+        caps = [json.loads(p.read_text(encoding="utf-8")) for p in self.capture_dir.glob("cap_*.json")]
+        self.assertTrue(any("resume" in c["args"] and t_429_short in c["args"] for c in caps))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

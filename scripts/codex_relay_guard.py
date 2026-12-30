@@ -2395,7 +2395,7 @@ def inspect_rollout(
         or (tail_kind == "open_after_message" and not under_floor_open_msg)
         or (tail_kind in ("completion_error", "error_event")
             and (tail_error in ("auth", "missing_env", "cancelled", "other")
-                 or (terminal_event == "turn_aborted" and tail_error not in ("stream", "timeout"))))
+                 or (terminal_event == "turn_aborted" and tail_error not in ("stream", "timeout", "rate_limit"))))
     )
     interrupted = (unclosed or incomplete_tail) and not running and not needs_review
     unrec_info = unrecoverable_map.get(thread_id)
@@ -3256,7 +3256,19 @@ def resume_hold_reason(
     if args.interrupted_only and record["missing_tool_count"]:
         return "missing_tool_output"
     if args.interrupted_only and record.get("ended_on_429"):
-        return "check_rate_limit"
+        allow_429 = bool(getattr(args, "allow_under_floor_429_rescue", False))
+        api_rounds = int(record.get("api_rounds") or 0)
+        idle_sec = float(record.get("idle_seconds") or 0.0)
+        min_429_idle = max(60.0, cooldown_sec)
+        can_rescue_429 = (
+            allow_429
+            and not args.verified_only
+            and rounds < floor
+            and (api_rounds == 0 or api_rounds < floor)
+            and idle_sec >= min_429_idle
+        )
+        if not can_rescue_429:
+            return "check_rate_limit"
     if args.verified_only and record["status"] in ("INTERRUPTED_RESUMABLE", "REVIEW_REQUIRED") and record.get("site_verdict") != "interrupted":
         return "no_verified_verdict"
     if args.only_under_target and rounds >= floor and not under_user_floor:
@@ -4293,6 +4305,8 @@ def add_resume_filters(parser: argparse.ArgumentParser, *, planning: bool) -> No
                         help="只恢复检测到中断的任务；缺工具结果、末轮限流转复核")
     parser.add_argument("--allow-fresh-short-min", type=float, default=0.0,
                         help="在 --interrupted-only 下，允许额外救回最近 N 分钟内刚正常收尾且严格不足 15 轮的新鲜短会话（0=关闭，绝不降级缺工具/429保护或挖旧单）")
+    parser.add_argument("--allow-under-floor-429-rescue", action="store_true",
+                        help="在 --interrupted-only 下，允许在冷却后自动救回严格 <15 轮、无缺工具且因 429 限流断流的未达标会话（仍严格拦截 >=15 轮已可能豁免会话及缺工具会话）")
     parser.add_argument("--resume-cooldown-sec", type=float, default=0.0,
                         help="同一会话回补未达标后的最小冷却秒数（0=不冷却；watch 调度默认 180s 防每分钟空重试）")
     parser.add_argument("--finish-grace-sec", type=float, default=0.0,

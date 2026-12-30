@@ -1924,6 +1924,69 @@ print("ok")
         chk_rc = json.loads(run_cli(self.home, "check", tid_m, "--json").stdout)
         self.assertEqual((chk_rc["status"], chk_rc["unrecoverable_kind"]), ("UNRECOVERABLE", "reasoning_or_context_broken"))
 
+    def test_under_floor_429_rescue_flag_and_safety_bounds(self) -> None:
+        ids = [f"81818181-1111-4111-8111-{i:012d}" for i in range(4)]
+        # 0: <15 rounds, 429 on task_complete, no missing tool, 10m old -> ELIGIBLE when flag enabled
+        rec0 = make_0180_session(ids[0], str(self.workdir), 2, 10, unclosed=False)
+        rec0.extend([
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+            {"type": "token_usage_record", "payload": {}},
+            {"type": "event_msg", "payload": {"type": "task_complete", "error": "HTTP 429 Too Many Requests"}},
+        ])
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{ids[0]}.jsonl", rec0, age_sec=600)
+
+        # 1: <15 rounds, 429 on turn_aborted, no missing tool, 10m old -> ELIGIBLE when flag enabled
+        rec1 = make_0180_session(ids[1], str(self.workdir), 2, 8, unclosed=True)
+        rec1.append({"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "HTTP 429 Too Many Requests"}})
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{ids[1]}.jsonl", rec1, age_sec=600)
+
+        # 2: >=15 rounds, 429 mid-turn error (still open turn), 10m old -> MUST STAY BLOCKED (check_rate_limit)
+        rec2 = make_0180_session(ids[2], str(self.workdir), 2, 16, unclosed=True)
+        rec2.append({"type": "event_msg", "payload": {"type": "error", "message": "HTTP 429 Too Many Requests"}})
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{ids[2]}.jsonl", rec2, age_sec=600)
+
+        # 3: <15 rounds, 429 fresh 20s ago (< 180s cooldown) -> MUST STAY BLOCKED (check_rate_limit)
+        rec3 = make_0180_session(ids[3], str(self.workdir), 2, 9, unclosed=False)
+        rec3.extend([
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+            {"type": "token_usage_record", "payload": {}},
+            {"type": "event_msg", "payload": {"type": "task_complete", "error": "HTTP 429 Too Many Requests"}},
+        ])
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(20)}-{ids[3]}.jsonl", rec3, age_sec=20)
+
+        # Without flag: all 4 blocked as check_rate_limit
+        p_off = json.loads(run_cli(
+            self.home, "plan", "--hours", "24", "--interrupted-only",
+            "--resume-cooldown-sec", "180", "--json",
+        ).stdout)
+        self.assertEqual(p_off["dispatch_resume_queue"], [])
+        self.assertEqual(p_off["review_counts"].get("check_rate_limit"), 4)
+
+        # With --allow-under-floor-429-rescue: only ids[0] & ids[1] rescued; >=15 and fresh 20s remain blocked
+        p_on = json.loads(run_cli(
+            self.home, "plan", "--hours", "24", "--interrupted-only",
+            "--allow-under-floor-429-rescue", "--resume-cooldown-sec", "180", "--json",
+        ).stdout)
+        self.assertEqual({x["thread_id"] for x in p_on["dispatch_resume_queue"]}, {ids[0], ids[1]})
+        self.assertEqual(p_on["review_counts"].get("check_rate_limit"), 2)
+
+        # Resume actually succeeds for ids[0] with the flag and stays blocked for ids[2]
+        dump = self.workdir / "args_429.json"
+        mock = self._create_mock_codex("ok", dump)
+        r_ok = run_cli(
+            self.home, "resume", ids[0], "--interrupted-only",
+            "--allow-under-floor-429-rescue", "--resume-cooldown-sec", "180",
+            "--codex-bin", str(mock), "--prompt", "continue engineering fix", "--jitter", "0",
+        )
+        self.assertIn(r_ok.returncode, (0, 2), r_ok.stdout + r_ok.stderr)
+        self.assertTrue(dump.exists())
+        r_blk = run_cli(
+            self.home, "resume", ids[2], "--interrupted-only",
+            "--allow-under-floor-429-rescue", "--resume-cooldown-sec", "180",
+            "--codex-bin", str(mock), "--prompt", "do not touch", "--jitter", "0",
+        )
+        self.assertEqual(r_blk.returncode, 10, r_blk.stdout + r_blk.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

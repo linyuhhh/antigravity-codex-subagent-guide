@@ -23,6 +23,10 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import codex_relay_guard as guard  # noqa: E402
 
 
+def _recent_stamp(age_sec: float = 600.0) -> str:
+    return time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime(time.time() - age_sec))
+
+
 def write_jsonl(path: pathlib.Path, records: list[dict], age_sec: float = 600.0) -> pathlib.Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [json.dumps(r, ensure_ascii=False) for r in records]
@@ -773,14 +777,14 @@ print("slow ok")
         """
         # 1) 同一 thread_id 两份副本：旧副本中断 6 轮，新副本已完成 20 轮 -> 合并为 1 条 OK
         t_dup_ok = "20202020-1111-1111-1111-111111111111"
-        write_jsonl(self.sessions / f"rollout-2026-12-28T10-00-00-{t_dup_ok}.jsonl", make_0180_session(t_dup_ok, str(self.workdir), 1, 6, unclosed=True, missing_tool=True), age_sec=1200)
-        write_jsonl(self.sessions / f"rollout-2026-12-28T11-00-00-{t_dup_ok}.jsonl", make_0180_session(t_dup_ok, str(self.workdir), 2, 20), age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(1200)}-{t_dup_ok}.jsonl", make_0180_session(t_dup_ok, str(self.workdir), 1, 6, unclosed=True, missing_tool=True), age_sec=1200)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_dup_ok}.jsonl", make_0180_session(t_dup_ok, str(self.workdir), 2, 20), age_sec=600)
 
         # 2) 同一 thread_id 两份副本：其中一份带 JSON 转义引号示例密钥 -> 整体粘性 SECRET_TAINTED
         t_dup_sec = "20202020-2222-2222-2222-222222222222"
-        write_jsonl(self.sessions / f"rollout-2026-12-28T10-00-00-{t_dup_sec}.jsonl", make_0180_session(t_dup_sec, str(self.workdir), 2, 18), age_sec=1200)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(1200)}-{t_dup_sec}.jsonl", make_0180_session(t_dup_sec, str(self.workdir), 2, 18), age_sec=1200)
         escaped_kv = 'api' + '_key = "' + 'demoSecretVal987654"'
-        write_jsonl(self.sessions / f"rollout-2026-12-28T11-00-00-{t_dup_sec}.jsonl", make_0180_session(t_dup_sec, str(self.workdir), 2, 10, secret_text=escaped_kv), age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_dup_sec}.jsonl", make_0180_session(t_dup_sec, str(self.workdir), 2, 10, secret_text=escaped_kv), age_sec=600)
 
         # 3) 早期回合调用 spawn_agent 后被 turn_aborted（无 task_complete 且无 tool_output），随后新回合干净闭合 -> OK 且 missing_tool=0
         t_aborted_spawn = "20202020-3333-3333-3333-333333333333"
@@ -804,14 +808,14 @@ print("slow ok")
             {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "finished cleanly"}},
             {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "finished cleanly", "error": {}}},
         ]
-        write_jsonl(self.sessions / f"rollout-2026-12-28T12-00-00-{t_aborted_spawn}.jsonl", recs_spawn, age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_aborted_spawn}.jsonl", recs_spawn, age_sec=600)
 
         # 4) 子代理线程默认按真实轮数评估（不误藏已合格或待救的 spawn_agent 线程），仅在显式 --skip-subagent 时跳过；
         #    另外新增 0 轮(不计入/太短不计)线程 -> 默认自动 ZERO_ROUND_SKIP 不浪费槽位
         t_sub = "20202020-4444-4444-4444-444444444444"
         sub_recs = make_0180_session(t_sub, str(self.workdir), 2, 18)
         sub_recs[0]["payload"]["source"] = {"subagent": {"parent": t_dup_ok}}
-        write_jsonl(self.sessions / f"rollout-2026-12-28T12-10-00-{t_sub}.jsonl", sub_recs, age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_sub}.jsonl", sub_recs, age_sec=600)
 
         t_zero = "20202020-9999-9999-9999-999999999999"
         zero_recs = [
@@ -820,7 +824,7 @@ print("slow ok")
             {"type": "event_msg", "payload": {"type": "task_started"}},
             {"type": "event_msg", "payload": {"type": "task_complete", "error": {"message": "429 Too Many Requests"}}},
         ]
-        write_jsonl(self.sessions / f"rollout-2026-12-28T12-15-00-{t_zero}.jsonl", zero_recs, age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_zero}.jsonl", zero_recs, age_sec=600)
 
         # 5) 其余 4 类认证头/凭据盲区样本（运行时动态拼接，测试文件源码无连续凭据字面量）
         samples = [
@@ -830,7 +834,7 @@ print("slow ok")
             ("20202020-8888-8888-8888-888888888888", "ht" + "tps://alice:" + "passWord123@example.com/api"),
         ]
         for tid, payload_txt in samples:
-            write_jsonl(self.sessions / f"rollout-2026-12-28T12-20-00-{tid}.jsonl", make_0180_session(tid, str(self.workdir), 2, 10, secret_text=payload_txt), age_sec=600)
+            write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{tid}.jsonl", make_0180_session(tid, str(self.workdir), 2, 10, secret_text=payload_txt), age_sec=600)
 
         r_dup_ok = run_cli(self.home, "check", t_dup_ok, "--json")
         self.assertEqual(r_dup_ok.returncode, 0, r_dup_ok.stdout + r_dup_ok.stderr)
@@ -884,7 +888,7 @@ print("slow ok")
         3) 未满 15 轮(8轮)且末轮中途撞 429 -> 仍为 INTERRUPTED_RESUMABLE，照常回补。
         """
         t_single_ok = "30303030-1111-1111-1111-111111111111"
-        write_jsonl(self.sessions / f"rollout-2026-12-28T14-00-00-{t_single_ok}.jsonl", make_0180_session(t_single_ok, str(self.workdir), 1, 18), age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_single_ok}.jsonl", make_0180_session(t_single_ok, str(self.workdir), 1, 18), age_sec=600)
 
         t_429_mid_ok = "30303030-2222-2222-2222-222222222222"
         r429_ok = make_0180_session(t_429_mid_ok, str(self.workdir), 1, 16)
@@ -892,7 +896,7 @@ print("slow ok")
         r429_ok.append({"type": "event_msg", "payload": {"type": "task_started"}})
         r429_ok.append({"type": "token_usage_record", "payload": {"total_tokens": 9999}})
         r429_ok.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"codex_error_info": "response_too_many_failed_attempts", "message": "exceeded retry limit, last status: 429 Too Many Requests"}}})
-        write_jsonl(self.sessions / f"rollout-2026-12-28T14-10-00-{t_429_mid_ok}.jsonl", r429_ok, age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_429_mid_ok}.jsonl", r429_ok, age_sec=600)
 
         t_429_short = "30303030-3333-3333-3333-333333333333"
         r429_short = make_0180_session(t_429_short, str(self.workdir), 1, 7)
@@ -900,13 +904,13 @@ print("slow ok")
         r429_short.append({"type": "event_msg", "payload": {"type": "task_started"}})
         r429_short.append({"type": "token_usage_record", "payload": {"total_tokens": 8888}})
         r429_short.append({"type": "event_msg", "payload": {"type": "task_complete", "error": {"codex_error_info": "response_too_many_failed_attempts", "message": "exceeded retry limit, last status: 429 Too Many Requests"}}})
-        write_jsonl(self.sessions / f"rollout-2026-12-28T14-20-00-{t_429_short}.jsonl", r429_short, age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_429_short}.jsonl", r429_short, age_sec=600)
 
         # 4) 排序校验：4 轮中断单必须排在 53 轮中断单前面，杜绝高轮数老单霸占队头饿死低轮数未通过单
         t_intr_4 = "30303030-4444-4444-4444-444444444444"
         t_intr_53 = "30303030-5555-5555-5555-555555555555"
-        write_jsonl(self.sessions / f"rollout-2026-12-28T14-25-00-{t_intr_4}.jsonl", make_0180_session(t_intr_4, str(self.workdir), 1, 4, unclosed=True), age_sec=600)
-        write_jsonl(self.sessions / f"rollout-2026-12-28T14-30-00-{t_intr_53}.jsonl", make_0180_session(t_intr_53, str(self.workdir), 5, 53, unclosed=True), age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_intr_4}.jsonl", make_0180_session(t_intr_4, str(self.workdir), 1, 4, unclosed=True), age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_intr_53}.jsonl", make_0180_session(t_intr_53, str(self.workdir), 5, 53, unclosed=True), age_sec=600)
 
         self.assertEqual(run_cli(self.home, "check", t_single_ok, "--json").returncode, 0)
         self.assertEqual(run_cli(self.home, "check", t_429_mid_ok, "--json").returncode, 0)
@@ -949,12 +953,12 @@ print("slow ok")
         """验证高并发(20)与低并发(6)下，--max-resume-slots 能让回补与正常新任务稳定并行互不饿死，且自动扣减在跑回补锁数。"""
         # 制造 8 条待回补单 + 1 条正在跑的回补(带活原子锁)
         t_running_res = "40404040-0000-0000-0000-000000000000"
-        write_jsonl(self.sessions / f"rollout-2026-12-28T15-00-00-{t_running_res}.jsonl", make_0180_session(t_running_res, str(self.workdir), 1, 6, unclosed=True), age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_running_res}.jsonl", make_0180_session(t_running_res, str(self.workdir), 1, 6, unclosed=True), age_sec=600)
         ok, _ = guard.acquire_thread_lock(str(self.home), t_running_res)
         self.assertTrue(ok)
         for i in range(1, 9):
             tid = f"40404040-{i:04d}-0000-0000-000000000000"
-            write_jsonl(self.sessions / f"rollout-2026-12-28T15-0{i}-00-{tid}.jsonl", make_0180_session(tid, str(self.workdir), 1, 5 + i % 6), age_sec=600)
+            write_jsonl(self.sessions / f"rollout-{_recent_stamp(600 + i)}-{tid}.jsonl", make_0180_session(tid, str(self.workdir), 1, 5 + i % 6), age_sec=600)
 
         # 1) 高并发 20 + 回补上限 4：已有 1 路在跑回补 -> 新派 3 路回补(总回补=4) + 留 16 路给正常新任务(总并发=20)
         r_hi = run_cli(self.home, "--max-concurrency", "20", "plan", "--hours", "24", "--only-under-target", "--max-resume-slots", "4", "--json")
@@ -975,7 +979,7 @@ print("slow ok")
 
         # 3) resume 过程中若 stderr 返回“100 次上限”，必须立刻永久封存进 UNRECOVERABLE，避免反复派单
         t_cap_rt = "40404040-9999-0000-0000-000000000000"
-        write_jsonl(self.sessions / f"rollout-2026-12-28T16-00-00-{t_cap_rt}.jsonl", make_0180_session(t_cap_rt, str(self.workdir), 2, 28, unclosed=True), age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_cap_rt}.jsonl", make_0180_session(t_cap_rt, str(self.workdir), 2, 28, unclosed=True), age_sec=600)
         py_cap = pathlib.Path(self._tmp.name) / "mock_codex_cap100.py"
         py_cap.write_text('import sys\nprint("本会话累计调用已达 100 次上限", file=sys.stderr)\nsys.exit(1)\n', encoding="utf-8")
         if os.name == "nt":
@@ -992,7 +996,7 @@ print("slow ok")
     def test_buffer_does_not_reopen_closed_sessions(self) -> None:
         ids = [f"60606060-1111-1111-1111-{i:012d}" for i in range(6)]
         for i, (rounds, interrupted) in enumerate([(15, False)] * 4 + [(14, True), (21, True)]):
-            write_jsonl(self.sessions / f"rollout-2026-12-28T12-00-00-{ids[i]}.jsonl",
+            write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{ids[i]}.jsonl",
                         make_0180_session(ids[i], str(self.workdir), 2, rounds, unclosed=interrupted))
         opts = ("--min-assistant-rounds", "16", "--max-concurrency", "20")
         for action in ("plan", "recover"):
@@ -1026,7 +1030,7 @@ print("slow ok")
                 rec.extend([{"type": "event_msg", "payload": {"type": "task_started"}},
                             {"type": "token_usage_record", "payload": {}},
                             {"type": "event_msg", "payload": {"type": "task_complete", "error": "HTTP 429 Too Many Requests"}}])
-            write_jsonl(self.sessions / f"rollout-2026-12-28T11-00-00-{ids[i]}.jsonl", rec)
+            write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{ids[i]}.jsonl", rec)
         flags = ("--only-under-target", "--interrupted-only")
         def plan(*more):
             res = run_cli(self.home, "plan", "--hours", "0", *flags, *more, "--json")
@@ -1270,15 +1274,15 @@ print("slow ok")
             "type": "token_usage_record",
             "payload": {"response_id": rid_int, "thread_id": tid_int, "session_id": tid_int},
         })
-        write_jsonl(self.sessions / f"rollout-2026-12-28T10-00-00-{tid_int}.jsonl", rows_int, age_sec=7200)
-        write_jsonl(self.sessions / f"rollout-2026-12-28T11-00-00-{tid_int}.jsonl", rows_int, age_sec=3600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(7200)}-{tid_int}.jsonl", rows_int, age_sec=7200)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(3600)}-{tid_int}.jsonl", rows_int, age_sec=3600)
 
         rows_pass = make_0180_session(tid_pass, str(self.workdir), 2, 10, unclosed=True)
         rows_pass.append({
             "type": "token_usage_record",
             "payload": {"response_id": rid_pass, "thread_id": tid_pass, "session_id": tid_pass},
         })
-        write_jsonl(self.sessions / f"rollout-2026-12-28T12-00-00-{tid_pass}.jsonl", rows_pass, age_sec=1800)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(1800)}-{tid_pass}.jsonl", rows_pass, age_sec=1800)
 
         found = run_cli(self.home, "find-response", rid_int, "--json")
         self.assertEqual(found.returncode, 0, found.stderr)
@@ -1440,14 +1444,14 @@ print("slow ok")
             recs_12.append({"type": "token_usage_record", "payload": {"total_tokens": 9000 + extra_i}})
             recs_12.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "summary"}})
         recs_12.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "summary"}})
-        write_jsonl(self.sessions / f"rollout-2026-12-29T04-33-00-{t_12}.jsonl", recs_12, age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_12}.jsonl", recs_12, age_sec=600)
 
         # 构造 29 次工具调用 + 2 次纯文本总结（tur=31, bursts=29 -> 稳稳 OK）
         recs_29 = make_0180_session(t_29, str(self.workdir), 3, 29)
         for extra_i in range(2):
             recs_29.append({"type": "token_usage_record", "payload": {"total_tokens": 9500 + extra_i}})
             recs_29.append({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "summary"}})
-        write_jsonl(self.sessions / f"rollout-2026-12-29T01-55-00-{t_29}.jsonl", recs_29, age_sec=600)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(600)}-{t_29}.jsonl", recs_29, age_sec=600)
 
         r12 = run_cli(self.home, "check", t_12, "--json")
         self.assertEqual(r12.returncode, 2, r12.stdout + r12.stderr)
@@ -1786,44 +1790,38 @@ print("ok")
         self.assertLessEqual(peak, 2, f"峰值同时运行进程数超限: peak={peak}")
         self.assertEqual(guard.list_active_concurrency_slots(str(self.home)), [])
 
-    def test_enforce_min_rounds_25_with_fresh_window_protects_old_settled_and_rescues_fresh_short(self) -> None:
-        """加 10 轮安全冗余回归（15 -> 25 轮）：
-        - 开启 --enforce-min-rounds --enforce-window-min 25 时，刚结束的 19 轮短单必须判 NEED_RESUME 自动补到 25+；
-        - 超过 25 分钟的历史已合格 19 轮老单保持 OK 不误重跑；
-        - 超过 25 分钟但低于 15 轮硬底线的 13 轮老单仍必须判 NEED_RESUME 救回；
-        - 窗口=0 时全量按 25 轮判定。
+    def test_completed_sessions_at_or_above_15_never_force_padded_even_with_legacy_flags(self) -> None:
+        """去凑轮回归：凡正常结束且 >= 15 轮的会话（如 16/19/26 轮），即使传入旧参数 --min-assistant-rounds 25 --enforce-min-rounds，
+        effective_min_assistant_rounds 也必须恒封顶在 15，绝不误判 NEED_RESUME 强制凑轮；仅真实 < 15 轮未达标会话才记 NEED_RESUME。
         """
         tid_fresh_19 = "9f500001-0000-4000-8000-111111111111"
         tid_old_19 = "9f500002-0000-4000-8000-111111111111"
         tid_old_13 = "9f500003-0000-4000-8000-111111111111"
         tid_fresh_26 = "9f500004-0000-4000-8000-111111111111"
-        write_jsonl(self.sessions / f"rollout-{tid_fresh_19}.jsonl", make_0180_session(tid_fresh_19, str(self.workdir), 2, 19), age_sec=120)
-        write_jsonl(self.sessions / f"rollout-{tid_old_19}.jsonl", make_0180_session(tid_old_19, str(self.workdir), 2, 19), age_sec=3600)
-        write_jsonl(self.sessions / f"rollout-{tid_old_13}.jsonl", make_0180_session(tid_old_13, str(self.workdir), 2, 13), age_sec=3600)
-        write_jsonl(self.sessions / f"rollout-{tid_fresh_26}.jsonl", make_0180_session(tid_fresh_26, str(self.workdir), 2, 26), age_sec=120)
+        write_jsonl(self.sessions / f"rollout-{tid_fresh_19}.jsonl", make_0180_session(tid_fresh_19, str(self.workdir), 1, 19), age_sec=120)
+        write_jsonl(self.sessions / f"rollout-{tid_old_19}.jsonl", make_0180_session(tid_old_19, str(self.workdir), 1, 19), age_sec=3600)
+        write_jsonl(self.sessions / f"rollout-{tid_old_13}.jsonl", make_0180_session(tid_old_13, str(self.workdir), 1, 13), age_sec=3600)
+        write_jsonl(self.sessions / f"rollout-{tid_fresh_26}.jsonl", make_0180_session(tid_fresh_26, str(self.workdir), 1, 26), age_sec=120)
 
-        # 带 25 分钟新鲜窗口：fresh 19 + old 13 进 NEED_RESUME；old 19 + fresh 26 为 OK
-        p_win = json.loads(
+        p_legacy = json.loads(
             run_cli(
                 self.home, "--max-concurrency", "4",
                 "--min-assistant-rounds", "25", "--enforce-min-rounds", "--enforce-window-min", "25",
                 "plan", "--hours", "24", "--json",
             ).stdout
         )
-        self.assertEqual(p_win["effective_min_assistant_rounds"], 25)
-        self.assertEqual(p_win["breakdown_by_status"], {"OK": 2, "NEED_RESUME": 2})
-        self.assertEqual({x["thread_id"] for x in p_win["dispatch_resume_queue"]}, {tid_fresh_19, tid_old_13})
+        self.assertEqual(p_legacy["effective_min_assistant_rounds"], 15)
+        self.assertEqual(p_legacy["breakdown_by_status"], {"OK": 3, "NEED_RESUME": 1})
+        self.assertEqual({x["thread_id"] for x in p_legacy["dispatch_resume_queue"]}, {tid_old_13})
 
-        # 窗口=0（全量强校验 25 轮）：old 19 也会进入 NEED_RESUME
-        p_all = json.loads(
+        # 加 --interrupted-only 时，连正常收尾的 13 轮短单也不自动续跑（只救真正中断单）
+        p_int = json.loads(
             run_cli(
                 self.home, "--max-concurrency", "4",
-                "--min-assistant-rounds", "25", "--enforce-min-rounds", "--enforce-window-min", "0",
-                "plan", "--hours", "24", "--json",
+                "plan", "--hours", "24", "--interrupted-only", "--json",
             ).stdout
         )
-        self.assertEqual(p_all["breakdown_by_status"], {"OK": 1, "NEED_RESUME": 3})
-        self.assertEqual({x["thread_id"] for x in p_all["dispatch_resume_queue"]}, {tid_fresh_19, tid_old_19, tid_old_13})
+        self.assertEqual(p_int["dispatch_resume_queue"], [])
 
     def test_record_success_from_lower_concurrency_worker_never_drags_down_higher_cap(self) -> None:
         """实测回归：无 429 时，早期以 --max-concurrency 2 启动的旧任务结束调用 record_success(2)，绝不可把新设的 22 并发上限拖低到 2；即使 429 降速到 11 期间，旧 2 并发任务成功也只能回升(11->12)绝不降回 2。"""

@@ -139,10 +139,8 @@ RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
 CACHE_SCHEMA_VERSION = 14
-# 站方硬底线为 15 轮；未开启 --enforce-min-rounds 时高于 15 的目标只用于统计报告，防误重跑历史已合格会话。
-# 开启 --enforce-min-rounds（如 --min-assistant-rounds 25，+10 轮安全冗余）后将真正按设定轮数判定合格。
+# 站方基础下限为 15 轮；新规明确禁止“机械凑轮/空转无推进”，因此自动判定下限恒封顶在 15 轮，绝不对已正常结束会话强行凑轮。
 ASSISTANT_FLOOR = 15
-DEFAULT_SAFE_MIN_ROUNDS = 25
 DEFAULT_HANDOFF_ROUNDS = 78
 DEFAULT_HANDOFF_TOKENS = 180000
 REVIEWABLE_INTERRUPTED_TAIL_KINDS = ("completion_error", "error_event", "copy_conflict", "incomplete_reply", "open_turn", "open_after_message")
@@ -198,10 +196,8 @@ def _parse_toml_minimal(text: str) -> dict[str, Any]:
 
 
 def effective_min_rounds(requested: int, enforce_min_rounds: bool = False) -> int:
+    _ = enforce_min_rounds  # 保留参数签名兼容旧调用，已禁用高于 15 轮的强制凑轮
     req = max(1, int(requested))
-    if enforce_min_rounds:
-        # 严格按目标轮数判合格（如 25 轮 = 15 + 10 安全冗余），上限安全封顶 95（低于站方 100 次硬上限）
-        return min(95, req)
     return min(req, ASSISTANT_FLOOR)
 
 
@@ -2158,18 +2154,11 @@ def inspect_rollout(
     # 只看最后一个回合是否仍处于打开未闭合状态，不被早期 turn_aborted 的 started>complete 历史差值误伤
     unclosed = in_open_turn
     # 已达下限且仅末轮限流时沿用本地防重复策略，不推断站方是否豁免。
+    _ = (enforce_min_rounds, enforce_window_min)
     requested_min_rounds = min_assistant_rounds
     requested_min_user_turns = max(1, int(min_user_turns))
-    strict_target = effective_min_rounds(requested_min_rounds, enforce_min_rounds=enforce_min_rounds)
-    idle_sec_now = max(0.0, time.time() - mtime)
-    if enforce_min_rounds and enforce_window_min > 0 and idle_sec_now > enforce_window_min * 60.0:
-        # 超过新鲜窗口的历史已结束会话仅按 15 轮 / 1 用户轮硬底线兜底，防切回老号时误重跑几百条历史已合格单；
-        # 窗口内刚结束的新会话强制按用户+1轮 & 助手+10轮(默认本地用户>=2即站方3~4轮、助手>=25轮)自动补满安全冗余。
-        min_assistant_rounds = min(strict_target, ASSISTANT_FLOOR)
-        min_user_turns = 1
-    else:
-        min_assistant_rounds = strict_target
-        min_user_turns = requested_min_user_turns
+    min_assistant_rounds = effective_min_rounds(requested_min_rounds)
+    min_user_turns = requested_min_user_turns
     exempt_429_qualified = bool(
         ended_on_429
         and not unclosed
@@ -4008,9 +3997,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--account", default=None, help="可选：指定已注册账号的 account_id 或 label（如 primary / acc2）")
     p.add_argument("--no-account-isolation", action="store_true", help="关闭按当前密钥指纹自动路由到隔离账号目录")
     p.add_argument("--min-user-turns", type=int, default=1, help="本地 Codex 回合下限（默认 1），不代表站方认定的用户消息数")
-    p.add_argument("--min-assistant-rounds", type=int, default=15, help="助手轮数目标（默认 15；配合 --enforce-min-rounds 可强制按 25 轮等更高标准判定合格）")
-    p.add_argument("--enforce-min-rounds", action="store_true", help="真正强制按 --min-assistant-rounds（如 25 轮=+10 轮安全冗余）判定达标，不再封顶在 15 轮")
-    p.add_argument("--enforce-window-min", type=float, default=0.0, help="配合 --enforce-min-rounds：仅对最近 N 分钟内结束的会话强制按高门槛补齐（0=全部扫描窗口），防重跑历史旧已合格单")
+    p.add_argument("--min-assistant-rounds", type=int, default=15, help="助手轮数参考目标（默认 15；为防触发机械凑轮风控，自动判定下限恒封顶在 15 轮）")
+    p.add_argument("--enforce-min-rounds", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--enforce-window-min", type=float, default=0.0, help=argparse.SUPPRESS)
     p.add_argument("--max-concurrency", type=int, default=20, help="总并发槽位上限（默认 20，回补与新开共享）")
     p.add_argument("--active-grace-sec", type=int, default=300, help="未名新建进程静默保护秒数（默认 300s）")
     p.add_argument("--handoff-rounds", type=int, default=DEFAULT_HANDOFF_ROUNDS, help="触发 HANDOFF.md 交接预警的 API 轮数阈值（默认 78，0 表示关闭）")

@@ -103,7 +103,7 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" doctor --wor
    # 换好新 tasks.json 后再恢复派发
    python3 -B scripts/codex_task_runner.py --codex-home "${CODEX_HOME:?}" resume-dispatch --json
    ```
-- 脚本自动给每条新任务附加「25~35 轮软收口 + `HANDOFF.md` 交接 + 禁 `spawn_agent` + 禁密钥 + 禁 `pkill`」合同，子进程原始输出不回显日志，并直接联动 `codex_relay_guard.py` 的全局 429/403 熔断器与 `env_key` 预检。
+- 脚本**原样传递真实工程提示词**（不再给任务追加任何固定模板尾巴或轮数要求，安全守则与 `HANDOFF.md` 规范统一由项目/全局 `AGENTS.md` 承载），默认**仅自动恢复真正中途断流/异常中断的会话**（绝不对已正常结束的会话机械凑轮），子进程原始输出不回显日志，并直接联动 `codex_relay_guard.py` 的全局 429/403 熔断器与 `env_key` 预检。
 
 ### 每 8 分钟规划一次
 
@@ -286,7 +286,7 @@ python scripts/codex_relay_guard.py --max-concurrency 20 breaker --reset
    python3 -B scripts/codex_task_runner.py --codex-home "$CODEX_HOME" --max-concurrency 2 watch --tasks tasks.json --hours 24 --max-resume-slots 2 --env-file ~/.codex_env --interval 60
    ```
 3. **脚本自动完成的防翻车动作**：
-  - **用户+1轮 & 助手+10轮安全冗余（默认本地用户≥2≈站方3~4轮、助手≥25轮达标、目标35~45轮）**：`codex_task_runner.py` 默认将新任务目标拉高到 **35~45 轮（最低 25+ 轮）**，并在最近 25 分钟新鲜窗口内强制按 **本地用户≥2（站方3~4轮）且助手≥25轮**（`--min-user-turns 2 --min-assistant-rounds 25 --enforce-min-rounds --enforce-window-min 25`）把擦边短单自动补满，彻底告别 13~20 轮擦边与单轮提问风险，同时保留历史老已合格单不误重跑。
+  - **严格反凑轮 / 反模板刷量（对标 S/A 档真实工程质量）**：`codex_task_runner.py` 原样发送你的真实工程提示词，不拼接任何固定模板或目标轮数尾巴；默认只恢复真正中途断流/未闭合会话（`INTERRUPTED_RESUMABLE`），绝不对已正常收尾会话强制追问凑轮，避免触发站方 C 档（机械凑轮/空转无推进/脚本刷量）断额或停权风控。
   - **OS 原子硬并发闸门（零超发）**：无论新任务 worker、回补 worker 还是直接调用 `codex_relay_guard.py resume`，启动 `codex` 前一律必须抢占 `relay_guard/concurrency_slots/slot_*.lock` 原子槽位并复核本机存活 `codex` 进程数，从内核原语杜绝并发超发；
    - **429 精准分型与单路探路**：自动区分 `rate_limit_429_concurrency`（并发超限，短冷却 30s 起）与 `rate_limit_429_daily_quota`（日额用尽，60s 指数退避），且 2 并发账号撞 429 后降为 **1 并发单路探路**，成功后再自动回升；
    - **单向指纹识别（绝不落盘明文 Key）**：仅计算 `SHA-256` 12 位不可逆指纹 `acct_<12hex>`，所有日志与 `account_registry.json` 零密钥明文；

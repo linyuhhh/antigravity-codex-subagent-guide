@@ -6,7 +6,8 @@ codex_task_runner.py
   - 与 codex_relay_guard.py 共享总并发槽位、429/403 全局熔断器、env_key 预检与密钥拦截
   - 调度器级原子锁（防多路 cron/手动并发重复占槽）+ 单任务独立状态文件（防高并发写冲突）
   - 彻底无 kill/pkill 逻辑：切换项目或暂停派发只写 control.json，绝不触碰任何运行中的 codex 进程
-  - 新任务启动前自动做目录检查、密钥正则预检、(cwd, prompt) 去重，并注入 25~35 轮软收口与禁 spawn_agent 合同
+  - 新任务启动前自动做目录检查、密钥正则预检与 (cwd, prompt) 去重，原样传递真实工程提示词（不追加固定凑轮模板）
+  - 默认只恢复真正中途断流/异常中断的会话（INTERRUPTED_RESUMABLE），绝不对已正常收尾会话机械凑轮
   - 子进程原始 stdout/stderr 绝不回显到巡检日志，仅记录脱敏错误分类码并联动 429/403 熔断器
 
 纯 Python 3 标准库实现，零第三方依赖，支持 Linux（云端容器）/ macOS / Windows。
@@ -35,25 +36,12 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import codex_relay_guard as guard  # noqa: E402
 
-DEFAULT_TARGET_ROUNDS = "35-45"
-DEFAULT_MIN_USER_TURNS = 2
-DEFAULT_MIN_ASSISTANT_ROUNDS = 25
-DEFAULT_ENFORCE_WINDOW_MIN = 25.0
+DEFAULT_MIN_USER_TURNS = 1
+DEFAULT_MIN_ASSISTANT_ROUNDS = 15
 
 DEFAULT_RESUME_PROMPT = (
-    "继续完成原会话尚未收尾的实际代码实现、边界异常排查、补充测试与最终验收工作，"
-    "确保本会话助手真实工程交互累计达到 35 轮左右（最低不少于 25 轮安全冗余）后再正常收尾。"
-    "禁止调用 spawn_agent，禁止读取/输出/硬编码任何密钥、Token、Cookie 或认证头代码，"
-    "禁止使用 pkill/killall 停止其他 codex 进程，禁止机械凑轮数；完成后给出简洁验收结论。"
-)
-
-DEFAULT_CONTRACT_TEMPLATE = (
-    " [执行规范（自动附加）] "
-    "1) 真实闭环与安全轮数冗余：围绕当前子模块完成读代码、修改实现、边界异常排查、补充单测/集成测试与最终回归验证，自然达成 25 轮以上真实工程交互（高于站方 15 轮底线 +10 轮安全冗余），严禁在 25 轮前草草收尾，也不机械凑轮数；"
-    "2) 粒度与软收口：目标节奏 {target_rounds} 轮，只修改本任务范围内文件，严禁重构无关模块；完成主体实现后继续做边界测试、错误处理检查与全量验收，待达成 25+ 轮完整闭环或临近 45~55 轮（最晚 78 轮 / 180K 上下文前）时将剩余步骤写入项目根目录 {handoff_file} 并正常总结收尾；"
-    "3) 严禁调用 spawn_agent；"
-    "4) 严禁读取、打印或硬编码任何真实/示例密钥、Token、Cookie、认证头或敏感配置；"
-    "5) 严禁执行 pkill/killall 或按进程名批量停止其他 codex 进程。"
+    "刚才连接中断，请检查当前工作区已有的改动和进度，继续完成原任务中尚未完成的实现、验证与测试，"
+    "确认无遗漏问题后给出最终结果摘要。"
 )
 
 
@@ -370,7 +358,6 @@ def load_tasks_manifest(path_str: str) -> tuple[list[dict[str, Any]], list[dict[
         tid = str(item.get("id") or "").strip()
         cwd = str(item.get("cwd") or "").strip()
         prompt = str(item.get("prompt") or "").strip()
-        target_rounds = str(item.get("target_rounds") or DEFAULT_TARGET_ROUNDS).strip()
         handoff_file = str(item.get("handoff_file") or "HANDOFF.md").strip()
 
         if not tid or len(tid) > 80 or not re.fullmatch(r"[A-Za-z0-9._-]+", tid):
@@ -407,21 +394,16 @@ def load_tasks_manifest(path_str: str) -> tuple[list[dict[str, Any]], list[dict[
             "cwd": str(cwd_path.resolve()),
             "prompt": prompt,
             "prompt_sha256": fp,
-            "target_rounds": target_rounds,
             "handoff_file": handoff_file,
         })
 
     return valid_tasks, issues
 
 
-def wrap_task_prompt(task: dict[str, Any], raw_prompt: bool = False) -> str:
-    base = re.sub(r"[\r\n]+", " ", task["prompt"].strip())
-    if raw_prompt or "[执行规范（自动附加）]" in base:
-        return base
-    return base + DEFAULT_CONTRACT_TEMPLATE.format(
-        target_rounds=task.get("target_rounds") or DEFAULT_TARGET_ROUNDS,
-        handoff_file=task.get("handoff_file") or "HANDOFF.md",
-    )
+def wrap_task_prompt(task: dict[str, Any], raw_prompt: bool = True) -> str:
+    """原样返回规范化空白后的真实工程提示词，不再附加固定模板尾巴或轮数要求。"""
+    _ = raw_prompt
+    return re.sub(r"[\r\n]+", " ", task["prompt"].strip())
 
 
 def _spawn_detached(cmd: list[str], env: dict[str, str]) -> int:
@@ -765,15 +747,15 @@ def cmd_tick(args: argparse.Namespace) -> int:
         sib_workers = _collect_sibling_workers(base_home, eff_home)
 
         # Build guard plan using the exact same concurrency/breaker/filter semantics as codex_relay_guard.py
-        enforce_min = not bool(getattr(args, "no_enforce_min_rounds", False))
-        enforce_win = float(getattr(args, "enforce_window_min", DEFAULT_ENFORCE_WINDOW_MIN) or 0.0)
+        # 默认仅恢复真正中途断流/未闭合会话（INTERRUPTED_RESUMABLE），绝不对已正常结束会话机械凑轮。
+        only_interrupted = bool(args.verified_only or not getattr(args, "include_closed_short", False))
         if eff_exists:
             plan_ns = argparse.Namespace(
                 codex_home=eff_home,
                 min_user_turns=args.min_user_turns,
                 min_assistant_rounds=args.min_assistant_rounds,
-                enforce_min_rounds=enforce_min,
-                enforce_window_min=enforce_win,
+                enforce_min_rounds=False,
+                enforce_window_min=0.0,
                 max_concurrency=args.max_concurrency,
                 active_grace_sec=args.active_grace_sec,
                 handoff_rounds=args.handoff_rounds,
@@ -782,7 +764,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 hours=args.hours,
                 verified_only=args.verified_only,
                 only_under_target=args.only_under_target,
-                interrupted_only=args.interrupted_only or args.verified_only,
+                interrupted_only=only_interrupted,
                 audit_only=False,
                 audit_summary=False,
                 max_resume_slots=args.max_resume_slots,
@@ -954,19 +936,16 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "--thread-id", tid,
                     "--min-user-turns", str(args.min_user_turns),
                     "--min-assistant-rounds", str(args.min_assistant_rounds),
-                    "--enforce-window-min", str(enforce_win),
                     "--max-resume-slots", str(args.max_resume_slots),
                     "--timeout", str(args.timeout),
                     "--delay", str(delay),
                     "--prompt", args.resume_prompt,
                 ])
-                if enforce_min:
-                    wcmd.append("--enforce-min-rounds")
                 if codex_bin:
                     wcmd.extend(["--codex-bin", codex_bin])
                 if args.verified_only:
                     wcmd.append("--verified-only")
-                if args.interrupted_only:
+                if only_interrupted:
                     wcmd.append("--interrupted-only")
                 if args.only_under_target:
                     wcmd.append("--only-under-target")
@@ -1455,12 +1434,13 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--max-new-slots", type=int, default=0, help="新任务最大并行槽位（0=用完剩余槽位）")
         parser.add_argument("--max-launch-per-tick", type=int, default=0, help="单轮最多新拉起多少路（0=按空槽全部错峰拉起）")
         parser.add_argument("--verified-only", action="store_true", help="日常安全锁：仅派发已通过 record-review 核实的中断单")
-        parser.add_argument("--interrupted-only", action="store_true", help="仅回补无缺工具的中断会话")
+        parser.add_argument("--interrupted-only", action="store_true", help="仅回补无缺工具的中断会话（现已为默认行为，保留参数兼容旧命令）")
+        parser.add_argument("--include-closed-short", action="store_true", help="可选：允许把未中断但低于 15 轮的会话也纳入回补（默认关闭，防机械凑轮）")
         parser.add_argument("--only-under-target", action="store_true", help="仅回补低于 15 轮的候选")
-        parser.add_argument("--min-user-turns", type=int, default=DEFAULT_MIN_USER_TURNS, help="本地用户有效回合安全门槛（默认 2，对应站方约 3~4 轮用户交互，告别 2 轮擦边）")
-        parser.add_argument("--min-assistant-rounds", type=int, default=DEFAULT_MIN_ASSISTANT_ROUNDS, help="助手合格轮数安全门槛（默认 25 = 站方 15 轮 + 10 轮冗余）")
-        parser.add_argument("--no-enforce-min-rounds", action="store_true", help="关闭 +10 轮安全冗余强制补齐，回退为仅按 15 轮硬底线")
-        parser.add_argument("--enforce-window-min", type=float, default=DEFAULT_ENFORCE_WINDOW_MIN, help="仅对最近 N 分钟内结束的新会话强制按 25 轮补齐（默认 25 分钟，0=全部窗口），防重跑历史旧已合格单")
+        parser.add_argument("--min-user-turns", type=int, default=DEFAULT_MIN_USER_TURNS, help="本地用户回合下限（默认 1，不对已正常收尾会话强制追问凑轮）")
+        parser.add_argument("--min-assistant-rounds", type=int, default=DEFAULT_MIN_ASSISTANT_ROUNDS, help="助手轮数基础下限（默认 15，严禁强制凑轮）")
+        parser.add_argument("--no-enforce-min-rounds", action="store_true", help=argparse.SUPPRESS)
+        parser.add_argument("--enforce-window-min", type=float, default=0.0, help=argparse.SUPPRESS)
         parser.add_argument("--active-grace-sec", type=int, default=300)
         parser.add_argument("--handoff-rounds", type=int, default=guard.DEFAULT_HANDOFF_ROUNDS)
         parser.add_argument("--handoff-tokens", type=int, default=guard.DEFAULT_HANDOFF_TOKENS)
@@ -1470,8 +1450,8 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--stagger-sec", type=float, default=2.5, help="同批多路启动间隔基数秒（默认 2.5s）")
         parser.add_argument("--jitter", type=float, default=1.5, help="随机抖动秒数（默认 1.5s）")
         parser.add_argument("--max-task-retries", type=int, default=2, help="单条新任务失败后最多自动重试次数（默认 2）")
-        parser.add_argument("--resume-prompt", default=DEFAULT_RESUME_PROMPT, help="回补续跑提示词")
-        parser.add_argument("--raw-prompt", action="store_true", help="不自动附加 25~35 轮软收口与安全合同尾部")
+        parser.add_argument("--resume-prompt", default=DEFAULT_RESUME_PROMPT, help="断流中断续跑提示词（默认仅自然续接未完成工程工作，不含凑轮话术）")
+        parser.add_argument("--raw-prompt", action="store_true", help=argparse.SUPPRESS)
         parser.add_argument("--no-full-access", action="store_true", help="不附加 --dangerously-bypass-approvals-and-sandbox")
         parser.add_argument("--dry-run", action="store_true", help="只演练计算本轮派发队列，不真正启动任何进程")
         parser.add_argument("--json", action="store_true", help="输出结构化 JSON")

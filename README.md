@@ -162,14 +162,14 @@ python -m unittest discover -s tests -p "test_*.py" -v
 │   └── RELAY_AGENT_GUIDE.md               # 给外部 AI / Runner 的 20 并发规则、熔断与回补手册
 ├── scripts/
 │   ├── codex_relay_guard.py               # 零依赖巡检/精准计数/原子锁/429&403熔断/防新开守护脚本
-│   └── codex_task_runner.py               # 统一新任务 + 回补调度器（共享熔断/去重/防泄密/零 pkill/25-35轮软收口）
+│   └── codex_task_runner.py               # 统一新任务 + 中断恢复调度器（共享熔断/去重/防泄密/零 pkill/原样提示词无凑轮模板）
 ├── tests/
-│   ├── test_codex_relay_guard.py          # 守护脚本 38 项自动化单元测试
-│   └── test_codex_task_runner.py          # 统一调度器 9 项自动化单元测试
+│   ├── test_codex_relay_guard.py          # 守护脚本自动化单元测试
+│   └── test_codex_task_runner.py          # 统一调度器自动化单元测试
 ├── templates/
 │   ├── codex-config.example.toml          # 脱敏版 Codex 中转站配置模板（含 WebSocket 与 approvals_reviewer）
-│   ├── AGENTS.pirten.md                   # Pirten 官方守则 + 25~35 轮软收口 + 78~80 轮 HANDOFF.md + 禁 pkill
-│   └── tasks.example.json                 # 新任务清单模板（每项 1 个独立子模块 2~4 文件）
+│   ├── AGENTS.pirten.md                   # Pirten S/A 档工程守则 + 78~80 轮 HANDOFF.md + 禁凑轮 + 禁 pkill
+│   └── tasks.example.json                 # 真实工程任务清单模板（无固定轮数凑轮字段）
 ├── rules/
 │   └── codex-relay-hygiene.md             # Antigravity 全局规则（always_on）
 ├── patches/

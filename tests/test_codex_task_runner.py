@@ -204,15 +204,22 @@ class TestCodexTaskRunner(unittest.TestCase):
         workers = self._wait_workers_done(3)
         self.assertEqual(sum(1 for w in workers if w.get("status") == "done"), 3, workers)
 
-        # Verify new tasks received 35-45 soft-closing contract (+10 safety rounds, >=25 min)
+        # Verify new tasks receive the clean original prompt verbatim (zero robotic template suffix or round targets)
         caps = [json.loads(p.read_text(encoding="utf-8")) for p in self.capture_dir.glob("cap_*.json")]
         new_caps = [c for c in caps if "resume" not in c["args"]]
         self.assertEqual(len(new_caps), 2)
-        self.assertIn("35-45", new_caps[0]["args"][-1])
-        self.assertIn("25 轮以上", new_caps[0]["args"][-1])
-        self.assertIn("HANDOFF.md", new_caps[0]["args"][-1])
-        self.assertIn("spawn_agent", new_caps[0]["args"][-1])
-        self.assertIn("pkill", new_caps[0]["args"][-1])
+        sent_prompts = {c["args"][-1] for c in new_caps}
+        self.assertEqual(
+            sent_prompts,
+            {
+                "为模块一补全状态机边界测试与类型检查并验证通过。",
+                "为模块二补全重试与超时边界测试并运行完整回归。",
+            },
+        )
+        for ptxt in sent_prompts:
+            self.assertNotIn("执行规范（自动附加）", ptxt)
+            self.assertNotIn("35-45", ptxt)
+            self.assertNotIn("安全冗余", ptxt)
 
         # Tick 2: done tasks & completed t_r1 are NOT re-dispatched; remaining t_r2 and new-3 launch
         r2 = run_runner(
@@ -719,14 +726,14 @@ class TestCodexTaskRunner(unittest.TestCase):
         finally:
             runner._release_watch_lock(str(self.home))
 
-    def test_runner_default_25_round_floor_tops_up_fresh_18_round_session_and_forwards_to_resume(self) -> None:
-        """runner 默认开启用户+1轮(本地>=2≈站方3~4轮) & 助手+10轮(>=25轮)新鲜窗口补齐：
-        - 刚结束的 18 轮短单、以及刚结束的 28 轮但仅 1 个本地用户回合的会话均自动拉起回补并透传参数给 guard resume；
-        - 超过 25 分钟的历史老 18 轮单保持 OK 不误重跑。
+    def test_runner_never_pads_closed_sessions_and_only_rescues_genuinely_interrupted(self) -> None:
+        """去凑轮回归：runner 默认绝不对任何已正常结束的会话（无论 12/18/28 轮或 1 个用户回合）自动补跑凑轮；
+        仅真正中途断流/异常中断的会话（INTERRUPTED_RESUMABLE）进入自动回补，且续跑话术不含任何凑轮或轮数要求字样。
         """
-        tid_fresh_18 = "eeee0004-0000-4000-8000-555555555555"
-        tid_fresh_u1_28 = "eeee0006-0000-4000-8000-555555555555"
-        tid_old_18 = "eeee0005-0000-4000-8000-555555555555"
+        tid_closed_18 = "eeee0004-0000-4000-8000-555555555555"
+        tid_closed_u1_28 = "eeee0006-0000-4000-8000-555555555555"
+        tid_closed_12 = "eeee0005-0000-4000-8000-555555555555"
+        tid_interrupted_11 = "eeee0007-0000-4000-8000-555555555555"
 
         def make_closed_session(tid: str, user_turns: int, rounds: int) -> list[dict]:
             rows: list[dict] = [
@@ -743,9 +750,10 @@ class TestCodexTaskRunner(unittest.TestCase):
             rows.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "done"}})
             return rows
 
-        write_jsonl(self.sessions / f"rollout-{tid_fresh_18}.jsonl", make_closed_session(tid_fresh_18, 2, 18), age_sec=120)
-        write_jsonl(self.sessions / f"rollout-{tid_fresh_u1_28}.jsonl", make_closed_session(tid_fresh_u1_28, 1, 28), age_sec=120)
-        write_jsonl(self.sessions / f"rollout-{tid_old_18}.jsonl", make_closed_session(tid_old_18, 1, 18), age_sec=3600)
+        write_jsonl(self.sessions / f"rollout-{tid_closed_18}.jsonl", make_closed_session(tid_closed_18, 2, 18), age_sec=120)
+        write_jsonl(self.sessions / f"rollout-{tid_closed_u1_28}.jsonl", make_closed_session(tid_closed_u1_28, 1, 28), age_sec=120)
+        write_jsonl(self.sessions / f"rollout-{tid_closed_12}.jsonl", make_closed_session(tid_closed_12, 1, 12), age_sec=120)
+        write_jsonl(self.sessions / f"rollout-{tid_interrupted_11}.jsonl", make_interrupted_session(tid_interrupted_11, str(self.proj), 11), age_sec=120)
         mock_ok = self._create_mock_codex("ok")
 
         r = run_runner(
@@ -755,14 +763,16 @@ class TestCodexTaskRunner(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         data = json.loads(r.stdout)
-        self.assertEqual({x["thread"] for x in data["dispatched_resumes"]}, {tid_fresh_18[:12], tid_fresh_u1_28[:12]})
-        self._wait_workers_done(2, codex_home=self.home)
+        self.assertEqual([x["thread"] for x in data["dispatched_resumes"]], [tid_interrupted_11[:12]])
+        self._wait_workers_done(1, codex_home=self.home)
 
-        # 验证两单都真正调用了 mock_codex resume（而不是被 guard 默认 1/15 轮拦截成 SKIP [OK]）
         caps = [json.loads(p.read_text(encoding="utf-8")) for p in self.capture_dir.glob("cap_*.json")]
-        resumed_tids = {c["args"][c["args"].index("resume") + 1] for c in caps if "resume" in c["args"]}
-        self.assertEqual(resumed_tids, {tid_fresh_18, tid_fresh_u1_28}, caps)
-        self.assertTrue(all("35 轮左右" in c["args"][-1] for c in caps if "resume" in c["args"]))
+        resume_caps = [c for c in caps if "resume" in c["args"]]
+        self.assertEqual(len(resume_caps), 1)
+        self.assertEqual(resume_caps[0]["args"][resume_caps[0]["args"].index("resume") + 1], tid_interrupted_11)
+        rprompt = resume_caps[0]["args"][-1]
+        for forbidden in ("35 轮", "25 轮", "15 轮", "安全冗余", "凑轮"):
+            self.assertNotIn(forbidden, rprompt)
 
 
 if __name__ == "__main__":

@@ -126,6 +126,10 @@ RE_403_AUTO_REVIEW = re.compile(
     r"(?:codex[-_ ]?auto[-_ ]?review|自动审批|approvals_reviewer)",
     re.IGNORECASE,
 )
+RE_403_SESSION_BLOCKED = re.compile(
+    r"(?:该会话已被安全策略屏蔽|会话已被.*(?:安全策略|策略)?屏蔽|请新开会话继续|不影响你的其他会话|session.*(?:blocked|shielded|restricted).*policy)",
+    re.IGNORECASE,
+)
 RE_REASONING_OR_CONTEXT_BROKEN = re.compile(
     r"(?:missing reasoning|reasoning.*missing|invalid_encrypted_content|encrypted_content.*(?:missing|invalid)|推理缺失|上下文接续失败|previous_response_id.*not found|context.*(?:rewrite|rewritten|corrupted))",
     re.IGNORECASE,
@@ -151,7 +155,7 @@ RE_COPYLEFT_LICENSE = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 15
+CACHE_SCHEMA_VERSION = 16
 # 站方基础下限为 15 轮；新规明确禁止“机械凑轮/空转无推进”，因此自动判定下限恒封顶在 15 轮，绝不对已正常结束会话强行凑轮。
 ASSISTANT_FLOOR = 15
 DEFAULT_HANDOFF_ROUNDS = 78
@@ -1282,10 +1286,12 @@ def _infer_unrecoverable_kind(info: dict[str, Any] | None) -> str:
     if not isinstance(info, dict):
         return ""
     kind = str(info.get("kind") or "").strip().lower()
-    if kind in ("retry_cap", "missing_tool_history", "capped_100", "relay_secret", "context_wall", "subagent_parent_required", "reasoning_or_context_broken", "other"):
+    if kind in ("retry_cap", "missing_tool_history", "capped_100", "relay_secret", "session_policy_blocked", "context_wall", "subagent_parent_required", "reasoning_or_context_broken", "other"):
         return kind
     reason = str(info.get("reason") or "")
     low = reason.lower()
+    if "安全策略屏蔽" in reason or "策略屏蔽" in reason or "session_policy_blocked" in low:
+        return "session_policy_blocked"
     if "推理" in reason or "接续失败" in reason or "encrypted_content" in low or "reasoning" in low:
         return "reasoning_or_context_broken"
     if "父会话" in reason or "sub-agent" in low or "subagent" in low:
@@ -1854,6 +1860,8 @@ def classify_tail_error(message: str) -> str:
         return ""
     if RE_MISSING_ENV.search(message):
         return "missing_env"
+    if RE_403_SESSION_BLOCKED.search(message):
+        return "session_blocked"
     if RE_403_401.search(message):
         return "auth"
     if RE_429.search(message):
@@ -1896,6 +1904,8 @@ def _classify_cli_failure(text: str) -> str:
     """Return a fixed, secret-free error label for non-zero Codex CLI exits."""
     if not text:
         return "unknown"
+    if RE_403_SESSION_BLOCKED.search(text):
+        return "session_policy_blocked"
     if RE_403_401.search(text):
         if RE_403_AUTO_REVIEW.search(text):
             return "auth_403_auto_review"
@@ -1965,6 +1975,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     terminal_event = ""
     turn_has_output = False
     relay_secret_rejected = False
+    session_policy_blocked = False
     capped_100 = False
     context_wall_hit = False
     rounds_in_current_turn = 0
@@ -2076,6 +2087,8 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                             last_task_complete_clean = False
                             if RE_RELAY_SECRET_ERROR.search(err_str):
                                 relay_secret_rejected = True
+                            elif RE_403_SESSION_BLOCKED.search(err_str):
+                                session_policy_blocked = True
                             elif RE_CAPPED_100.search(err_str):
                                 capped_100 = True
                             elif RE_UNRECOVERABLE_HISTORY.search(err_str):
@@ -2119,6 +2132,8 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                         tail_error = classify_tail_error(err_hint) or ("stream" if pt == "stream_error" else "other")
                         if RE_RELAY_SECRET_ERROR.search(err_hint):
                             relay_secret_rejected = True
+                        elif RE_403_SESSION_BLOCKED.search(err_hint):
+                            session_policy_blocked = True
                         elif RE_CAPPED_100.search(err_hint):
                             capped_100 = True
                         elif RE_UNRECOVERABLE_HISTORY.search(err_hint):
@@ -2213,7 +2228,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
 
     # 精准判定末尾断流：
     # 空限流、调用上限、压缩墙和凭据拒收另行归类。
-    if transient_empty_fail or capped_100 or context_wall_hit or relay_secret_rejected:
+    if transient_empty_fail or capped_100 or context_wall_hit or relay_secret_rejected or session_policy_blocked:
         incomplete_tail = False
     else:
         incomplete_tail = bool(
@@ -2251,6 +2266,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
         "missing_tool_count": len(call_ids - output_ids),
         "secret_hit_lines": secret_hit_lines,
         "relay_secret_rejected": relay_secret_rejected,
+        "session_policy_blocked": session_policy_blocked,
         "capped_100": capped_100,
         "context_wall_hit": context_wall_hit,
         "ended_on_429": ended_on_429,
@@ -2331,6 +2347,7 @@ def inspect_rollout(
     missing_tool_count = int(static_rec["missing_tool_count"])
     secret_hit_lines = int(static_rec["secret_hit_lines"])
     relay_secret_rejected = bool(static_rec.get("relay_secret_rejected", False))
+    session_policy_blocked = bool(static_rec.get("session_policy_blocked", False))
     capped_100 = bool(static_rec.get("capped_100", False))
     context_wall_hit = bool(static_rec.get("context_wall_hit", False))
     ended_on_429 = bool(static_rec.get("ended_on_429", False))
@@ -2402,6 +2419,8 @@ def inspect_rollout(
     unrecoverable_kind = (
         _infer_unrecoverable_kind(unrec_info)
         if unrec_info
+        else "session_policy_blocked"
+        if session_policy_blocked
         else "context_wall"
         if context_wall_hit
         else "capped_100"
@@ -2427,6 +2446,8 @@ def inspect_rollout(
     elif capped_100:
         if assistant_rounds < min_assistant_rounds:
             reasons.append("已达 100 次上限且未满标，无法继续")
+    elif session_policy_blocked:
+        reasons.append("该会话已被中转站安全策略单独屏蔽（不影响其他会话），不可继续 resume")
     elif context_wall_hit:
         reasons.append("已触及中转站上下文压缩墙，无法继续 resume")
     else:
@@ -2459,10 +2480,14 @@ def inspect_rollout(
         status = "SECRET_TAINTED"
         resumable = False
         advice = "命中密钥/认证头/违规拦截，永久禁止续跑；清理敏感文件后新开会话。"
-    elif unrec_info or context_wall_hit or (capped_100 and assistant_rounds < min_assistant_rounds):
+    elif unrec_info or session_policy_blocked or context_wall_hit or (capped_100 and assistant_rounds < min_assistant_rounds):
         status = "UNRECOVERABLE"
         resumable = False
-        advice = "该会话已撞上下文压缩墙/100次上限或断裂工具历史，自动跳过避免浪费额度。"
+        advice = (
+            "该会话已被中转站安全策略单独屏蔽（不影响其他会话），自动跳过并请新开会话。"
+            if session_policy_blocked or unrecoverable_kind == "session_policy_blocked"
+            else "该会话已撞上下文压缩墙/100次上限或断裂工具历史，自动跳过避免浪费额度。"
+        )
     elif assistant_rounds == 0:
         status = "ZERO_ROUND_SKIP"
         resumable = False
@@ -4145,6 +4170,18 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 print(f"Codex 子进程退出码 {proc.returncode}（脱敏分类={cli_err_kind}），原始输出已隐藏。", file=sys.stderr)
 
             if proc.returncode != 0:
+                if RE_403_SESSION_BLOCKED.search(combined):
+                    mark_unrecoverable(
+                        args.codex_home,
+                        before["thread_id"],
+                        "中转站 403 单会话安全策略屏蔽（不影响其他会话），永久跳过",
+                        kind="session_policy_blocked",
+                    )
+                    print(
+                        f"\n[UNRECOVERABLE] thread={before['thread_id']} 被中转站安全策略单独屏蔽（不影响其他会话），已标记跳过，未触发全局停机。",
+                        file=sys.stderr,
+                    )
+                    return 3
                 if RE_403_401.search(combined):
                     if RE_403_AUTO_REVIEW.search(combined):
                         st = trip_403(args.codex_home, f"thread={before['thread_id']} 触发 403 自动审批被拒(codex-auto-review)")

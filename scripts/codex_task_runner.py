@@ -1660,7 +1660,18 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             if early_stop_reason:
                 rec["early_stop_reason"] = early_stop_reason
         else:
-            if guard.RE_403_401.search(combined):
+            if guard.RE_403_SESSION_BLOCKED.search(combined):
+                # 单会话被中转站安全策略屏蔽（官方明确“不影响其他会话”）：绝不触发全局 HALT_403 停机！
+                # 仅封顶当前任务重试次数并将对应线程拉黑跳过。
+                rec["attempts"] = 999
+                if thread_id:
+                    guard.mark_unrecoverable(
+                        args.codex_home,
+                        thread_id,
+                        "中转站 403 单会话安全策略屏蔽（不影响其他会话），永久跳过",
+                        kind="session_policy_blocked",
+                    )
+            elif guard.RE_403_401.search(combined):
                 if guard.RE_403_AUTO_REVIEW.search(combined):
                     guard.trip_403(args.codex_home, f"new_task={rec.get('id', '')} 触发 403 自动审批被拒(codex-auto-review)")
                 else:

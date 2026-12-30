@@ -1987,6 +1987,44 @@ print("ok")
         )
         self.assertEqual(r_blk.returncode, 10, r_blk.stdout + r_blk.stderr)
 
+    def test_403_session_policy_blocked_does_not_trip_global_halt(self) -> None:
+        tid_live = "82828282-1111-4111-8111-000000000001"
+        tid_hist = "82828282-1111-4111-8111-000000000002"
+        msg = "unexpected status 403 Forbidden: 该会话已被安全策略屏蔽，请新开会话继续（不影响你的其他会话）"
+        self.assertEqual(guard._classify_cli_failure(msg), "session_policy_blocked")
+        self.assertEqual(guard.classify_tail_error(msg), "session_blocked")
+
+        # 1) Rollout containing single-session 403 policy block -> UNRECOVERABLE(session_policy_blocked), not queued
+        rec_h = make_0180_session(tid_hist, str(self.workdir), 2, 10, unclosed=False)
+        rec_h.append({"type": "event_msg", "payload": {"type": "error", "message": msg}})
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(300)}-{tid_hist}.jsonl", rec_h, age_sec=300)
+        chk_h = json.loads(run_cli(self.home, "check", tid_hist, "--json").stdout)
+        self.assertEqual((chk_h["status"], chk_h["unrecoverable_kind"]), ("UNRECOVERABLE", "session_policy_blocked"))
+
+        # 2) Live resume hitting single-session 403 -> rc=3 UNRECOVERABLE, breaker stays OPEN (NOT HALT_403!)
+        rec_l = make_0180_session(tid_live, str(self.workdir), 2, 9, unclosed=True)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(300)}-{tid_live}.jsonl", rec_l, age_sec=300)
+        py_blk = pathlib.Path(self._tmp.name) / "mock_403_session_blocked.py"
+        py_blk.write_text(f"import sys; sys.stderr.write({msg!r} + '\\n'); sys.exit(1)\n", encoding="utf-8")
+        if os.name == "nt":
+            mock_blk = pathlib.Path(self._tmp.name) / "mock_403_session_blocked.cmd"
+            mock_blk.write_text(f'@echo off\r\n"{sys.executable}" "{py_blk}" %*\r\n', encoding="utf-8")
+        else:
+            mock_blk = pathlib.Path(self._tmp.name) / "mock_403_session_blocked.sh"
+            mock_blk.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_blk}" "$@"\n', encoding="utf-8")
+            mock_blk.chmod(0o755)
+
+        r_res = run_cli(self.home, "resume", tid_live, "--codex-bin", str(mock_blk), "--jitter", "0", "--prompt", "continue")
+        self.assertEqual(r_res.returncode, 3, r_res.stdout + r_res.stderr)
+        brk = json.loads(run_cli(self.home, "breaker").stdout)
+        self.assertEqual(brk["state"], "OPEN")
+        chk_l = json.loads(run_cli(self.home, "check", tid_live, "--json").stdout)
+        self.assertEqual((chk_l["status"], chk_l["unrecoverable_kind"]), ("UNRECOVERABLE", "session_policy_blocked"))
+        # clear-retry-caps must preserve session_policy_blocked
+        run_cli(self.home, "unrecoverable", "clear-retry-caps", "--json")
+        chk_after = json.loads(run_cli(self.home, "check", tid_live, "--json").stdout)
+        self.assertEqual(chk_after["status"], "UNRECOVERABLE")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

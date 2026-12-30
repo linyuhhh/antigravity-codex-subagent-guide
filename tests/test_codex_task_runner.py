@@ -1321,6 +1321,69 @@ class TestCodexTaskRunner(unittest.TestCase):
         caps = [json.loads(p.read_text(encoding="utf-8")) for p in self.capture_dir.glob("cap_*.json")]
         self.assertTrue(any("resume" in c["args"] and t_429_short in c["args"] for c in caps))
 
+    def test_403_session_policy_blocked_in_new_worker_does_not_halt_other_tasks(self) -> None:
+        """单会话触发 403 安全策略屏蔽（不影响其他会话）时：严禁触发全局 HALT_403，
+        仅将该任务封顶标记 session_policy_blocked，下一轮 tick 照常派发其他任务。"""
+        proj1 = self.root / "proj_policy_1"
+        proj2 = self.root / "proj_policy_2"
+        proj1.mkdir(parents=True, exist_ok=True)
+        proj2.mkdir(parents=True, exist_ok=True)
+        manifest = self.root / "tasks_policy_403.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {"id": "p-blocked", "cwd": str(proj1), "prompt": "核查配置加载边界并补单测。"},
+                        {"id": "p-healthy", "cwd": str(proj2), "prompt": "修复路由缓存失效问题并补回归测试。"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # Custom mock codex returning single-session 403 policy block
+        py_blk = self.root / "mock_codex_policy_403.py"
+        py_blk.write_text(
+            "import sys\n"
+            "sys.stderr.write('unexpected status 403 Forbidden: 该会话已被安全策略屏蔽，请新开会话继续（不影响你的其他会话）\\n')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            mock_blk = self.root / "mock_codex_policy_403.cmd"
+            mock_blk.write_text(f'@echo off\r\n"{sys.executable}" "{py_blk}" %*\r\n', encoding="utf-8")
+        else:
+            mock_blk = self.root / "mock_codex_policy_403.sh"
+            mock_blk.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_blk}" "$@"\n', encoding="utf-8")
+            mock_blk.chmod(0o755)
+
+        r1 = run_runner(
+            self.home, "--max-concurrency", "1", "tick",
+            "--tasks", str(manifest), "--stagger-sec", "0", "--jitter", "0",
+            "--codex-bin", str(mock_blk), "--json",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertEqual([x["id"] for x in json.loads(r1.stdout)["dispatched_new_tasks"]], ["p-blocked"])
+        self._wait_workers_done(1, codex_home=self.home)
+
+        # Breaker MUST stay OPEN; p-blocked MUST be attempts=999 & error_kind=session_policy_blocked
+        st = json.loads(run_runner(self.home, "--max-concurrency", "1", "status", "--tasks", str(manifest), "--json").stdout)
+        self.assertEqual(st["breaker"]["state"], "OPEN")
+        w_blk = [w for w in st["recent_new_workers"] if w.get("id") == "p-blocked"][0]
+        self.assertEqual((w_blk["status"], w_blk["error_kind"], w_blk["attempts"]), ("failed", "session_policy_blocked", 999))
+
+        # Next tick MUST skip p-blocked and dispatch p-healthy cleanly!
+        mock_ok = self._create_mock_codex("ok")
+        r2 = run_runner(
+            self.home, "--max-concurrency", "1", "tick",
+            "--tasks", str(manifest), "--stagger-sec", "0", "--jitter", "0",
+            "--codex-bin", str(mock_ok), "--json",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual([x["id"] for x in json.loads(r2.stdout)["dispatched_new_tasks"]], ["p-healthy"])
+        self._wait_workers_done(2, codex_home=self.home)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

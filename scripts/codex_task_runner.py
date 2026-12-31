@@ -1602,6 +1602,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             thread_id = ""
             rc = 0
             combined = ""
+            err_text = ""
             completed_turns = 0
             early_stop_reason = ""
             last_assistant_rounds = 0
@@ -1613,6 +1614,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                     if brk_mid["state"] in ("HALT_403", "COOLDOWN_429"):
                         rc = 8 if brk_mid["state"] == "HALT_403" else 7
                         combined = f"breaker_{brk_mid['state'].lower()}"
+                        err_text = combined
                         break
                     # Check rollout rounds: hard safety caps always stop; target_rounds soft cap stops only after min_session_turns (>=2)
                     prog = _inspect_thread_progress(args.codex_home, thread_id)
@@ -1700,6 +1702,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                     rc = 124
 
                 combined = f"{stdout or ''}\n{stderr or ''}"
+                err_text = guard.extract_cli_error_text(stdout, stderr)
                 if rc != 0:
                     if not thread_id:
                         thread_id = _extract_thread_id_from_output(stdout or "", stderr or "")
@@ -1729,7 +1732,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
         finally:
             guard.release_concurrency_slot(slot_path)
 
-        err_kind = "" if rc == 0 else ("timeout" if rc == 124 else guard._classify_cli_failure(combined))
+        err_kind = "" if rc == 0 else ("timeout" if rc == 124 else guard._classify_cli_failure(err_text))
 
         if rc == 0:
             guard.record_success(args.codex_home, args.max_concurrency)
@@ -1737,10 +1740,23 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             if early_stop_reason:
                 rec["early_stop_reason"] = early_stop_reason
         else:
-            if guard.RE_403_SESSION_BLOCKED.search(combined):
+            fail_prog = _inspect_thread_progress(args.codex_home, thread_id) if thread_id else None
+            rollout_secret_tainted = bool(
+                fail_prog
+                and (
+                    int(fail_prog.get("secret_hit_lines") or 0) > 0
+                    or bool(fail_prog.get("relay_secret_rejected"))
+                    or str(fail_prog.get("status") or "") == "SECRET_TAINTED"
+                )
+            )
+            rollout_session_blocked = bool(fail_prog and fail_prog.get("session_policy_blocked"))
+            rollout_tail_err = str((fail_prog or {}).get("tail_error") or "")
+
+            if guard.RE_403_SESSION_BLOCKED.search(err_text) or rollout_session_blocked:
                 # 单会话被中转站安全策略屏蔽（官方明确“不影响其他会话”）：绝不触发全局 HALT_403 停机！
                 # 仅封顶当前任务重试次数并将对应线程拉黑跳过。
                 rec["attempts"] = 999
+                err_kind = "session_policy_blocked"
                 if thread_id:
                     guard.mark_unrecoverable(
                         args.codex_home,
@@ -1748,14 +1764,26 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                         "中转站 403 单会话安全策略屏蔽（不影响其他会话），永久跳过",
                         kind="session_policy_blocked",
                     )
-            elif guard.RE_403_401.search(combined):
-                if guard.RE_403_AUTO_REVIEW.search(combined):
+            elif guard.RE_RELAY_SECRET_ERROR.search(err_text) or rollout_secret_tainted:
+                # 站方密钥/认证头前置拦截（含“请求已拦截，未转发”及 rollout 凭据污染）：
+                # 绝不触发全局 HALT_403，也绝不退回 attempts 原地二次重试！
+                rec["attempts"] = 999
+                err_kind = "relay_secret" if (guard.RE_RELAY_SECRET_ERROR.search(err_text) or bool((fail_prog or {}).get("relay_secret_rejected"))) else "secret_tainted"
+                if thread_id:
+                    guard.mark_unrecoverable(
+                        args.codex_home,
+                        thread_id,
+                        "中转站密钥/凭据拦截或 rollout 检出凭据污染，永久停止重试",
+                        kind="relay_secret",
+                    )
+            elif guard.RE_403_401.search(err_text) and rollout_tail_err not in ("relay_secret", "session_blocked", "stream", "timeout", "cancelled"):
+                if guard.RE_403_AUTO_REVIEW.search(err_text):
                     guard.trip_403(args.codex_home, f"new_task={rec.get('id', '')} 触发 403 自动审批被拒(codex-auto-review)")
                 else:
                     guard.trip_403(args.codex_home, f"new_task={rec.get('id', '')} 触发 403/401")
                 rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
-            elif guard.RE_429.search(combined):
-                sub_429 = guard.classify_429_subtype(combined)
+            elif guard.RE_429.search(err_text) and rollout_tail_err not in ("relay_secret", "session_blocked"):
+                sub_429 = guard.classify_429_subtype(err_text)
                 guard.trip_429(
                     args.codex_home,
                     f"new_task={rec.get('id', '')} 触发 {sub_429}",
@@ -1763,34 +1791,6 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                     subtype=sub_429,
                 )
                 rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
-            elif guard.RE_RELAY_SECRET_ERROR.search(combined):
-                # 站方 400 密钥前置拦截：切勿原地反复重试同一请求，立刻封顶尝试次数防循环撞拦截
-                rec["attempts"] = 999
-                if thread_id:
-                    guard.mark_unrecoverable(
-                        args.codex_home,
-                        thread_id,
-                        "中转站密钥/凭据拦截，永久跳过",
-                        kind="relay_secret",
-                    )
-            else:
-                fail_prog = _inspect_thread_progress(args.codex_home, thread_id) if thread_id else None
-                if fail_prog and (
-                    int(fail_prog.get("secret_hit_lines") or 0) > 0
-                    or bool(fail_prog.get("relay_secret_rejected"))
-                    or str(fail_prog.get("status") or "") == "SECRET_TAINTED"
-                ):
-                    # 即使站方仅返回通用断流/400 未带明文关键词，只要本地 rollout 已检出凭据污染，
-                    # 立刻永久封顶重试次数，绝不重复派发同一任务二次撞密钥红线！
-                    rec["attempts"] = 999
-                    err_kind = "secret_tainted"
-                    if thread_id:
-                        guard.mark_unrecoverable(
-                            args.codex_home,
-                            thread_id,
-                            "会话 rollout 检出测试/真实凭据污染(SECRET_TAINTED)，永久停止重试",
-                            kind="relay_secret",
-                        )
             rec["status"] = "failed"
         rec.update(
             exit_code=rc,

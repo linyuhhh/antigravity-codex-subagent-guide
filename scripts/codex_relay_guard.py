@@ -120,7 +120,7 @@ RE_429 = re.compile(
     re.IGNORECASE,
 )
 RE_403_401 = re.compile(
-    r"(?:http\s*40[13]|\b403\s*forbidden\b|\b401\s*unauthorized\b|永久停用|account.*disabled|invalid[_ ]api[_ ]key|authentication failed|codex[-_ ]?auto[-_ ]?review)",
+    r"(?:http\s*40[13]|\b403\s*forbidden\b|\b401\s*unauthorized\b|永久停用|account\s+(?:is\s+|has\s+been\s+)?disabled|invalid[_ ]api[_ ]key|authentication failed|codex[-_ ]?auto[-_ ]?review)",
     re.IGNORECASE,
 )
 RE_403_AUTO_REVIEW = re.compile(
@@ -145,7 +145,8 @@ RE_SUBAGENT_PARENT_REQUIRED = re.compile(
 )
 RE_CAPPED_100 = re.compile(r"(?:已达\s*100\s*次上限|100\s*次上限|max_requests_per_session)", re.IGNORECASE)
 RE_RELAY_SECRET_ERROR = re.compile(
-    r"(?:疑似真实密钥|疑似密钥|登录凭据|接口认证头|敏感违规|私钥/凭据|密钥前置拦截|前置拦截.*400|400.*密钥前置|secret_preflight)",
+    r"(?:疑似真实密钥|疑似密钥|检测到密钥|登录凭据|接口认证头|敏感违规|私钥/凭据|密钥前置拦截|前置拦截.*400|400.*密钥前置|secret_preflight"
+    r"|请求已拦截(?:[，,]?\s*未转发)?|疑似\s*authorization\s*认证头|认证头或凭据|凭据字段|移除或脱敏后重试)",
     re.IGNORECASE,
 )
 RE_COPYLEFT_LICENSE = re.compile(
@@ -156,7 +157,7 @@ RE_COPYLEFT_LICENSE = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 18
+CACHE_SCHEMA_VERSION = 19
 # 站方基础下限为 15 轮；新规明确禁止“机械凑轮/空转无推进”，因此自动判定下限恒封顶在 15 轮，绝不对已正常结束会话强行凑轮。
 ASSISTANT_FLOOR = 15
 DEFAULT_HANDOFF_ROUNDS = 78
@@ -1911,6 +1912,8 @@ def classify_tail_error(message: str) -> str:
         return "missing_env"
     if RE_403_SESSION_BLOCKED.search(message):
         return "session_blocked"
+    if RE_RELAY_SECRET_ERROR.search(message):
+        return "relay_secret"
     if RE_403_401.search(message):
         return "auth"
     if RE_429.search(message):
@@ -1949,12 +1952,43 @@ def classify_429_subtype(text: str) -> str:
     return "rate_limit_429"
 
 
+def extract_cli_error_text(stdout: str | None, stderr: str | None) -> str:
+    """Focus CLI failure classification on Codex's actual error output instead of buried repo tool logs.
+
+    Long Codex turns stream tens of KB of repo test/grep output (which may legitimately contain strings
+    such as 'Invalid API key' or '401 Unauthorized'). Focusing on explicit Codex error lines plus the
+    tail of stderr/stdout prevents unrelated repo logs from tripping global HALT_403 / COOLDOWN_429.
+    """
+    out = stdout or ""
+    err = stderr or ""
+    if len(out) + len(err) <= 4000:
+        return f"{out}\n{err}".strip()
+    parts: list[str] = []
+    err_line_re = re.compile(
+        r"(?:^(?:ERROR|Error|fatal):|unexpected status \d{3}|请求已拦截|该会话已被安全策略屏蔽"
+        r"|codex[-_ ]?auto[-_ ]?review|Missing environment variable:|\"code\"\s*:\s*\"invalid_request_error\")",
+        re.IGNORECASE,
+    )
+    for src in (err, out):
+        matched = [ln for ln in src.splitlines() if err_line_re.search(ln)]
+        if matched:
+            parts.extend(matched[-10:])
+    tail_err = err[-2500:].strip()
+    if tail_err:
+        parts.append(tail_err)
+    elif out:
+        parts.append(out[-2500:].strip())
+    return "\n".join(parts).strip()
+
+
 def _classify_cli_failure(text: str) -> str:
     """Return a fixed, secret-free error label for non-zero Codex CLI exits."""
     if not text:
         return "unknown"
     if RE_403_SESSION_BLOCKED.search(text):
         return "session_policy_blocked"
+    if RE_RELAY_SECRET_ERROR.search(text):
+        return "relay_secret"
     if RE_403_401.search(text):
         if RE_403_AUTO_REVIEW.search(text):
             return "auth_403_auto_review"
@@ -1963,8 +1997,6 @@ def _classify_cli_failure(text: str) -> str:
         return classify_429_subtype(text)
     if RE_MISSING_ENV.search(text):
         return "missing_env"
-    if RE_RELAY_SECRET_ERROR.search(text):
-        return "relay_secret"
     if RE_CAPPED_100.search(text):
         return "capped_100"
     if RE_SUBAGENT_PARENT_REQUIRED.search(text):
@@ -4258,14 +4290,21 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 return 2
 
             proc = subprocess.CompletedProcess(cmd, rc, stdout, stderr)
-            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            err_text = extract_cli_error_text(proc.stdout, proc.stderr)
             # Relay output may contain credentials and task data. Never mirror it to cron logs.
             if proc.returncode:
-                cli_err_kind = _classify_cli_failure(combined)
+                cli_err_kind = _classify_cli_failure(err_text)
                 print(f"Codex 子进程退出码 {proc.returncode}（脱敏分类={cli_err_kind}），原始输出已隐藏。", file=sys.stderr)
 
             if proc.returncode != 0:
-                if RE_403_SESSION_BLOCKED.search(combined):
+                after_fail: dict[str, Any] | None = None
+                try:
+                    bf = before.get("file")
+                    if bf and pathlib.Path(bf).exists():
+                        after_fail = inspect_rollout(pathlib.Path(bf), codex_home=args.codex_home, active_procs=[], unnamed_exec_count=0)
+                except Exception:
+                    after_fail = None
+                if RE_403_SESSION_BLOCKED.search(err_text) or bool((after_fail or {}).get("session_policy_blocked")):
                     mark_unrecoverable(
                         args.codex_home,
                         before["thread_id"],
@@ -4277,8 +4316,20 @@ def cmd_resume(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     return 3
-                if RE_403_401.search(combined):
-                    if RE_403_AUTO_REVIEW.search(combined):
+                if RE_RELAY_SECRET_ERROR.search(err_text) or (
+                    after_fail
+                    and (
+                        bool(after_fail.get("relay_secret_rejected"))
+                        or int(after_fail.get("secret_hit_lines") or 0) > 0
+                        or str(after_fail.get("status") or "") == "SECRET_TAINTED"
+                    )
+                ):
+                    mark_unrecoverable(args.codex_home, before["thread_id"], "中转站密钥/认证头拦截，永久禁止续跑", kind="relay_secret")
+                    print(f"\n[SECRET_TAINTED] thread={before['thread_id']} 被中转站密钥/认证头拦截，已永久封禁跳过。", file=sys.stderr)
+                    return 3
+                rollout_tail_err = str((after_fail or {}).get("tail_error") or "")
+                if RE_403_401.search(err_text) and rollout_tail_err not in ("relay_secret", "session_blocked", "stream", "timeout", "cancelled"):
+                    if RE_403_AUTO_REVIEW.search(err_text):
                         st = trip_403(args.codex_home, f"thread={before['thread_id']} 触发 403 自动审批被拒(codex-auto-review)")
                         print(
                             f"\n[HALT_403] 检测到 403 Codex 自动审批被拒！请在 config.toml 顶层设置 approvals_reviewer = \"user\" 后再解除停机。状态={st}",
@@ -4288,8 +4339,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
                         st = trip_403(args.codex_home, f"thread={before['thread_id']} 触发 403/401")
                         print(f"\n[HALT_403] 检测到 403/401！已触发全局硬停机。状态={st}", file=sys.stderr)
                     return 8
-                if RE_429.search(combined):
-                    sub_429 = classify_429_subtype(combined)
+                if RE_429.search(err_text) and rollout_tail_err not in ("relay_secret", "session_blocked"):
+                    sub_429 = classify_429_subtype(err_text)
                     st = trip_429(
                         args.codex_home,
                         f"thread={before['thread_id']} 触发 {sub_429}",
@@ -4302,23 +4353,19 @@ def cmd_resume(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     return 7
-                if RE_MISSING_ENV.search(combined):
-                    m_env = RE_MISSING_ENV.search(combined)
+                if RE_MISSING_ENV.search(err_text):
+                    m_env = RE_MISSING_ENV.search(err_text)
                     var_name = m_env.group(1) if m_env else "UNKNOWN"
                     print(
                         f"\n[ENV_MISSING] codex 报错缺少环境变量 {var_name}，本次未连通中转站！请通过进程环境变量传入（勿写入 prompt/文件）。",
                         file=sys.stderr,
                     )
                     return 9
-                if RE_RELAY_SECRET_ERROR.search(combined):
-                    mark_unrecoverable(args.codex_home, before["thread_id"], "中转站密钥/认证头拦截，永久禁止续跑", kind="relay_secret")
-                    print(f"\n[SECRET_TAINTED] thread={before['thread_id']} 被中转站密钥/认证头拦截，已永久封禁跳过。", file=sys.stderr)
-                    return 3
-                if RE_CAPPED_100.search(combined):
+                if RE_CAPPED_100.search(err_text):
                     mark_unrecoverable(args.codex_home, before["thread_id"], "已达中转站 100 次累计调用上限，永久封存跳过", kind="capped_100")
                     print(f"\n[CAPPED_100] thread={before['thread_id']} 已达中转站 100 次累计调用上限，已永久封存跳过。", file=sys.stderr)
                     return 0 if before["assistant_rounds"] >= effective_min_rounds(args.min_assistant_rounds) else 3
-                if RE_SUBAGENT_PARENT_REQUIRED.search(combined):
+                if RE_SUBAGENT_PARENT_REQUIRED.search(err_text):
                     mark_unrecoverable(
                         args.codex_home,
                         before["thread_id"],
@@ -4330,7 +4377,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     return 3
-                if RE_REASONING_OR_CONTEXT_BROKEN.search(combined):
+                if RE_REASONING_OR_CONTEXT_BROKEN.search(err_text):
                     mark_unrecoverable(
                         args.codex_home,
                         before["thread_id"],
@@ -4342,7 +4389,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     return 3
-                if RE_UNRECOVERABLE_HISTORY.search(combined):
+                if RE_UNRECOVERABLE_HISTORY.search(err_text):
                     mark_unrecoverable(args.codex_home, before["thread_id"], "中转站拒收不闭合工具调用历史", kind="missing_tool_history")
                     print(f"\n[UNRECOVERABLE] thread={before['thread_id']} 工具历史断裂不可续跑，已加入黑名单跳过。", file=sys.stderr)
                     return 3

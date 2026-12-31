@@ -84,6 +84,8 @@ class TestCodexTaskRunner(unittest.TestCase):
             f"mode = {mode!r}\n"
             f"sleep_sec = {sleep_sec!r}\n"
             "args = sys.argv[1:]\n"
+            "if '--help' in args:\n"
+            "    sys.exit(0)\n"
             "if sleep_sec > 0:\n"
             "    time.sleep(sleep_sec)\n"
             "rec = {'args': args, 'codex_home': os.environ.get('CODEX_HOME', ''), 'time': time.time()}\n"
@@ -1388,6 +1390,67 @@ class TestCodexTaskRunner(unittest.TestCase):
         )
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
         self.assertEqual([x["id"] for x in json.loads(r2.stdout)["dispatched_new_tasks"]], ["p-healthy"])
+        self._wait_workers_done(2, codex_home=self.home)
+
+    def test_relay_secret_intercept_with_repo_invalid_api_key_noise_does_not_halt_403_or_retry(self) -> None:
+        """实测回归（p020b crewAI 误触发 HALT_403 根因）：
+        当仓库单测 stdout/stderr 中出现 'Invalid API key' 等文本且随后触发站方“请求已拦截，未转发”凭据拦截时，
+        绝不可误触全局 HALT_403 熔断，也不得退回 attempts 原地二次重试；下一轮 tick 照常派发后续健康任务。
+        """
+        proj1 = self.root / "proj_sec_noise_1"
+        proj2 = self.root / "proj_sec_noise_2"
+        proj1.mkdir(parents=True, exist_ok=True)
+        proj2.mkdir(parents=True, exist_ok=True)
+        manifest = self.root / "tasks_sec_noise.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {"id": "p-sec-noise", "cwd": str(proj1), "prompt": "核查客户端工厂清理逻辑并补回归测试。"},
+                        {"id": "p-next-ok", "cwd": str(proj2), "prompt": "修复路由前缀匹配边界问题并补单测。"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        py_mock = self.root / "mock_codex_sec_noise.py"
+        py_mock.write_text(
+            "import sys\n"
+            "sys.stderr.write('repo test fixture: Invalid API key\\n' + ('a' * 5000) + '\\n')\n"
+            "sys.stderr.write('ERROR: {\"error\":{\"code\":\"invalid_request_error\",\"message\":\"请求已拦截，未转发。请检查对话和工具输出中疑似Authorization 认证头或凭据字段的内容，移除或脱敏后重试，或新开会话。\",\"type\":\"invalid_request_error\"}}\\n')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            mock_bin = self.root / "mock_codex_sec_noise.cmd"
+            mock_bin.write_text(f'@echo off\r\n"{sys.executable}" "{py_mock}" %*\r\n', encoding="utf-8")
+        else:
+            mock_bin = self.root / "mock_codex_sec_noise.sh"
+            mock_bin.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_mock}" "$@"\n', encoding="utf-8")
+            mock_bin.chmod(0o755)
+
+        r1 = run_runner(
+            self.home, "--max-concurrency", "1", "tick",
+            "--tasks", str(manifest), "--stagger-sec", "0", "--jitter", "0",
+            "--codex-bin", str(mock_bin), "--json",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self._wait_workers_done(1, codex_home=self.home)
+
+        st = json.loads(run_runner(self.home, "--max-concurrency", "1", "status", "--tasks", str(manifest), "--json").stdout)
+        self.assertEqual(st["breaker"]["state"], "OPEN")
+        w_sec = [w for w in st["recent_new_workers"] if w.get("id") == "p-sec-noise"][0]
+        self.assertEqual((w_sec["status"], w_sec["error_kind"], w_sec["attempts"]), ("failed", "relay_secret", 999))
+
+        mock_ok = self._create_mock_codex("ok")
+        r2 = run_runner(
+            self.home, "--max-concurrency", "1", "tick",
+            "--tasks", str(manifest), "--stagger-sec", "0", "--jitter", "0",
+            "--codex-bin", str(mock_ok), "--json",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual([x["id"] for x in json.loads(r2.stdout)["dispatched_new_tasks"]], ["p-next-ok"])
         self._wait_workers_done(2, codex_home=self.home)
 
 

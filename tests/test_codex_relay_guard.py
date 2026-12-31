@@ -323,9 +323,23 @@ elif mode == "403":
         r_429 = run_cli(self.home, "--max-concurrency", "20", "resume", tid, "--codex-bin", str(mock_429), "--jitter", "0", "--prompt", "try 429")
         self.assertEqual(r_429.returncode, 7, r_429.stdout + r_429.stderr)
         captured = json.loads(args_dump.read_text(encoding="utf-8"))
-        # 严格校验 0.177.4 参数顺序：exec -> -C -> cwd -> --skip-git-repo-check -> --dangerously... -> resume -> tid -> prompt
-        self.assertEqual(captured[:5], ["exec", "-C", str(self.workdir), "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"])
-        self.assertEqual(captured[5:7], ["resume", tid])
+        # 严格校验 0.177.4/0.180 参数顺序：exec -> -C -> cwd -> --skip-git-repo-check -> -c multi_agent=false -> --dangerously... -> resume -> tid -> prompt
+        self.assertEqual(
+            captured[:10],
+            [
+                "exec",
+                "-C",
+                str(self.workdir),
+                "--skip-git-repo-check",
+                "-c",
+                "features.multi_agent=false",
+                "-c",
+                "features.multi_agent_v2=false",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "resume",
+            ],
+        )
+        self.assertEqual(captured[10], tid)
 
         r_plan_429 = run_cli(self.home, "--max-concurrency", "20", "plan", "--json")
         self.assertEqual(r_plan_429.returncode, 7)
@@ -2191,6 +2205,55 @@ print("ok")
         )
         self.assertEqual(rec_ts["status"], "RUNNING")
         self.assertTrue(rec_ts["running"])
+
+    def test_relay_secret_intercept_and_repo_invalid_api_key_noise_never_trip_403(self) -> None:
+        # 1) RE_403_401 must NOT false-match JSON lines like "account_scoped":true ... "multi_agent_version":"disabled"
+        meta_line = '{"account_scoped":true,"multi_agent_version":"disabled"}'
+        self.assertIsNone(guard.RE_403_401.search(meta_line))
+        self.assertIsNotNone(guard.RE_403_401.search("HTTP 403 Forbidden: account has been disabled"))
+
+        # 2) Pirten preflight secret-intercept wording -> SECRET_TAINTED + relay_secret_rejected=True
+        intercept_msg = (
+            '{"error":{"code":"invalid_request_error",'
+            '"message":"请求已拦截，未转发。请检查对话和工具输出中疑似Authorization 认证头或凭据字段的内容，移除或脱敏后重试，或新开会话。",'
+            '"type":"invalid_request_error"}}'
+        )
+        self.assertEqual(guard._classify_cli_failure(intercept_msg), "relay_secret")
+        self.assertEqual(guard.classify_tail_error(intercept_msg), "relay_secret")
+
+        tid_hist = "87878787-1111-4111-8111-000000000001"
+        rows_h = make_0180_session(tid_hist, str(self.workdir), 2, 20, unclosed=False)
+        rows_h[-1] = {"type": "event_msg", "payload": {"type": "task_complete", "error": {"message": intercept_msg, "codex_error_info": "other"}}}
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(300)}-{tid_hist}.jsonl", rows_h, age_sec=300)
+        chk_h = json.loads(run_cli(self.home, "check", tid_hist, "--json").stdout)
+        self.assertEqual((chk_h["status"], chk_h["relay_secret_rejected"], chk_h["tail_error"]), ("SECRET_TAINTED", True, "relay_secret"))
+
+        # 3) Live resume with >5KB repo pytest output containing 'Invalid API key' followed by relay secret intercept
+        #    MUST return rc=3 UNRECOVERABLE(relay_secret) and keep breaker OPEN (NEVER HALT_403!)
+        tid_live = "87878787-1111-4111-8111-000000000002"
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(300)}-{tid_live}.jsonl", make_0180_session(tid_live, str(self.workdir), 1, 9, unclosed=True), age_sec=300)
+        py_mock = pathlib.Path(self._tmp.name) / "mock_secret_with_noise.py"
+        py_mock.write_text(
+            "import sys\n"
+            "sys.stderr.write('pytest mock output: Invalid API key\\n' + ('x' * 5000) + '\\n')\n"
+            f"sys.stderr.write('ERROR: ' + {intercept_msg!r} + '\\n')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            mock_bin = pathlib.Path(self._tmp.name) / "mock_secret_with_noise.cmd"
+            mock_bin.write_text(f'@echo off\r\n"{sys.executable}" "{py_mock}" %*\r\n', encoding="utf-8")
+        else:
+            mock_bin = pathlib.Path(self._tmp.name) / "mock_secret_with_noise.sh"
+            mock_bin.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_mock}" "$@"\n', encoding="utf-8")
+            mock_bin.chmod(0o755)
+
+        r_res = run_cli(self.home, "resume", tid_live, "--codex-bin", str(mock_bin), "--jitter", "0", "--prompt", "continue")
+        self.assertEqual(r_res.returncode, 3, r_res.stdout + r_res.stderr)
+        brk = json.loads(run_cli(self.home, "breaker").stdout)
+        self.assertEqual(brk["state"], "OPEN")
+        chk_l = json.loads(run_cli(self.home, "check", tid_live, "--json").stdout)
+        self.assertEqual((chk_l["status"], chk_l["unrecoverable_kind"]), ("UNRECOVERABLE", "relay_secret"))
 
 
 if __name__ == "__main__":

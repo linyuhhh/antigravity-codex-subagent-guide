@@ -2092,6 +2092,33 @@ print("ok")
         chk_mt = json.loads(run_cli(self.home, "check", tid_mt_short, "--json").stdout)
         self.assertEqual((chk_mt["status"], chk_mt["unrecoverable_kind"]), ("UNRECOVERABLE", "missing_tool_history"))
 
+    def test_resume_explicit_model_and_effort_overrides_config_default(self) -> None:
+        tid = "84848484-1111-4111-8111-000000000001"
+        (self.home / "config.toml").write_text('model = "gpt-6.2-sol"\nmodel_reasoning_effort = "high"\n', encoding="utf-8")
+        rows = make_0180_session(tid, str(self.workdir), 1, 6, unclosed=True)
+        rows[0]["payload"]["model"] = "gpt-6.3-astra"
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(300)}-{tid}.jsonl", rows, age_sec=300)
+
+        dump = self.workdir / "args_model.json"
+        mock = self._create_mock_codex("ok", dump)
+        # Without --model: config.toml gpt-6.2-sol != session gpt-6.3-astra -> blocked (rc=10)
+        r_blk = run_cli(self.home, "resume", tid, "--codex-bin", str(mock), "--prompt", "go", "--jitter", "0")
+        self.assertEqual(r_blk.returncode, 10, r_blk.stdout + r_blk.stderr)
+        self.assertFalse(dump.exists())
+
+        # With matching --model gpt-6.3-astra --reasoning-effort ultra -> passes -m and -c!
+        r_ok = run_cli(
+            self.home, "resume", tid, "--codex-bin", str(mock),
+            "--model", "gpt-6.3-astra", "--reasoning-effort", "ultra",
+            "--prompt", "go", "--jitter", "0",
+        )
+        self.assertIn(r_ok.returncode, (0, 2), r_ok.stdout + r_ok.stderr)
+        self.assertTrue(dump.exists())
+        argv = json.loads(dump.read_text(encoding="utf-8"))
+        self.assertIn("-m", argv)
+        self.assertEqual(argv[argv.index("-m") + 1], "gpt-6.3-astra")
+        self.assertIn('model_reasoning_effort="ultra"', argv)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

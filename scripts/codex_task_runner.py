@@ -1290,6 +1290,24 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 unique_task_by_cwd=unique_task_by_cwd,
                 worker_by_tid=worker_by_tid,
             )
+            matched_w = worker_by_tid.get(tid.lower())
+            matched_t = (
+                tasks_by_id.get(str(matched_w.get("id") or ""))
+                if matched_w
+                else None
+            ) or unique_task_by_cwd.get(_norm_cwd_key(str(item.get("cwd") or "")))
+            resume_model = str(
+                getattr(args, "model", "")
+                or (matched_w.get("model") if matched_w else "")
+                or (matched_t.get("model") if matched_t else "")
+                or ""
+            ).strip()
+            resume_effort = str(
+                getattr(args, "reasoning_effort", "")
+                or (matched_w.get("reasoning_effort") if matched_w else "")
+                or (matched_t.get("reasoning_effort") if matched_t else "")
+                or ""
+            ).strip().lower()
             if not args.dry_run:
                 prev_r = _read_json(wpath) or {}
                 r_attempts = int(prev_r.get("attempts") or 0) + 1
@@ -1326,6 +1344,10 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 ])
                 if codex_bin:
                     wcmd.extend(["--codex-bin", codex_bin])
+                if resume_model:
+                    wcmd.extend(["--model", resume_model])
+                if resume_effort:
+                    wcmd.extend(["--reasoning-effort", resume_effort])
                 if args.verified_only:
                     wcmd.append("--verified-only")
                 if only_interrupted:
@@ -1770,6 +1792,10 @@ def cmd_run_resume_worker(args: argparse.Namespace) -> int:
     ])
     if args.codex_bin:
         cmd.extend(["--codex-bin", args.codex_bin])
+    if getattr(args, "model", ""):
+        cmd.extend(["--model", args.model])
+    if getattr(args, "reasoning_effort", ""):
+        cmd.extend(["--reasoning-effort", args.reasoning_effort])
     cmd.append(args.thread_id)
 
     rec["status"] = "running"
@@ -2071,6 +2097,8 @@ def build_parser() -> argparse.ArgumentParser:
     prw.add_argument("--delay", type=float, default=0.0)
     prw.add_argument("--prompt", required=True)
     prw.add_argument("--codex-bin", default=None)
+    prw.add_argument("--model", default="")
+    prw.add_argument("--reasoning-effort", default="")
     prw.add_argument("--verified-only", action="store_true")
     prw.add_argument("--interrupted-only", action="store_true")
     prw.add_argument("--allow-under-floor-429-rescue", action="store_true")

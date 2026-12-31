@@ -4041,10 +4041,12 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
     # 启动前校验模型一致性：站方规则严禁会话中途切换模型（切换模型请新开会话）
     session_model = str(before.get("session_model") or "").strip()
+    requested_model = str(getattr(args, "model", "") or "").strip()
     configured_model = get_configured_model(args.codex_home)
-    if session_model and configured_model and session_model.lower() != configured_model.lower():
+    effective_model = requested_model or configured_model
+    if session_model and effective_model and session_model.lower() != effective_model.lower():
         print(
-            f"SKIP [MODEL_MISMATCH]: 原会话模型={session_model}，当前 config.toml 模型={configured_model}；"
+            f"SKIP [MODEL_MISMATCH]: 原会话模型={session_model}，本次目标模型={effective_model}；"
             "站方规则严禁会话中途切换模型（会导致未通过），请切回原模型再续跑或新开会话。",
             file=sys.stderr,
         )
@@ -4152,6 +4154,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     return 10
             cwd = args.cwd or before.get("cwd") or os.getcwd()
             cmd = [codex_bin, "exec", "-C", cwd, "--skip-git-repo-check"]
+            if requested_model:
+                cmd.extend(["-m", requested_model])
+            eff_effort = str(getattr(args, "reasoning_effort", "") or "").strip().lower()
+            if eff_effort:
+                cmd.extend(["-c", f'model_reasoning_effort="{eff_effort}"'])
             if not args.no_full_access and not args.verified_only:
                 cmd.append("--dangerously-bypass-approvals-and-sandbox")
             cmd.extend(["resume", before["thread_id"], args.prompt])
@@ -4471,6 +4478,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--prompt", required=True, help="续跑的真实工程/测试/验收提示词")
     pr.add_argument("--cwd", default=None, help="工作目录（默认自动沿用原会话 cwd）")
     pr.add_argument("--codex-bin", default=None, help="codex 可执行文件路径（默认从 PATH 查找）")
+    pr.add_argument("--model", default="", help="可选：显式指定续跑模型（须与原会话模型一致，透传 -m 避免被 config.toml 默认模型覆盖或误拦截）")
+    pr.add_argument("--reasoning-effort", default="", help="可选：显式指定续跑推理档位（如 ultra，透传 -c model_reasoning_effort=...）")
     pr.add_argument("--timeout", type=int, default=1800, help="单次执行总超时秒数（默认 1800s）")
     pr.add_argument("--jitter", type=float, default=2.5, help="启动前随机错峰抖动上限秒数（默认 2.5s）")
     pr.add_argument("--after-reboot", action="store_true", help="云端刚重启时使用，忽略旧机 90s 假热写入保护")

@@ -2159,6 +2159,37 @@ print("ok")
         self.assertTrue(stdin_probe.exists(), "mock codex did not run or hung on stdin")
         self.assertEqual(stdin_probe.read_text(encoding="utf-8"), "''")
 
+    def test_running_detects_live_cwd_and_event_timestamp_on_frozen_mtime(self) -> None:
+        import datetime
+
+        tid = "86868686-1111-4111-8111-000000000001"
+        cwd_dir = self.workdir / "proj_ntfs_frozen"
+        cwd_dir.mkdir(exist_ok=True)
+        rows = make_0180_session(tid, str(cwd_dir), 1, 9, unclosed=True)
+        p = self.sessions / f"rollout-{_recent_stamp(600)}-{tid}.jsonl"
+        # Simulate Windows NTFS frozen mtime = 600s old (>300s active_grace_sec)
+        write_jsonl(p, rows, age_sec=600)
+
+        # Case 1: Live Turn-1 codex exec process matching cwd (no thread_id in cmdline) -> MUST be RUNNING!
+        fake_procs = [{"pid": 42424, "cmdline": f'codex.exe exec -C "{cwd_dir}" --json "prompt"'}]
+        rec_cwd = guard.inspect_rollout(
+            p, codex_home=str(self.home), active_procs=fake_procs, unnamed_exec_count=1, active_grace_sec=300
+        )
+        self.assertEqual(rec_cwd["status"], "RUNNING")
+        self.assertTrue(rec_cwd["running"])
+        self.assertIn("42424", rec_cwd["running_reason"])
+
+        # Case 2: No -C cwd in cmdline (e.g., Powertools spawn), frozen st_mtime=600s,
+        # but last JSONL event timestamp is 5s ago -> MUST still be RUNNING!
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        rows[-1]["timestamp"] = now_iso
+        write_jsonl(p, rows, age_sec=600)
+        rec_ts = guard.inspect_rollout(
+            p, codex_home=str(self.home), active_procs=[], unnamed_exec_count=0, active_grace_sec=300
+        )
+        self.assertEqual(rec_ts["status"], "RUNNING")
+        self.assertTrue(rec_ts["running"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

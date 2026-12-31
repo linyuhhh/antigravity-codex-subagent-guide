@@ -16,6 +16,7 @@ codex_relay_guard.py
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import tempfile
 import json
@@ -155,7 +156,7 @@ RE_COPYLEFT_LICENSE = re.compile(
 RE_ENV_KEY_CFG = re.compile(r"^\s*env_key\s*=\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.MULTILINE)
 RE_MISSING_ENV = re.compile(r"Missing environment variable:\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 
-CACHE_SCHEMA_VERSION = 17
+CACHE_SCHEMA_VERSION = 18
 # 站方基础下限为 15 轮；新规明确禁止“机械凑轮/空转无推进”，因此自动判定下限恒封顶在 15 轮，绝不对已正常结束会话强行凑轮。
 ASSISTANT_FLOOR = 15
 DEFAULT_HANDOFF_ROUNDS = 78
@@ -1822,6 +1823,41 @@ def count_unnamed_exec_procs(active_procs: list[dict[str, Any]]) -> int:
     return sum(1 for pr in active_procs if "exec" in pr.get("cmdline", "").lower() and not uuid_pat.search(pr.get("cmdline", "")))
 
 
+def _parse_iso_timestamp(ts: Any) -> float:
+    if not isinstance(ts, str) or not ts:
+        return 0.0
+    try:
+        s = ts.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return float(datetime.datetime.fromisoformat(s).timestamp())
+    except Exception:
+        return 0.0
+
+
+def _cmdline_matches_cwd(cmdline: str, cwd: str) -> bool:
+    if not cmdline or not cwd:
+        return False
+    low = cmdline.lower() if os.name == "nt" else cmdline
+    candidates = [cwd]
+    try:
+        rp = os.path.realpath(cwd)
+        if rp and rp not in candidates:
+            candidates.append(rp)
+    except OSError:
+        pass
+    for c in candidates:
+        c_norm = c.rstrip("\\/")
+        if not c_norm or len(c_norm) < 4:
+            continue
+        needle = c_norm.lower() if os.name == "nt" else c_norm
+        if needle in low:
+            return True
+        if os.name == "nt" and needle.replace("\\", "/") in low.replace("\\", "/"):
+            return True
+    return False
+
+
 def is_session_running(
     codex_home: str | None,
     thread_id: str,
@@ -1831,9 +1867,11 @@ def is_session_running(
     unnamed_exec_count: int,
     active_grace_sec: int = 300,
     after_reboot: bool = False,
+    cwd: str = "",
 ) -> tuple[bool, str]:
     now = time.time()
     age_sec = max(0.0, now - mtime)
+    uuid_pat = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 
     if thread_id:
         lk = read_active_lock(codex_home, thread_id)
@@ -1845,6 +1883,17 @@ def is_session_running(
                 return True, f"存活进程 PID={pr['pid']} 命令行匹配此 thread_id"
 
     if unclosed:
+        if cwd and active_procs:
+            tid_low = thread_id.lower() if thread_id else ""
+            for pr in active_procs:
+                cmd = pr.get("cmdline", "")
+                if "exec" not in cmd.lower():
+                    continue
+                m_uuid = uuid_pat.search(cmd)
+                if m_uuid and tid_low and m_uuid.group(0).lower() != tid_low:
+                    continue
+                if _cmdline_matches_cwd(cmd, cwd):
+                    return True, f"存活进程 PID={pr['pid']} 工作目录匹配此未闭合会话(防 Windows NTFS mtime 延迟误判)"
         if unnamed_exec_count > 0 and age_sec <= active_grace_sec:
             return True, f"存在 {unnamed_exec_count} 个未名新建 codex exec 进程且文件 {int(age_sec)}s 前更新(<= {active_grace_sec}s)"
         # 在明确刚经历云端重启(recover 模式)且本机无活跃 codex 进程时，不因 90s 热写入误判为 RUNNING
@@ -1950,6 +1999,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
             isinstance(cached, dict)
             and cached.get("size") == st.st_size
             and cached.get("mtime_ns") == st.st_mtime_ns
+            and not (os.name == "nt" and cached.get("in_open_turn"))
         ):
             return cached, False
 
@@ -1987,6 +2037,7 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
     current_calls: set[str] = set()
     output_ids: set[str] = set()
     last_event_type = ""
+    last_event_ts_str = ""
     secret_hit_lines = 0
 
     try:
@@ -2011,6 +2062,9 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
                 p = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
                 pt = p.get("type", "")
                 last_event_type = f"{t}:{pt}" if pt else t
+                ts_val = obj.get("timestamp")
+                if isinstance(ts_val, str) and ts_val:
+                    last_event_ts_str = ts_val
 
                 if t in ("response_item", "event_msg") and detect_secret_hits(line) > 0:
                     secret_hit_lines += 1
@@ -2256,10 +2310,15 @@ def _parse_rollout_static(path: pathlib.Path, scan_cache: dict[str, Any] | None 
             )
         )
 
+    last_event_ts = _parse_iso_timestamp(last_event_ts_str)
+    if last_event_ts > time.time() + 60.0:
+        last_event_ts = 0.0
+
     static_rec = {
         "size": st.st_size,
         "mtime": st.st_mtime,
         "mtime_ns": st.st_mtime_ns,
+        "last_event_ts": last_event_ts,
         "thread_id": thread_id,
         "cwd": cwd,
         "is_subagent": is_subagent,
@@ -2367,7 +2426,7 @@ def inspect_rollout(
     last_event_type = static_rec["last_event"]
     last_meaningful_kind = str(static_rec.get("last_meaningful_kind") or "")
     incomplete_tail = bool(static_rec.get("incomplete_tail", False))
-    mtime = float(static_rec["mtime"])
+    mtime = max(float(static_rec["mtime"]), float(static_rec.get("last_event_ts") or 0.0))
 
     # 只看最后一个回合是否仍处于打开未闭合状态，不被早期 turn_aborted 的 started>complete 历史差值误伤
     unclosed = in_open_turn
@@ -2397,6 +2456,7 @@ def inspect_rollout(
         unnamed_exec_count=unnamed_exec_count,
         active_grace_sec=active_grace_sec,
         after_reboot=after_reboot,
+        cwd=cwd,
     )
     # 末轮状态独立于轮数门槛，token_count 等记账事件不能证明回复是否完整。
     tail_kind = ""

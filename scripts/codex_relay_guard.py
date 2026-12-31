@@ -1952,6 +1952,82 @@ def classify_429_subtype(text: str) -> str:
     return "rate_limit_429"
 
 
+def prepare_child_tmp_env(
+    env: dict[str, str],
+    codex_home: str | None,
+    cwd: str | None = None,
+    *,
+    _small_tmp_bytes: int | None = None,
+) -> pathlib.Path | None:
+    """On Linux/POSIX containers with a small tmpfs /tmp (e.g. 512MB), redirect child TMPDIR & caches to large disk.
+
+    Prevents pip/uv/npm installs from filling 512MB /tmp tmpfs (causing 20m ENOSPC hangs or RAM-backed OOM reboots).
+    Returns the per-worker temporary directory path for cleanup in finally:.
+    """
+    if _small_tmp_bytes is None and os.name == "nt":
+        return None
+    try:
+        if _small_tmp_bytes is not None:
+            tmp_total = _small_tmp_bytes
+            tmp_free = _small_tmp_bytes
+        else:
+            usage_tmp = shutil.disk_usage("/tmp")
+            tmp_total = usage_tmp.total
+            tmp_free = usage_tmp.free
+        # Only redirect when /tmp total < 2 GiB or free < 512 MiB
+        if tmp_total >= 2 * 1024**3 and tmp_free >= 512 * 1024**2:
+            return None
+
+        candidates: list[pathlib.Path] = []
+        if cwd:
+            try:
+                p_cwd = pathlib.Path(cwd).expanduser().resolve()
+                candidates.append(p_cwd.parent if p_cwd.parent != p_cwd else p_cwd)
+            except OSError:
+                pass
+        try:
+            candidates.append(resolve_codex_home(codex_home))
+        except Exception:
+            pass
+
+        chosen: pathlib.Path | None = None
+        for cand in candidates:
+            probe = cand if cand.exists() else cand.parent
+            if not probe.exists():
+                continue
+            try:
+                u = shutil.disk_usage(probe)
+                if u.free > max(tmp_free * 2, 1024**3) or _small_tmp_bytes is not None:
+                    chosen = cand
+                    break
+            except OSError:
+                continue
+        if chosen is None:
+            return None
+
+        base_tmp = chosen / ".codex_runner_tmp"
+        worker_tmp = base_tmp / f"w_{os.getpid()}_{int(time.time() * 1000)}"
+        worker_tmp.mkdir(parents=True, exist_ok=True)
+        env["TMPDIR"] = str(worker_tmp)
+        env["TEMP"] = str(worker_tmp)
+        env["TMP"] = str(worker_tmp)
+        env.setdefault("PIP_NO_CACHE_DIR", "1")
+        env.setdefault("UV_CACHE_DIR", str(base_tmp / "uv_cache"))
+        env.setdefault("NPM_CONFIG_CACHE", str(base_tmp / "npm_cache"))
+        return worker_tmp
+    except Exception:
+        return None
+
+
+def cleanup_child_tmp_dir(tmp_dir: pathlib.Path | None) -> None:
+    if tmp_dir is None:
+        return
+    try:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    except Exception:
+        pass
+
+
 def extract_cli_error_text(stdout: str | None, stderr: str | None) -> str:
     """Focus CLI failure classification on Codex's actual error output instead of buried repo tool logs.
 
@@ -4235,6 +4311,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             release_concurrency_slot(slot_path)
             print("SKIP: 抢槽后复核存活 codex 进程已达并发上限。", file=sys.stderr)
             return 6
+        worker_tmp: pathlib.Path | None = None
         try:
             if verdict == "interrupted":
                 # A failed or interrupted worker may already have applied external effects.
@@ -4260,6 +4337,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             env = os.environ.copy()
             if args.codex_home:
                 env["CODEX_HOME"] = str(resolve_codex_home(args.codex_home))
+            worker_tmp = prepare_child_tmp_env(env, args.codex_home, cwd)
 
             print(
                 f"[resume] 原地续跑 thread={before['thread_id']} "
@@ -4396,6 +4474,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             else:
                 record_success(args.codex_home, args.max_concurrency)
         finally:
+            cleanup_child_tmp_dir(worker_tmp)
             release_concurrency_slot(slot_path)
     finally:
         release_thread_lock(args.codex_home, before["thread_id"])

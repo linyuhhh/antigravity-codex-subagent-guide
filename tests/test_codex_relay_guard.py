@@ -2255,6 +2255,22 @@ print("ok")
         chk_l = json.loads(run_cli(self.home, "check", tid_live, "--json").stdout)
         self.assertEqual((chk_l["status"], chk_l["unrecoverable_kind"]), ("UNRECOVERABLE", "relay_secret"))
 
+    def test_prepare_child_tmp_env_redirects_small_tmp_and_cleans_up(self) -> None:
+        env: dict[str, str] = {}
+        # Simulate 512MB /tmp tmpfs on Linux container
+        wtmp = guard.prepare_child_tmp_env(env, str(self.home), str(self.workdir), _small_tmp_bytes=512 * 1024**2)
+        self.assertIsNotNone(wtmp)
+        assert wtmp is not None
+        self.assertTrue(wtmp.is_dir())
+        self.assertEqual(env["TMPDIR"], str(wtmp))
+        self.assertEqual(env["TEMP"], str(wtmp))
+        self.assertEqual(env["TMP"], str(wtmp))
+        self.assertEqual(env["PIP_NO_CACHE_DIR"], "1")
+        self.assertIn(".codex_runner_tmp", env["UV_CACHE_DIR"])
+        self.assertIn(".codex_runner_tmp", env["NPM_CONFIG_CACHE"])
+        guard.cleanup_child_tmp_dir(wtmp)
+        self.assertFalse(wtmp.exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

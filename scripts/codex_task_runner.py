@@ -1589,6 +1589,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             _atomic_write_json(wpath, rec)
             return 0
 
+        worker_tmp: pathlib.Path | None = None
         try:
             _ensure_agents_md(args.codex_home)
             raw_payload = pfile.read_text(encoding="utf-8")
@@ -1616,6 +1617,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             env = os.environ.copy()
             if args.codex_home:
                 env["CODEX_HOME"] = str(guard.resolve_codex_home(args.codex_home))
+            worker_tmp = guard.prepare_child_tmp_env(env, args.codex_home, args.cwd)
 
             deadline = time.time() + max(30, int(args.timeout))
             thread_id = ""
@@ -1749,6 +1751,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                 if final_prog:
                     rec["last_assistant_rounds"] = int(final_prog.get("assistant_rounds") or 0)
         finally:
+            guard.cleanup_child_tmp_dir(worker_tmp)
             guard.release_concurrency_slot(slot_path)
 
         err_kind = "" if rc == 0 else ("timeout" if rc == 124 else guard._classify_cli_failure(err_text))

@@ -1701,6 +1701,12 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
 
                 combined = f"{stdout or ''}\n{stderr or ''}"
                 if rc != 0:
+                    if not thread_id:
+                        thread_id = _extract_thread_id_from_output(stdout or "", stderr or "")
+                        if not thread_id:
+                            thread_id = _find_recent_thread_id(args.codex_home, args.cwd, turn_started)
+                        if thread_id:
+                            rec["thread_id"] = thread_id
                     break
 
                 completed_turns = turn_idx
@@ -1760,6 +1766,31 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             elif guard.RE_RELAY_SECRET_ERROR.search(combined):
                 # 站方 400 密钥前置拦截：切勿原地反复重试同一请求，立刻封顶尝试次数防循环撞拦截
                 rec["attempts"] = 999
+                if thread_id:
+                    guard.mark_unrecoverable(
+                        args.codex_home,
+                        thread_id,
+                        "中转站密钥/凭据拦截，永久跳过",
+                        kind="relay_secret",
+                    )
+            else:
+                fail_prog = _inspect_thread_progress(args.codex_home, thread_id) if thread_id else None
+                if fail_prog and (
+                    int(fail_prog.get("secret_hit_lines") or 0) > 0
+                    or bool(fail_prog.get("relay_secret_rejected"))
+                    or str(fail_prog.get("status") or "") == "SECRET_TAINTED"
+                ):
+                    # 即使站方仅返回通用断流/400 未带明文关键词，只要本地 rollout 已检出凭据污染，
+                    # 立刻永久封顶重试次数，绝不重复派发同一任务二次撞密钥红线！
+                    rec["attempts"] = 999
+                    err_kind = "secret_tainted"
+                    if thread_id:
+                        guard.mark_unrecoverable(
+                            args.codex_home,
+                            thread_id,
+                            "会话 rollout 检出测试/真实凭据污染(SECRET_TAINTED)，永久停止重试",
+                            kind="relay_secret",
+                        )
             rec["status"] = "failed"
         rec.update(
             exit_code=rc,

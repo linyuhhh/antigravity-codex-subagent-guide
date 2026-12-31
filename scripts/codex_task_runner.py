@@ -1511,6 +1511,24 @@ def cmd_tick(args: argparse.Namespace) -> int:
         release_tick_lock(str(base_home))
 
 
+def _ensure_agents_md(codex_home: str | None) -> bool:
+    """Seed templates/AGENTS.pirten.md into an isolated CODEX_HOME if AGENTS.md is missing (never overwrites)."""
+    if not codex_home:
+        return False
+    try:
+        dst = pathlib.Path(codex_home).expanduser() / "AGENTS.md"
+        if dst.is_file():
+            return False
+        src = SCRIPT_DIR.parent / "templates" / "AGENTS.pirten.md"
+        if not src.is_file():
+            return False
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        return True
+    except OSError:
+        return False
+
+
 def cmd_run_new_worker(args: argparse.Namespace) -> int:
     """Internal detached worker for a single new task: runs codex exec, updates state + shared 429/403 breaker."""
     wpath = pathlib.Path(args.worker_file)
@@ -1572,6 +1590,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             return 0
 
         try:
+            _ensure_agents_md(args.codex_home)
             raw_payload = pfile.read_text(encoding="utf-8")
             turns_list: list[str] = []
             payload_effort = ""

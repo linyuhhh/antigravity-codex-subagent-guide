@@ -4174,6 +4174,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             child = subprocess.Popen(
                 cmd,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

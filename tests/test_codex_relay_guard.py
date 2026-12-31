@@ -2119,6 +2119,46 @@ print("ok")
         self.assertEqual(argv[argv.index("-m") + 1], "gpt-6.3-astra")
         self.assertIn('model_reasoning_effort="ultra"', argv)
 
+    def test_resume_closes_stdin_devnull_no_hang(self) -> None:
+        tid = "85858585-1111-4111-8111-000000000001"
+        rows = make_0180_session(tid, str(self.workdir), 1, 6, unclosed=True)
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(300)}-{tid}.jsonl", rows, age_sec=300)
+
+        stdin_probe = self.workdir / "stdin_probe.txt"
+        mock_py = self.workdir / "mock_codex_reads_stdin.py"
+        mock_py.write_text(
+            "import pathlib, sys\n"
+            "data = sys.stdin.read()\n"
+            f"pathlib.Path({str(stdin_probe)!r}).write_text(repr(data), encoding='utf-8')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            mock = self.workdir / "mock_codex_reads_stdin.cmd"
+            mock.write_text(f'@echo off\r\n"{sys.executable}" "{mock_py}" %*\r\n', encoding="utf-8")
+        else:
+            mock = mock_py
+            mock.write_text("#!/usr/bin/env python3\n" + mock_py.read_text(encoding="utf-8"), encoding="utf-8")
+            mock.chmod(0o755)
+
+        # Spawn guard with an OPEN non-EOF stdin pipe: child MUST still get DEVNULL EOF and exit promptly.
+        cmd = [
+            sys.executable, str(SCRIPT), "--codex-home", str(self.home),
+            "--no-account-isolation", "resume", tid,
+            "--codex-bin", str(mock), "--prompt", "go", "--jitter", "0", "--timeout", "10",
+        ]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out, err = p.communicate(timeout=8)
+            rc = p.returncode
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+        self.assertIn(rc, (0, 2), f"rc={rc}\n{out}\n{err}")
+        self.assertTrue(stdin_probe.exists(), "mock codex did not run or hung on stdin")
+        self.assertEqual(stdin_probe.read_text(encoding="utf-8"), "''")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

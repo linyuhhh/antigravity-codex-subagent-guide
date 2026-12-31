@@ -1637,6 +1637,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                     cmd,
                     cwd=popen_cwd,
                     env=env,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,

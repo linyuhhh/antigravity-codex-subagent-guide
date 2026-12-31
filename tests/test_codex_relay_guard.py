@@ -2118,6 +2118,8 @@ print("ok")
         self.assertIn("-m", argv)
         self.assertEqual(argv[argv.index("-m") + 1], "gpt-6.3-astra")
         self.assertIn('model_reasoning_effort="ultra"', argv)
+        self.assertIn("features.multi_agent=false", argv)
+        self.assertIn("features.multi_agent_v2=false", argv)
 
     def test_resume_closes_stdin_devnull_no_hang(self) -> None:
         tid = "85858585-1111-4111-8111-000000000001"

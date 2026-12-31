@@ -4219,6 +4219,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
             eff_effort = str(getattr(args, "reasoning_effort", "") or "").strip().lower()
             if eff_effort:
                 cmd.extend(["-c", f'model_reasoning_effort="{eff_effort}"'])
+            if not getattr(args, "allow_subagents", False):
+                cmd.extend(["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"])
             if not args.no_full_access and not args.verified_only:
                 cmd.append("--dangerously-bypass-approvals-and-sandbox")
             cmd.extend(["resume", before["thread_id"], args.prompt])
@@ -4548,6 +4550,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--max-total-resumes-per-thread", type=int, default=3, help="同一会话累计未达标回补总次数上限（默认 3；已闭合短单最多 2 次，零进展 1 次即停）")
     pr.add_argument("--force", action="store_true", help="强制续跑已达标(OK)会话（默认拦截防重复回补已合格会话）")
     pr.add_argument("--no-full-access", action="store_true", help="不附加 --dangerously-bypass-approvals-and-sandbox")
+    pr.add_argument("--allow-subagents", action="store_true", help="允许 Codex 内部调用 spawn_agent 派生子代理（默认强制关闭以防短线程拉低通过率）")
     pr.set_defaults(func=cmd_resume)
 
     return p

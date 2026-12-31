@@ -632,6 +632,32 @@ def _find_recent_thread_id(codex_home: str | None, cwd: str, started_at: float) 
     return pool[0][1]
 
 
+_CODEX_NO_SUBAGENTS_CACHE: dict[str, bool] = {}
+
+
+def _codex_supports_no_subagents(codex_bin: str) -> bool:
+    key = str(codex_bin or "")
+    if key in _CODEX_NO_SUBAGENTS_CACHE:
+        return _CODEX_NO_SUBAGENTS_CACHE[key]
+    supported = False
+    try:
+        res = subprocess.run(
+            [codex_bin, "exec", "--help"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        supported = "--no-subagents" in (res.stdout or "")
+    except Exception:
+        supported = False
+    _CODEX_NO_SUBAGENTS_CACHE[key] = supported
+    return supported
+
+
 def _inspect_thread_progress(codex_home: str | None, thread_id: str) -> dict[str, Any] | None:
     """Read current assistant_rounds and handoff flags from local rollout without launching any process."""
     if not thread_id:
@@ -1360,6 +1386,8 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     wcmd.append("--only-under-target")
                 if args.no_full_access:
                     wcmd.append("--no-full-access")
+                if getattr(args, "allow_subagents", False):
+                    wcmd.append("--allow-subagents")
                 _spawn_detached(wcmd, env)
             dispatched_resumes.append({
                 "thread": guard._short_thread(tid),
@@ -1431,6 +1459,8 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     wcmd.extend(["--model", eff_model])
                 if args.no_full_access:
                     wcmd.append("--no-full-access")
+                if getattr(args, "allow_subagents", False):
+                    wcmd.append("--allow-subagents")
                 _spawn_detached(wcmd, env)
             dispatched_new.append({
                 "id": task["id"],
@@ -1618,6 +1648,10 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                         cmd.extend(["-m", model_name])
                     if effort:
                         cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+                    if not getattr(args, "allow_subagents", False):
+                        cmd.extend(["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"])
+                        if _codex_supports_no_subagents(args.codex_bin):
+                            cmd.append("--no-subagents")
                     if not args.no_full_access:
                         cmd.append("--dangerously-bypass-approvals-and-sandbox")
                     cmd.append(turn_prompt)
@@ -1628,6 +1662,8 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                         cmd.extend(["-m", model_name])
                     if effort:
                         cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+                    if not getattr(args, "allow_subagents", False):
+                        cmd.extend(["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"])
                     if not args.no_full_access:
                         cmd.append("--dangerously-bypass-approvals-and-sandbox")
                     cmd.append(turn_prompt)
@@ -1784,6 +1820,8 @@ def cmd_run_resume_worker(args: argparse.Namespace) -> int:
         cmd.append("--only-under-target")
     if args.no_full_access:
         cmd.append("--no-full-access")
+    if getattr(args, "allow_subagents", False):
+        cmd.append("--allow-subagents")
     cmd.extend([
         "--max-resume-slots", str(args.max_resume_slots),
         "--max-total-resumes-per-thread", str(int(getattr(args, "max_total_resumes_per_thread", DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD) or 3)),
@@ -2056,6 +2094,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--short-followup-prompt", default=DEFAULT_SHORT_FOLLOWUP_PROMPT, help="新鲜 <15 轮正常收尾短会话的自然工程深化跟进提示词（不含中断字样或凑轮话术）")
         parser.add_argument("--raw-prompt", action="store_true", help=argparse.SUPPRESS)
         parser.add_argument("--no-full-access", action="store_true", help="不附加 --dangerously-bypass-approvals-and-sandbox")
+        parser.add_argument("--allow-subagents", action="store_true", help="允许 Codex 内部调用 spawn_agent 派生子代理（默认强制禁用以防短线程拉低通过率）")
         parser.add_argument("--dry-run", action="store_true", help="只演练计算本轮派发队列，不真正启动任何进程")
         parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
 
@@ -2083,6 +2122,7 @@ def build_parser() -> argparse.ArgumentParser:
     pnw.add_argument("--timeout", type=int, default=1800)
     pnw.add_argument("--delay", type=float, default=0.0)
     pnw.add_argument("--no-full-access", action="store_true")
+    pnw.add_argument("--allow-subagents", action="store_true")
     pnw.set_defaults(func=cmd_run_new_worker)
 
     prw = sub.add_parser("_run-resume-worker", help=argparse.SUPPRESS)
@@ -2110,6 +2150,7 @@ def build_parser() -> argparse.ArgumentParser:
     prw.add_argument("--max-total-resumes-per-thread", type=int, default=DEFAULT_MAX_TOTAL_RESUMES_PER_THREAD)
     prw.add_argument("--only-under-target", action="store_true")
     prw.add_argument("--no-full-access", action="store_true")
+    prw.add_argument("--allow-subagents", action="store_true")
     prw.set_defaults(func=cmd_run_resume_worker)
 
     return p

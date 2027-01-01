@@ -1,0 +1,7 @@
+{
+  "name": "agy-codex-relay-dashboard",
+  "displayName": "Codex 调度台 (Relay Dashboard)",
+  "version": "1.0.0",
+  "author": "linyuhhh",
+  "description": "Antigravity 原生侧栏 + 本机 Web 双模可视化调度台：支持多调度目录下拉切换、tasks.json 预检导入、并发/早停/间隔参数调节、一键启停与安全暂停（零强杀）、实时 80 轮红线进度卡片、429/403 熔断监控与一键导出 Markdown 验收报告。"
+}

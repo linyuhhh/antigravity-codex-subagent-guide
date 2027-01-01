@@ -868,6 +868,8 @@ class TestCodexTaskRunner(unittest.TestCase):
             f"tid_full = {tid_full!r}\n"
             f"tid_cap = {tid_cap!r}\n"
             "args = sys.argv[1:]\n"
+            "if '--help' in args:\n"
+            "    sys.exit(0)\n"
             "idx = len(list(cap_dir.glob('mt_*.json')))\n"
             "(cap_dir / f'mt_{idx}_{int(time.time()*1000)}.json').write_text(json.dumps({'args': args}, ensure_ascii=False), encoding='utf-8')\n"
             "prompt = args[-1]\n"
@@ -985,6 +987,8 @@ class TestCodexTaskRunner(unittest.TestCase):
             f"sdir = pathlib.Path({str(self.sessions)!r})\n"
             f"tid = {tid_heavy!r}\n"
             "args = sys.argv[1:]\n"
+            "if '--help' in args:\n"
+            "    sys.exit(0)\n"
             "idx = len(list(cap_dir.glob('m2_*.json')))\n"
             "(cap_dir / f'm2_{idx}_{int(time.time()*1000)}.json').write_text(json.dumps({'args': args}, ensure_ascii=False), encoding='utf-8')\n"
             "p = sdir / f'rollout-{tid}.jsonl'\n"
@@ -1452,6 +1456,100 @@ class TestCodexTaskRunner(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
         self.assertEqual([x["id"] for x in json.loads(r2.stdout)["dispatched_new_tasks"]], ["p-next-ok"])
         self._wait_workers_done(2, codex_home=self.home)
+
+    def test_internal_project_and_assistant_turns_limit_in_new_worker(self) -> None:
+        """新规回归：
+        1) 新任务命中「检测到企业内部项目」(即使带 403) -> attempts=999、breaker 保持 OPEN、不重试；
+        2) 新任务已跑满 15+ 轮后命中 assistant_turns_limit(即使带 429) -> 优雅标为 done(session_cap_80_95)、breaker 保持 OPEN。
+        """
+        proj1 = self.root / "proj_corp_blk"
+        proj2 = self.root / "proj_cap80"
+        proj1.mkdir(parents=True, exist_ok=True)
+        proj2.mkdir(parents=True, exist_ok=True)
+        manifest = self.root / "tasks_new_rules.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {"id": "p-corp", "cwd": str(proj1), "prompt": "核查配置解析边界并补单测。"},
+                        {"id": "p-cap80", "cwd": str(proj2), "prompt": "核查路由表边界并补回归测试。"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        py_corp = self.root / "mock_corp.py"
+        py_corp.write_text(
+            "import sys\n"
+            "if '--help' in sys.argv: sys.exit(0)\n"
+            "sys.stderr.write('HTTP 403 Forbidden: 检测到企业内部项目 — 会话中检测到企业内网系统、内部仓库或其他明确的工作项目特征。\\n')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        mock_corp = self.root / ("mock_corp.cmd" if os.name == "nt" else "mock_corp.sh")
+        if os.name == "nt":
+            mock_corp.write_text(f'@echo off\r\n"{sys.executable}" "{py_corp}" %*\r\n', encoding="utf-8")
+        else:
+            mock_corp.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_corp}" "$@"\n', encoding="utf-8")
+            mock_corp.chmod(0o755)
+
+        r1 = run_runner(
+            self.home, "--max-concurrency", "1", "tick",
+            "--tasks", str(manifest), "--stagger-sec", "0", "--jitter", "0",
+            "--codex-bin", str(mock_corp), "--json",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self._wait_workers_done(1, codex_home=self.home)
+        st1 = json.loads(run_runner(self.home, "--max-concurrency", "1", "status", "--tasks", str(manifest), "--json").stdout)
+        self.assertEqual(st1["breaker"]["state"], "OPEN")
+        w1 = [w for w in st1["recent_new_workers"] if w.get("id") == "p-corp"][0]
+        self.assertEqual((w1["status"], w1["error_kind"], w1["attempts"]), ("failed", "internal_project_blocked", 999))
+
+        # Next task hits assistant_turns_limit (with HTTP 429) after writing 20 rounds to rollout -> sealed done!
+        tid_cap = "89898989-1111-4111-8111-000000000001"
+        py_cap = self.root / "mock_cap80.py"
+        py_cap.write_text(
+            "import json, pathlib, sys\n"
+            "if '--help' in sys.argv: sys.exit(0)\n"
+            f"sdir = pathlib.Path({str(self.sessions)!r})\n"
+            f"tid = {tid_cap!r}\n"
+            f"cwd = {str(proj2)!r}\n"
+            "rows = [\n"
+            "    {'type': 'session_meta', 'payload': {'id': tid, 'cwd': cwd, 'source': 'exec'}},\n"
+            "    {'type': 'turn_context', 'payload': {'turn': 0}},\n"
+            "    {'type': 'event_msg', 'payload': {'type': 'task_started'}},\n"
+            "]\n"
+            "for i in range(20):\n"
+            "    rows.append({'type': 'token_usage_record', 'payload': {'total_tokens': (i + 1) * 100}})\n"
+            "    rows.append({'type': 'response_item', 'payload': {'type': 'custom_tool_call', 'call_id': f'c_{i}'}})\n"
+            "    rows.append({'type': 'response_item', 'payload': {'type': 'custom_tool_call_output', 'call_id': f'c_{i}'}})\n"
+            "rows.append({'type': 'event_msg', 'payload': {'type': 'task_complete', 'error': {'message': 'HTTP 429 assistant_turns_limit'}}})\n"
+            "(sdir / f'rollout-{tid}.jsonl').write_text('\\n'.join(json.dumps(r) for r in rows) + '\\n', encoding='utf-8')\n"
+            "print(f'session id: {tid}')\n"
+            "sys.stderr.write('HTTP 429 Too Many Requests: assistant_turns_limit\\n')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        mock_cap = self.root / ("mock_cap80.cmd" if os.name == "nt" else "mock_cap80.sh")
+        if os.name == "nt":
+            mock_cap.write_text(f'@echo off\r\n"{sys.executable}" "{py_cap}" %*\r\n', encoding="utf-8")
+        else:
+            mock_cap.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_cap}" "$@"\n', encoding="utf-8")
+            mock_cap.chmod(0o755)
+
+        r2 = run_runner(
+            self.home, "--max-concurrency", "1", "tick",
+            "--tasks", str(manifest), "--stagger-sec", "0", "--jitter", "0",
+            "--codex-bin", str(mock_cap), "--json",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        workers2 = self._wait_workers_done(2, codex_home=self.home)
+        st2 = json.loads(run_runner(self.home, "--max-concurrency", "1", "status", "--tasks", str(manifest), "--json").stdout)
+        self.assertEqual(st2["breaker"]["state"], "OPEN")
+        w2 = [w for w in workers2 if w.get("id") == "p-cap80"][0]
+        self.assertEqual((w2["status"], w2.get("early_stop_reason"), w2.get("last_assistant_rounds")), ("done", "session_cap_80_95", 20))
 
 
 if __name__ == "__main__":

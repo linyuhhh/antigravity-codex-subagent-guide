@@ -2271,6 +2271,63 @@ print("ok")
         guard.cleanup_child_tmp_dir(wtmp)
         self.assertFalse(wtmp.exists())
 
+    def test_new_pirten_80_95_cap_temp_protection_and_internal_project_rules(self) -> None:
+        # 1) 2027-01-01 单会话上限 80 助手轮 / 95 次调用：handoff 默认提前到 68 轮
+        self.assertEqual(guard.DEFAULT_HANDOFF_ROUNDS, 68)
+        tid_h69 = "88888888-1111-4111-8111-000000000001"
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(300)}-{tid_h69}.jsonl", make_0180_session(tid_h69, str(self.workdir), 2, 69, unclosed=True), age_sec=300)
+        chk_h69 = json.loads(run_cli(self.home, "check", tid_h69, "--json").stdout)
+        self.assertTrue(chk_h69["handoff_recommended"])
+
+        # 2) assistant_turns_limit（即使外层带 HTTP 429）归类为 capped_100，封存跳过且绝不误触发 COOLDOWN_429 / HALT_403
+        msg_cap = "HTTP 429 Too Many Requests: assistant_turns_limit - 单会话达到 80 助手轮上限，新开会话即可继续"
+        self.assertEqual(guard._classify_cli_failure(msg_cap), "capped_100")
+        self.assertEqual(guard.classify_tail_error(msg_cap), "capped_100")
+
+        tid_cap = "88888888-1111-4111-8111-000000000002"
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(300)}-{tid_cap}.jsonl", make_0180_session(tid_cap, str(self.workdir), 2, 20, unclosed=True), age_sec=300)
+        py_cap = pathlib.Path(self._tmp.name) / "mock_assistant_turns_limit.py"
+        py_cap.write_text(f"import sys; sys.stderr.write({msg_cap!r} + '\\n'); sys.exit(1)\n", encoding="utf-8")
+        if os.name == "nt":
+            mock_cap = pathlib.Path(self._tmp.name) / "mock_assistant_turns_limit.cmd"
+            mock_cap.write_text(f'@echo off\r\n"{sys.executable}" "{py_cap}" %*\r\n', encoding="utf-8")
+        else:
+            mock_cap = pathlib.Path(self._tmp.name) / "mock_assistant_turns_limit.sh"
+            mock_cap.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_cap}" "$@"\n', encoding="utf-8")
+            mock_cap.chmod(0o755)
+        r_cap = run_cli(self.home, "resume", tid_cap, "--codex-bin", str(mock_cap), "--jitter", "0", "--prompt", "continue")
+        self.assertEqual(r_cap.returncode, 0, r_cap.stdout + r_cap.stderr)
+        self.assertEqual(json.loads(run_cli(self.home, "breaker").stdout)["state"], "OPEN")
+
+        # 3) 「检测到企业内部项目」（即使外层带 403）标记 UNRECOVERABLE(internal_project_blocked)，绝不误触发全局 HALT_403
+        msg_corp = "HTTP 403 Forbidden: 检测到企业内部项目 — 会话中检测到企业内网系统、内部仓库或其他明确的工作项目特征。停止使用受影响的会话，清理项目后再新开。"
+        self.assertEqual(guard._classify_cli_failure(msg_corp), "internal_project_blocked")
+        self.assertEqual(guard.classify_tail_error(msg_corp), "internal_project")
+        tid_corp = "88888888-1111-4111-8111-000000000003"
+        write_jsonl(self.sessions / f"rollout-{_recent_stamp(300)}-{tid_corp}.jsonl", make_0180_session(tid_corp, str(self.workdir), 2, 10, unclosed=True), age_sec=300)
+        py_corp = pathlib.Path(self._tmp.name) / "mock_internal_project.py"
+        py_corp.write_text(f"import sys; sys.stderr.write({msg_corp!r} + '\\n'); sys.exit(1)\n", encoding="utf-8")
+        if os.name == "nt":
+            mock_corp = pathlib.Path(self._tmp.name) / "mock_internal_project.cmd"
+            mock_corp.write_text(f'@echo off\r\n"{sys.executable}" "{py_corp}" %*\r\n', encoding="utf-8")
+        else:
+            mock_corp = pathlib.Path(self._tmp.name) / "mock_internal_project.sh"
+            mock_corp.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_corp}" "$@"\n', encoding="utf-8")
+            mock_corp.chmod(0o755)
+        r_corp = run_cli(self.home, "resume", tid_corp, "--codex-bin", str(mock_corp), "--jitter", "0", "--prompt", "continue")
+        self.assertEqual(r_corp.returncode, 3, r_corp.stdout + r_corp.stderr)
+        self.assertEqual(json.loads(run_cli(self.home, "breaker").stdout)["state"], "OPEN")
+        chk_corp = json.loads(run_cli(self.home, "check", tid_corp, "--json").stdout)
+        self.assertEqual((chk_corp["status"], chk_corp["unrecoverable_kind"]), ("UNRECOVERABLE", "internal_project_blocked"))
+
+        # 4) 「临时请求保护」429 子类识别与 >=180s 冷静退避
+        msg_tp = "HTTP 429 临时请求保护：本次请求暂时受限。避免连续取消或重复发送。冷却结束后可重试。"
+        self.assertEqual(guard._classify_cli_failure(msg_tp), "rate_limit_429_temp_protection")
+        st_tp = guard.trip_429(str(self.home), "test temp protection", 4, subtype="rate_limit_429_temp_protection")
+        self.assertEqual(st_tp["state"], "COOLDOWN_429")
+        self.assertEqual(st_tp["last_429_subtype"], "rate_limit_429_temp_protection")
+        self.assertGreaterEqual(st_tp["cooldown_until"] - time.time(), 175.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

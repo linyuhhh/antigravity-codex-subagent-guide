@@ -1772,9 +1772,46 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                 )
             )
             rollout_session_blocked = bool(fail_prog and fail_prog.get("session_policy_blocked"))
+            rollout_internal_blocked = bool(fail_prog and fail_prog.get("internal_project_blocked"))
+            rollout_capped = bool(fail_prog and fail_prog.get("capped_100"))
             rollout_tail_err = str((fail_prog or {}).get("tail_error") or "")
 
-            if guard.RE_403_SESSION_BLOCKED.search(err_text) or rollout_session_blocked:
+            if guard.RE_CAPPED_100.search(err_text) or rollout_capped:
+                # 站方单会话上限（80 助手轮 / 95 次调用 / assistant_turns_limit）：
+                # 非账号限额，绝不触发 429/403 熔断也不重试；若已达 15 轮则正常封存为 done。
+                if thread_id:
+                    guard.mark_unrecoverable(
+                        args.codex_home,
+                        thread_id,
+                        "已达中转站单会话上限(80助手轮/95次调用)，永久封存跳过",
+                        kind="capped_100",
+                    )
+                cur_rounds = max(last_assistant_rounds, int((fail_prog or {}).get("assistant_rounds") or 0))
+                if cur_rounds > 0:
+                    rec["last_assistant_rounds"] = cur_rounds
+                if cur_rounds >= guard.ASSISTANT_FLOOR:
+                    guard.record_success(args.codex_home, args.max_concurrency)
+                    rec["status"] = "done"
+                    rec["early_stop_reason"] = "session_cap_80_95"
+                    err_kind = ""
+                    rc = 0
+                else:
+                    rec["attempts"] = 999
+                    err_kind = "capped_100"
+                    rec["status"] = "failed"
+            elif guard.RE_INTERNAL_PROJECT_BLOCKED.search(err_text) or rollout_internal_blocked:
+                # 站方「检测到企业内部项目」：单会话停用，绝不重试，也不触发全局 HALT_403 停机！
+                rec["attempts"] = 999
+                err_kind = "internal_project_blocked"
+                if thread_id:
+                    guard.mark_unrecoverable(
+                        args.codex_home,
+                        thread_id,
+                        "中转站检测到企业内部项目/内网特征，已停止该会话并永久跳过",
+                        kind="internal_project_blocked",
+                    )
+                rec["status"] = "failed"
+            elif guard.RE_403_SESSION_BLOCKED.search(err_text) or rollout_session_blocked:
                 # 单会话被中转站安全策略屏蔽（官方明确“不影响其他会话”）：绝不触发全局 HALT_403 停机！
                 # 仅封顶当前任务重试次数并将对应线程拉黑跳过。
                 rec["attempts"] = 999
@@ -1786,6 +1823,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                         "中转站 403 单会话安全策略屏蔽（不影响其他会话），永久跳过",
                         kind="session_policy_blocked",
                     )
+                rec["status"] = "failed"
             elif guard.RE_RELAY_SECRET_ERROR.search(err_text) or rollout_secret_tainted:
                 # 站方密钥/认证头前置拦截（含“请求已拦截，未转发”及 rollout 凭据污染）：
                 # 绝不触发全局 HALT_403，也绝不退回 attempts 原地二次重试！
@@ -1798,13 +1836,15 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                         "中转站密钥/凭据拦截或 rollout 检出凭据污染，永久停止重试",
                         kind="relay_secret",
                     )
-            elif guard.RE_403_401.search(err_text) and rollout_tail_err not in ("relay_secret", "session_blocked", "stream", "timeout", "cancelled"):
+                rec["status"] = "failed"
+            elif guard.RE_403_401.search(err_text) and rollout_tail_err not in ("relay_secret", "session_blocked", "internal_project", "capped_100", "stream", "timeout", "cancelled"):
                 if guard.RE_403_AUTO_REVIEW.search(err_text):
                     guard.trip_403(args.codex_home, f"new_task={rec.get('id', '')} 触发 403 自动审批被拒(codex-auto-review)")
                 else:
                     guard.trip_403(args.codex_home, f"new_task={rec.get('id', '')} 触发 403/401")
                 rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
-            elif guard.RE_429.search(err_text) and rollout_tail_err not in ("relay_secret", "session_blocked"):
+                rec["status"] = "failed"
+            elif guard.RE_429.search(err_text) and rollout_tail_err not in ("relay_secret", "session_blocked", "internal_project", "capped_100"):
                 sub_429 = guard.classify_429_subtype(err_text)
                 guard.trip_429(
                     args.codex_home,
@@ -1813,7 +1853,9 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                     subtype=sub_429,
                 )
                 rec["attempts"] = max(0, int(rec.get("attempts") or 1) - 1)
-            rec["status"] = "failed"
+                rec["status"] = "failed"
+            else:
+                rec["status"] = "failed"
         rec.update(
             exit_code=rc,
             error_kind=err_kind,

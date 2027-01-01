@@ -72,7 +72,8 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" doctor --wor
   - **禁会话中途切换模型**：`resume` 启动前自动校验原会话 `session_model` 与当前 `config.toml` 的 `model`，不一致直接 `SKIP [MODEL_MISMATCH]`（退出码 10），严防切换模型导致会话未通过；
   - **禁 GPL / AGPL / LGPL & 未排除 `.env` 派发**：`codex_task_runner.py validate / tick / watch` 在派发前自动拦截声明 GPL/AGPL/LGPL 许可或含未排除 `.env` 的目录，避免「开源许可限制，不予采用」白耗额度或触发密钥泄露；
   - **400 密钥前置拦截禁反复重试 & 推理断裂自动封存**：`400` 前置拦截不消耗通过率也不新增记录，严禁误点撤回或原地死循环重试；触发「推理缺失/上下文接续失败」自动记入 `UNRECOVERABLE(reasoning_or_context_broken)` 提示新开会话；触发 `403 · codex-auto-review` 自动给出精准 `approvals_reviewer = "user"` 修复指引。
-- 当某条会话 `api_rounds >= 78`（`--handoff-rounds`）或最新 `input_tokens >= 180000`（`--handoff-tokens`）时，`check` / `plan` 会标记 `handoff_recommended: true`，`plan` / `resume` / `record-review --unfinished` 会以 `handoff_recommended` 拦截继续硬续，避免直接撞死在 100 次上限或 250K 压缩墙上。
+- 当某条会话 `assistant_rounds / api_rounds >= 68`（`--handoff-rounds`，适配单会话 **80 助手轮 / 95 次调用** 新上限）或最新 `input_tokens >= 180000`（`--handoff-tokens`）时，`check` / `plan` 会标记 `handoff_recommended: true`，`plan` / `resume` / `record-review --unfinished` 会以 `handoff_recommended` 拦截继续硬续，避免撞上 `assistant_turns_limit` 或 250K 压缩墙；命中 `assistant_turns_limit` 属于正常单会话封顶（不扣通过率、不触发 429/403），新开会话即可继续。
+- **新规专项识别（缓存 v20）**：精准区分 429 子类 **`临时请求保护`**（`rate_limit_429_temp_protection`，自动冷却 ≥3 分钟避免高频连发）、单会话上限 **`assistant_turns_limit`**（封存不误触发限流），以及 **`检测到企业内部项目`**（`internal_project_blocked`，单会话停用跳过、不误触发全局 `HALT_403`）。
 - **零盲区中断审计**：`plan --audit-summary` / `plan --json` 新增 `secret_tainted_breakdown`（区分站方真实拒收 `relay_rejected` 与本地正则预警 `local_regex_only`）、`unrecoverable_breakdown`（区分软熔断 `retry_cap` 与硬阻断 `capped_100` / `context_wall` / `missing_tool_history` / `relay_secret`）以及 `masked_interrupted_report`，确保任何被遮蔽的 24 小时内中断会话都不会静默消失；同时精准解析 `turn_aborted.payload.reason = "interrupted"`。
 - **黑名单分类查看与软熔断清理**：
   ```bash
@@ -148,7 +149,7 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" --min-assist
 1. **绝不走官方账号、绝不发无工具纯问答**
    - `config.toml` 必须为 `model_provider = "custom"` + `requires_openai_auth = false` + `wire_api = "responses"`。
    - 必须通过完整的本地 `codex exec` / `codex exec resume` 编程代理执行，严禁无工具裸问答。
-2. **合格线：`用户有效提问 ≥ 2 轮` 且 `真实助手回复 15–100 轮`**
+2. **合格线：`用户有效提问 ≥ 2 轮` 且 `真实助手回复 15–80 轮`（单会话上限 80 助手轮 / 95 次调用）**
    - 严禁新开 1–3 轮的小探活会话；**已达标即封存，新需求开新会话**；冷静期内**严禁点撤回**。
 3. **长超时防掐断**
    - 单次 `codex exec` / `resume` 总超时至少 **`1800s`**，静默超时至少 **`900s`**；绝不强杀思考中的进程。

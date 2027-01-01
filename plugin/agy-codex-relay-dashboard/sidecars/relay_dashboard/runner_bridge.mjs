@@ -241,16 +241,37 @@ function readLocalControl(codexHome) {
 }
 
 function readLocalBreaker(codexHome, maxConc) {
+  const baseMax = Math.max(1, Number(maxConc) || 1);
   const d = readJsonSafe(join(codexHome, 'relay_guard', 'circuit_breaker.json'));
   if (!d || typeof d !== 'object') {
-    return { state: 'OPEN', consecutive_429: 0, cooldown_until: 0, recommended_max_concurrency: maxConc, last_reason: '' };
+    return {
+      state: 'OPEN',
+      consecutive_429: 0,
+      cooldown_until: 0,
+      throttled_by_429: false,
+      recommended_max_concurrency: baseMax,
+      last_reason: '',
+    };
   }
   const nowSec = Date.now() / 1000;
   let state = String(d.state || 'OPEN');
   if (state === 'COOLDOWN_429' && Number(d.cooldown_until || 0) > 0 && nowSec >= Number(d.cooldown_until)) {
     state = 'OPEN';
   }
-  return { ...d, state };
+  const lastReason = String(d.last_reason || '');
+  const throttled = 'throttled_by_429' in d
+    ? Boolean(d.throttled_by_429)
+    : Boolean(state === 'COOLDOWN_429' || Number(d.consecutive_429 || 0) > 0 || (lastReason.includes('429') && lastReason !== 'manual_reset'));
+
+  let recommended = Number(d.recommended_max_concurrency || 0);
+  if (state === 'HALT_403') {
+    recommended = 0;
+  } else if (!throttled) {
+    recommended = baseMax;
+  } else if (recommended <= 0) {
+    recommended = Math.max(1, Math.floor(baseMax / 2));
+  }
+  return { ...d, state, throttled_by_429: throttled, recommended_max_concurrency: recommended };
 }
 
 function readQuickManifestSummary(tasksPath, rawWorkers) {

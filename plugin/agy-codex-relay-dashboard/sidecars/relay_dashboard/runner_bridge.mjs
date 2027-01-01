@@ -257,10 +257,18 @@ export function createRunnerBridge(env = process.env) {
         if (!prev || r.mtimeMs > prev.mtimeMs) rolloutByCwd.set(ck, r);
       }
 
+      const newWorkerByTid = new Map();
+      for (const w of rawWorkers) {
+        if (w.kind === 'new' && w.thread_id) {
+          newWorkerByTid.set(String(w.thread_id).toLowerCase(), w);
+        }
+      }
+
       const enrichWorker = (w) => {
         const tid = String(w.thread_id || '').toLowerCase();
-        const cwd = String(w.cwd || '');
-        const r = (tid && rolloutMap.get(tid)) || (cwd && rolloutByCwd.get(cwd.toLowerCase())) || null;
+        const orig = w.kind === 'resume' && tid ? newWorkerByTid.get(tid) : null;
+        const r = (tid && rolloutMap.get(tid)) || (w.cwd && rolloutByCwd.get(String(w.cwd).toLowerCase())) || null;
+        const cwd = String(w.cwd || orig?.cwd || r?.cwd || '');
         const isActive = w.status === 'running' || w.status === 'starting';
         const userTurns = r ? r.userTurns : Number(w.completed_turns || 0);
         const assistantRounds = r ? r.assistantRounds : Number(w.last_assistant_rounds || 0);
@@ -271,13 +279,18 @@ export function createRunnerBridge(env = process.env) {
         const durationSec = startedAt > 0
           ? Math.max(0, Math.round((isActive ? Date.now() / 1000 : (finishedAt || Date.now() / 1000)) - startedAt))
           : 0;
+        const rawId = String(w.id || '');
+        const displayId = w.kind === 'resume'
+          ? `🔁 回补 · ${orig?.id || (cwd ? basename(cwd) : rawId)}`
+          : rawId;
         return {
-          id: String(w.id || ''),
+          id: displayId,
+          rawId,
           kind: String(w.kind || 'new'),
           status: String(w.status || 'unknown'),
           cwd,
           threadId: tid || (r?.threadId || ''),
-          codexPid: Number(w.codex_pid || 0),
+          codexPid: Number(w.codex_pid || w.worker_pid || 0),
           workerPid: Number(w.worker_pid || 0),
           model: String(w.model || r?.model || ''),
           reasoningEffort: String(w.reasoning_effort || ''),

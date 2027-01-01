@@ -1584,6 +1584,96 @@ class TestCodexTaskRunner(unittest.TestCase):
         self.assertEqual(done_ids, ["b-task-0"])
         self.assertEqual(st["manifest"]["pending_count"], 2)
 
+    def test_turn1_over_30_rounds_stops_without_dispatching_turn2(self) -> None:
+        """第 1 个用户回合完成后助手轮数 >30（如 31 轮）时，直接优雅收尾，绝不再派发第 2 轮以防超出 80 轮上限。"""
+        self.assertEqual(runner.DEFAULT_TURN1_STOP_ROUNDS, 30)
+        proj = self.root / "proj_turn1_stop"
+        proj.mkdir(parents=True, exist_ok=True)
+        tid_t1 = "cccccccc-dddd-4eee-8fff-111111111111"
+        py_impl = self.root / "mock_codex_turn1_31.py"
+        py_impl.write_text(
+            f"""import json, os, pathlib, sys
+args = sys.argv[1:]
+if "--help" in args or "-h" in args:
+    print("usage: codex exec --no-subagents")
+    sys.exit(0)
+cap = pathlib.Path({str(self.capture_dir)!r})
+cap.mkdir(parents=True, exist_ok=True)
+(cap / f"t1_{{len(list(cap.glob('t1_*.json')))}}.json").write_text(json.dumps(args, ensure_ascii=False), encoding="utf-8")
+home = pathlib.Path(os.environ["CODEX_HOME"])
+sdir = home / "sessions" / "2027" / "01" / "01"
+sdir.mkdir(parents=True, exist_ok=True)
+tid = {tid_t1!r}
+rollout = sdir / f"rollout-2027-01-01T19-45-00-{{tid}}.jsonl"
+recs = [
+    {{"type": "session_meta", "payload": {{"id": tid, "cwd": {str(proj)!r}}}}},
+    {{"type": "turn_context", "payload": {{"cwd": {str(proj)!r}, "model": "gpt-6.3-astra"}}}},
+    {{"type": "event_msg", "payload": {{"type": "task_started"}}}},
+]
+for i in range(31):
+    recs.extend([
+        {{"type": "token_usage_record", "payload": {{"total_tokens": 10000 + i}}}},
+        {{"type": "response_item", "payload": {{"type": "custom_tool_call", "call_id": f"c1_{{i}}"}}}},
+        {{"type": "response_item", "payload": {{"type": "custom_tool_call_output", "call_id": f"c1_{{i}}"}}}},
+    ])
+recs.extend([
+    {{"type": "response_item", "payload": {{"type": "message", "role": "assistant", "content": "turn 1 done with 31 rounds"}}}},
+    {{"type": "event_msg", "payload": {{"type": "task_complete"}}}},
+])
+with rollout.open("a", encoding="utf-8") as f:
+    for r in recs:
+        f.write(json.dumps(r) + "\\n")
+print(json.dumps({{"type": "thread.started", "thread_id": tid}}))
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            mock_bin = self.root / "mock_codex_turn1_31.cmd"
+            mock_bin.write_text(f'@echo off\r\n"{sys.executable}" "{py_impl}" %*\r\n', encoding="utf-8")
+        else:
+            mock_bin = self.root / "mock_codex_turn1_31.sh"
+            mock_bin.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_impl}" "$@"\n', encoding="utf-8")
+            mock_bin.chmod(0o755)
+
+        manifest = self.root / "tasks_turn1_31.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "t1-stop-31",
+                            "cwd": str(proj),
+                            "model": "gpt-6.3-astra",
+                            "reasoning_effort": "ultra",
+                            "turns": [
+                                "排查目标模块边界问题并实施最小修复与核心单测验证。",
+                                "第二回合不应被派发：若第一回合已超过 30 轮则应直接收尾。",
+                                "第三回合同样不应被派发。",
+                            ],
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        rt = run_runner(
+            self.home, "--max-concurrency", "10", "tick",
+            "--tasks", str(manifest),
+            "--stagger-sec", "0", "--jitter", "0",
+            "--codex-bin", str(mock_bin), "--json",
+        )
+        self.assertEqual(rt.returncode, 0, rt.stdout + rt.stderr)
+        workers = self._wait_workers_done(1, timeout=20.0)
+        w = workers[0]
+        self.assertEqual(w["status"], "done")
+        self.assertEqual(w["completed_turns"], 1)
+        self.assertEqual(w.get("early_stop_reason"), "turn1_rounds_cap_reached")
+        self.assertEqual(w.get("last_assistant_rounds"), 31)
+        caps = sorted(self.capture_dir.glob("t1_*.json"))
+        self.assertEqual(len(caps), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -39,6 +39,7 @@ import codex_relay_guard as guard  # noqa: E402
 DEFAULT_MIN_USER_TURNS = 1
 DEFAULT_MIN_ASSISTANT_ROUNDS = 15
 DEFAULT_MAX_TARGET_ROUNDS = 20
+DEFAULT_TURN1_STOP_ROUNDS = 30
 DEFAULT_MIN_SESSION_TURNS = 2
 DEFAULT_SHORT_RESCUE_WINDOW_MIN = 1440.0
 DEFAULT_RESUME_COOLDOWN_SEC = 180.0
@@ -1457,6 +1458,7 @@ def cmd_tick(
                     "--timeout", str(args.timeout),
                     "--delay", str(delay),
                     "--max-target-rounds", str(getattr(args, "max_target_rounds", DEFAULT_MAX_TARGET_ROUNDS)),
+                    "--turn1-stop-rounds", str(getattr(args, "turn1_stop_rounds", DEFAULT_TURN1_STOP_ROUNDS)),
                     "--min-session-turns", str(getattr(args, "min_session_turns", DEFAULT_MIN_SESSION_TURNS)),
                 ])
                 if eff_effort:
@@ -1620,6 +1622,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             effort = str(getattr(args, "reasoning_effort", "") or payload_effort or "").strip().lower()
             model_name = str(getattr(args, "model", "") or payload_model or "").strip()
             max_target_rounds = max(0, int(getattr(args, "max_target_rounds", DEFAULT_MAX_TARGET_ROUNDS)))
+            turn1_stop_rounds = max(0, int(getattr(args, "turn1_stop_rounds", DEFAULT_TURN1_STOP_ROUNDS)))
             min_session_turns = max(1, int(getattr(args, "min_session_turns", DEFAULT_MIN_SESSION_TURNS)))
             is_multi_turn = len(turns_list) > 1
 
@@ -1656,13 +1659,22 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                             or prog.get("capped_100")
                             or prog.get("context_wall_hit")
                         )
+                        turn1_cap = (
+                            turn1_stop_rounds > 0
+                            and completed_turns == 1
+                            and last_assistant_rounds > turn1_stop_rounds
+                        )
                         soft_cap = (
                             max_target_rounds > 0
                             and last_assistant_rounds >= max_target_rounds
                             and completed_turns >= min_session_turns
                         )
-                        if hard_cap or soft_cap:
-                            early_stop_reason = "handoff_or_context_cap" if hard_cap else "target_rounds_reached"
+                        if hard_cap or turn1_cap or soft_cap:
+                            early_stop_reason = (
+                                "handoff_or_context_cap"
+                                if hard_cap
+                                else ("turn1_rounds_cap_reached" if turn1_cap else "target_rounds_reached")
+                            )
                             rc = 0
                             break
 
@@ -2227,6 +2239,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--model", default="", help="可选：为新任务全程锁定同一模型（如 gpt-6.3-astra，单会话全回合一致、绝不中途切模型）")
         parser.add_argument("--reasoning-effort", default="", choices=("", "low", "medium", "high", "xhigh", "max", "ultra"), help="可选：覆盖新任务的默认推理档位（默认建议保持 ultra 或沿用 config.toml）")
         parser.add_argument("--max-target-rounds", type=int, default=DEFAULT_MAX_TARGET_ROUNDS, help="多回合任务在续跑下一轮前的助手轮数软上限（默认 20，满足最少用户回合后 ≥20 轮即自然刹车跳过第 3 轮，避免逼近 80 轮封顶并提升周转）")
+        parser.add_argument("--turn1-stop-rounds", type=int, default=DEFAULT_TURN1_STOP_ROUNDS, help="第 1 个用户回合完成后，若助手轮数严格超过该阈值（默认 30，即 ≥31 轮）则直接自然收尾、不再派发第 2 轮，防止续跑超出 80 轮封顶（0=关闭）")
         parser.add_argument("--min-session-turns", type=int, default=DEFAULT_MIN_SESSION_TURNS, help="多回合任务触发软上限早停前至少完成的用户回合数（默认 2，确保满足用户 ≥ 2 轮规则）")
         parser.add_argument("--timeout", type=int, default=1800, help="单任务总超时秒数（默认 1800s）")
         parser.add_argument("--stagger-sec", type=float, default=2.5, help="同批多路启动间隔基数秒（默认 2.5s）")
@@ -2262,6 +2275,7 @@ def build_parser() -> argparse.ArgumentParser:
     pnw.add_argument("--model", default="")
     pnw.add_argument("--reasoning-effort", default="")
     pnw.add_argument("--max-target-rounds", type=int, default=DEFAULT_MAX_TARGET_ROUNDS)
+    pnw.add_argument("--turn1-stop-rounds", type=int, default=DEFAULT_TURN1_STOP_ROUNDS)
     pnw.add_argument("--min-session-turns", type=int, default=DEFAULT_MIN_SESSION_TURNS)
     pnw.add_argument("--timeout", type=int, default=1800)
     pnw.add_argument("--delay", type=float, default=0.0)

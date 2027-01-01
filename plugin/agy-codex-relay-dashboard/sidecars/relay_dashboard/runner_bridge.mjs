@@ -216,11 +216,18 @@ function readJsonSafe(filePath) {
 function readLocalAccountQuick(codexHome) {
   const reg = readJsonSafe(join(codexHome, 'relay_guard', 'account_registry.json'));
   if (!reg || typeof reg !== 'object') return null;
-  const accounts = reg.accounts && typeof reg.accounts === 'object' ? Object.values(reg.accounts) : [];
+  const map = reg.accounts && typeof reg.accounts === 'object' ? reg.accounts : {};
+  const activeId = String(reg.active_account_id || reg.primary_account_id || '').trim();
+  if (activeId && map[activeId]) {
+    return { account_id: activeId, label: String(map[activeId]?.label || '') };
+  }
+  const entries = Object.entries(map);
   const norm = String(codexHome || '').toLowerCase();
-  const match = accounts.find(a => String(a?.home || '').toLowerCase() === norm) || accounts[0];
-  if (match && match.account_id) {
-    return { account_id: String(match.account_id), label: String(match.label || '') };
+  const hit = entries.find(([, a]) => String(a?.codex_home || a?.home || '').toLowerCase() === norm) || entries[0];
+  if (hit) {
+    const [key, val] = hit;
+    const id = String(val?.account_id || key || '').trim();
+    if (id) return { account_id: id, label: String(val?.label || '') };
   }
   return null;
 }

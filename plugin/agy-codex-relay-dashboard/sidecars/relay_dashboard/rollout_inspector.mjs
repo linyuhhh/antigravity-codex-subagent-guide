@@ -10,6 +10,7 @@ const ROLLOUT_RE = /^rollout-.*\.jsonl$/i;
 const SECRET_MASK_RE = /\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{16,})\b/gi;
 
 const parseCache = new Map(); // filePath -> { size, mtimeMs, data }
+const dirIndexCache = new Map(); // sessDir -> { at, files }
 
 export function maskSecrets(text) {
   return String(text || '').replace(SECRET_MASK_RE, '[REDACTED]');
@@ -348,23 +349,32 @@ function walkRollouts(dir, out = []) {
 export function scanCodexHomeRollouts(codexHome, { activeThreadIds = new Set(), activeCwds = new Set(), limit = 80 } = {}) {
   if (!codexHome) return new Map();
   const sessDir = join(codexHome, 'sessions');
-  const files = walkRollouts(sessDir);
-  files.sort((a, b) => {
-    try {
-      return statSync(b).mtimeMs - statSync(a).mtimeMs;
-    } catch {
-      return 0;
-    }
-  });
+  const now = Date.now();
+  let files;
+  const cachedDir = dirIndexCache.get(sessDir);
+  if (cachedDir && now - cachedDir.at < 2500) {
+    files = cachedDir.files;
+  } else {
+    files = walkRollouts(sessDir);
+    files.sort((a, b) => {
+      try {
+        return statSync(b).mtimeMs - statSync(a).mtimeMs;
+      } catch {
+        return 0;
+      }
+    });
+    dirIndexCache.set(sessDir, { at: now, files });
+  }
 
   const byThread = new Map();
   const subset = files.slice(0, limit);
-  for (const f of subset) {
+  for (let idx = 0; idx < subset.length; idx++) {
+    const f = subset[idx];
     const m = UUID_RE.exec(basename(f));
     const guessTid = m ? m[1].toLowerCase() : '';
     const forceFresh = Boolean(
       (guessTid && activeThreadIds.has(guessTid)) ||
-      (activeCwds.size > 0 && subset.indexOf(f) < 6)
+      (activeCwds.size > 0 && idx < 4)
     );
     const parsed = parseRolloutSummary(f, { forceFresh });
     if (!parsed || !parsed.threadId || parsed.isSubagent) continue;

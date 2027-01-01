@@ -680,7 +680,7 @@ function renderState(data) {
   }
   const pp = document.getElementById('pausePill');
   pp.style.display = data.paused ? 'inline-flex' : 'none';
-  document.getElementById('updatedAt').textContent = '更新 ' + (data.fetchedStr || '');
+  document.getElementById('updatedAt').textContent = '更新 ' + (data.fetchedStr || '') + (typeof data.latencyMs === 'number' ? ' · ' + data.latencyMs + 'ms' : '');
 
   document.getElementById('kpiActive').textContent = data.counts.active + ' / ' + data.effectiveMaxConcurrency;
   document.getElementById('kpiDone').textContent = data.counts.done;
@@ -772,13 +772,28 @@ function renderState(data) {
     : '<span style="color:var(--muted);font-size:11px;">暂无待派任务</span>';
 }
 
+let pollInFlight = false;
+
+async function pollState({ force = false } = {}) {
+  if (pollInFlight && !force) return;
+  if (!profilesState.activeProfileId) return;
+  pollInFlight = true;
+  try {
+    const sRes = await api('/api/state?profileId=' + encodeURIComponent(profilesState.activeProfileId) + (force ? '&force=1' : ''));
+    renderState(sRes);
+  } catch (err) {
+    if (force) showToast(err.message, 'err');
+  } finally {
+    pollInFlight = false;
+  }
+}
+
 async function refreshAll({ force = false } = {}) {
   try {
     const pRes = await api('/api/profiles');
     profilesState = pRes;
     renderProfilesDropdown();
-    const sRes = await api('/api/state?profileId=' + encodeURIComponent(profilesState.activeProfileId) + (force ? '&force=1' : ''));
-    renderState(sRes);
+    await pollState({ force });
   } catch (err) {
     showToast(err.message, 'err');
   }
@@ -1022,8 +1037,8 @@ document.getElementById('modeBadge').textContent = (BOOT.mode === 'sidecar' ? '�
 
 refreshAll({ force: true });
 setInterval(() => {
-  if (!document.hidden) refreshAll();
-}, 3500);
+  if (!document.hidden) pollState();
+}, 1500);
 </script>
 </body>
 </html>`;

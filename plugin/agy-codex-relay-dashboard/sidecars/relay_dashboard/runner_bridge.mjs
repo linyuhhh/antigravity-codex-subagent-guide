@@ -10,7 +10,10 @@ import { fileURLToPath } from 'node:url';
 import { maskSecrets, scanCodexHomeRollouts } from './rollout_inspector.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const stateCache = new Map(); // profileId -> { at, promise, data }
+const slowStatusCache = new Map(); // profileId -> { at, promise, data, error }
+const workerFileCache = new Map(); // filePath -> { size, mtimeMs, data }
+const gitDiffCache = new Map(); // cwd -> { at, pending, list }
+const manifestFileCache = new Map(); // tasksPath -> { size, mtimeMs, tasks }
 
 export function locateRepoScripts(env = process.env) {
   const candidates = [
@@ -172,6 +175,105 @@ function readGitDiffNumstat(cwd) {
   }
 }
 
+function readGitDiffNumstatCached(cwd) {
+  if (!cwd || !existsSync(join(cwd, '.git'))) return [];
+  const key = cwd.toLowerCase();
+  const now = Date.now();
+  const cached = gitDiffCache.get(key);
+  if (cached && (now - cached.at < 6000 || cached.pending)) {
+    return cached.list;
+  }
+  const entry = { at: cached?.at || 0, pending: true, list: cached?.list || [] };
+  gitDiffCache.set(key, entry);
+  execFile('git', ['-C', cwd, 'diff', '--numstat'], { encoding: 'utf8', timeout: 2500, windowsHide: true }, (err, stdout) => {
+    const list = [];
+    if (!err && stdout) {
+      for (const line of String(stdout).split(/\r?\n/)) {
+        const parts = line.split('\t');
+        if (parts.length === 3) {
+          list.push({
+            path: parts[2],
+            added: /^\d+$/.test(parts[0]) ? Number(parts[0]) : 0,
+            removed: /^\d+$/.test(parts[1]) ? Number(parts[1]) : 0,
+          });
+        }
+      }
+    }
+    gitDiffCache.set(key, { at: Date.now(), pending: false, list: err ? entry.list : list });
+  });
+  return entry.list;
+}
+
+function readJsonSafe(filePath) {
+  if (!filePath || !existsSync(filePath)) return null;
+  try {
+    return JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function readLocalControl(codexHome) {
+  const d = readJsonSafe(join(codexHome, 'relay_guard', 'runner_control.json'));
+  return {
+    paused: Boolean(d?.paused),
+    pauseReason: String(d?.reason || ''),
+  };
+}
+
+function readLocalBreaker(codexHome, maxConc) {
+  const d = readJsonSafe(join(codexHome, 'relay_guard', 'circuit_breaker.json'));
+  if (!d || typeof d !== 'object') {
+    return { state: 'OPEN', consecutive_429: 0, cooldown_until: 0, recommended_max_concurrency: maxConc, last_reason: '' };
+  }
+  const nowSec = Date.now() / 1000;
+  let state = String(d.state || 'OPEN');
+  if (state === 'COOLDOWN_429' && Number(d.cooldown_until || 0) > 0 && nowSec >= Number(d.cooldown_until)) {
+    state = 'OPEN';
+  }
+  return { ...d, state };
+}
+
+function readQuickManifestSummary(tasksPath, rawWorkers) {
+  if (!tasksPath || !existsSync(tasksPath)) {
+    return { valid_tasks: 0, pending_count: 0, pending_preview: [], issue_count: 0 };
+  }
+  let tasks = [];
+  try {
+    const st = statSync(tasksPath);
+    const prev = manifestFileCache.get(tasksPath);
+    if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
+      tasks = prev.tasks;
+    } else {
+      const parsed = JSON.parse(readFileSync(tasksPath, 'utf8'));
+      tasks = Array.isArray(parsed?.tasks) ? parsed.tasks : [];
+      manifestFileCache.set(tasksPath, { size: st.size, mtimeMs: st.mtimeMs, tasks });
+    }
+  } catch {
+    return { valid_tasks: 0, pending_count: 0, pending_preview: [], issue_count: 0 };
+  }
+  const claimed = new Set();
+  for (const w of rawWorkers) {
+    if (w.kind !== 'new' || !w.id) continue;
+    if (
+      w.status === 'starting' ||
+      w.status === 'running' ||
+      w.status === 'done' ||
+      Number(w.attempts || 0) >= 2 ||
+      String(w.thread_id || '').trim()
+    ) {
+      claimed.add(String(w.id));
+    }
+  }
+  const pending = tasks.filter(t => t && t.id && !claimed.has(String(t.id)));
+  return {
+    valid_tasks: tasks.length,
+    pending_count: pending.length,
+    pending_preview: pending.slice(0, 10).map(t => String(t.id)),
+    issue_count: 0,
+  };
+}
+
 function readAllRunnerWorkers(codexHome) {
   const wdir = join(codexHome, 'relay_guard', 'runner_workers');
   if (!existsSync(wdir)) return [];
@@ -183,8 +285,16 @@ function readAllRunnerWorkers(codexHome) {
     return [];
   }
   for (const name of names) {
+    const full = join(wdir, name);
     try {
-      const raw = JSON.parse(readFileSync(join(wdir, name), 'utf8'));
+      const st = statSync(full);
+      const cached = workerFileCache.get(full);
+      if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+        items.push(cached.data);
+        continue;
+      }
+      const raw = JSON.parse(readFileSync(full, 'utf8'));
+      workerFileCache.set(full, { size: st.size, mtimeMs: st.mtimeMs, data: raw });
       items.push(raw);
     } catch {}
   }
@@ -198,161 +308,182 @@ export function createRunnerBridge(env = process.env) {
   const codexBin = locateCodexBin(env);
 
   function invalidateCache(profileId) {
-    if (profileId) stateCache.delete(profileId);
-    else stateCache.clear();
+    if (profileId) slowStatusCache.delete(profileId);
+    else slowStatusCache.clear();
+  }
+
+  function refreshSlowStatusBg(profile, { homeExists, tasksExists }) {
+    if (!homeExists) return Promise.resolve(null);
+    const prev = slowStatusCache.get(profile.id);
+    if (prev?.promise) return prev.promise;
+    const childEnv = buildChildEnv(profile, env);
+    const statusArgs = [
+      scripts.runnerPath,
+      '--codex-home', profile.codexHome,
+      '--max-concurrency', String(profile.maxConcurrency),
+      'status',
+      '--hours', String(profile.hours),
+      '--json',
+    ];
+    if (tasksExists) {
+      statusArgs.splice(statusArgs.length - 1, 0, '--tasks', profile.tasksPath);
+    }
+    const promise = runPythonJson(pythonBin, statusArgs, { env: childEnv, timeoutMs: 15000 }).then((res) => {
+      const entry = {
+        at: Date.now(),
+        promise: null,
+        data: res.data || prev?.data || null,
+        error: res.rc !== 0 && !res.data ? (res.stderr || `status exit ${res.rc}`) : '',
+      };
+      slowStatusCache.set(profile.id, entry);
+      return entry;
+    }).catch((err) => {
+      const entry = { at: Date.now(), promise: null, data: prev?.data || null, error: err?.message || 'status_error' };
+      slowStatusCache.set(profile.id, entry);
+      return entry;
+    });
+    slowStatusCache.set(profile.id, { at: prev?.at || 0, promise, data: prev?.data || null, error: prev?.error || '' });
+    return promise;
   }
 
   async function collectState(profile, { force = false } = {}) {
     if (!profile) throw new Error('未选择调度目录');
-    const cached = stateCache.get(profile.id);
-    const now = Date.now();
-    if (!force && cached?.data && now - cached.at < 2500) {
-      return cached.data;
+    const t0 = Date.now();
+    const homeExists = Boolean(profile.codexHome && existsSync(profile.codexHome));
+    const tasksExists = Boolean(profile.tasksPath && existsSync(profile.tasksPath));
+
+    let slowEntry = slowStatusCache.get(profile.id);
+    const slowStale = !slowEntry || (Date.now() - slowEntry.at > 15000);
+    if (homeExists && (force || slowStale)) {
+      const p = refreshSlowStatusBg(profile, { homeExists, tasksExists });
+      // Wait synchronously only on explicit force when there is no cached slow status yet
+      if (force && !slowEntry?.data) {
+        slowEntry = await p;
+      }
     }
-    if (!force && cached?.promise) {
-      return cached.promise;
+
+    const watchLock = readWatchLockInfo(profile.codexHome);
+    const localCtrl = homeExists ? readLocalControl(profile.codexHome) : { paused: false, pauseReason: '' };
+    const localBreaker = homeExists
+      ? readLocalBreaker(profile.codexHome, profile.maxConcurrency)
+      : { state: 'OPEN', consecutive_429: 0, recommended_max_concurrency: profile.maxConcurrency };
+
+    const rawWorkers = homeExists ? readAllRunnerWorkers(profile.codexHome) : [];
+    const activeThreadIds = new Set();
+    const activeCwds = new Set();
+    for (const w of rawWorkers) {
+      if (w.status === 'running' || w.status === 'starting') {
+        if (w.thread_id) activeThreadIds.add(String(w.thread_id).toLowerCase());
+        if (w.cwd) activeCwds.add(String(w.cwd).toLowerCase());
+      }
+    }
+    const rolloutMap = homeExists
+      ? scanCodexHomeRollouts(profile.codexHome, { activeThreadIds, activeCwds, limit: 80 })
+      : new Map();
+    const rolloutByCwd = new Map();
+    for (const r of rolloutMap.values()) {
+      if (!r.cwd) continue;
+      const ck = r.cwd.toLowerCase();
+      const prev = rolloutByCwd.get(ck);
+      if (!prev || r.mtimeMs > prev.mtimeMs) rolloutByCwd.set(ck, r);
     }
 
-    const promise = (async () => {
-      const childEnv = buildChildEnv(profile, env);
-      const homeExists = Boolean(profile.codexHome && existsSync(profile.codexHome));
-      const tasksExists = Boolean(profile.tasksPath && existsSync(profile.tasksPath));
-
-      const statusArgs = [
-        scripts.runnerPath,
-        '--codex-home', profile.codexHome,
-        '--max-concurrency', String(profile.maxConcurrency),
-        'status',
-        '--hours', String(profile.hours),
-        '--json',
-      ];
-      if (tasksExists) {
-        statusArgs.splice(statusArgs.length - 1, 0, '--tasks', profile.tasksPath);
+    const newWorkerByTid = new Map();
+    for (const w of rawWorkers) {
+      if (w.kind === 'new' && w.thread_id) {
+        newWorkerByTid.set(String(w.thread_id).toLowerCase(), w);
       }
+    }
 
-      const [statusRes, watchLock] = await Promise.all([
-        homeExists
-          ? runPythonJson(pythonBin, statusArgs, { env: childEnv, timeoutMs: 15000 })
-          : Promise.resolve({ rc: 0, data: null, stderr: '' }),
-        Promise.resolve(readWatchLockInfo(profile.codexHome)),
-      ]);
-
-      const rawWorkers = homeExists ? readAllRunnerWorkers(profile.codexHome) : [];
-      const activeThreadIds = new Set();
-      const activeCwds = new Set();
-      for (const w of rawWorkers) {
-        if (w.status === 'running' || w.status === 'starting') {
-          if (w.thread_id) activeThreadIds.add(String(w.thread_id).toLowerCase());
-          if (w.cwd) activeCwds.add(String(w.cwd).toLowerCase());
-        }
-      }
-      const rolloutMap = homeExists
-        ? scanCodexHomeRollouts(profile.codexHome, { activeThreadIds, activeCwds, limit: 120 })
-        : new Map();
-      const rolloutByCwd = new Map();
-      for (const r of rolloutMap.values()) {
-        if (!r.cwd) continue;
-        const ck = r.cwd.toLowerCase();
-        const prev = rolloutByCwd.get(ck);
-        if (!prev || r.mtimeMs > prev.mtimeMs) rolloutByCwd.set(ck, r);
-      }
-
-      const newWorkerByTid = new Map();
-      for (const w of rawWorkers) {
-        if (w.kind === 'new' && w.thread_id) {
-          newWorkerByTid.set(String(w.thread_id).toLowerCase(), w);
-        }
-      }
-
-      const enrichWorker = (w) => {
-        const tid = String(w.thread_id || '').toLowerCase();
-        const orig = w.kind === 'resume' && tid ? newWorkerByTid.get(tid) : null;
-        const r = (tid && rolloutMap.get(tid)) || (w.cwd && rolloutByCwd.get(String(w.cwd).toLowerCase())) || null;
-        const cwd = String(w.cwd || orig?.cwd || r?.cwd || '');
-        const isActive = w.status === 'running' || w.status === 'starting';
-        const userTurns = r ? r.userTurns : Number(w.completed_turns || 0);
-        const assistantRounds = r ? r.assistantRounds : Number(w.last_assistant_rounds || 0);
-        const apiRounds = r ? r.apiRounds : assistantRounds;
-        const touched = isActive && cwd ? readGitDiffNumstat(cwd) : [];
-        const startedAt = Number(w.started_at || 0);
-        const finishedAt = Number(w.finished_at || 0);
-        const durationSec = startedAt > 0
-          ? Math.max(0, Math.round((isActive ? Date.now() / 1000 : (finishedAt || Date.now() / 1000)) - startedAt))
-          : 0;
-        const rawId = String(w.id || '');
-        const displayId = w.kind === 'resume'
-          ? `🔁 回补 · ${orig?.id || (cwd ? basename(cwd) : rawId)}`
-          : rawId;
-        return {
-          id: displayId,
-          rawId,
-          kind: String(w.kind || 'new'),
-          status: String(w.status || 'unknown'),
-          cwd,
-          threadId: tid || (r?.threadId || ''),
-          codexPid: Number(w.codex_pid || w.worker_pid || 0),
-          workerPid: Number(w.worker_pid || 0),
-          model: String(w.model || r?.model || ''),
-          reasoningEffort: String(w.reasoning_effort || ''),
-          userTurns,
-          assistantRounds,
-          apiRounds,
-          remainingTo80: Math.max(0, 80 - assistantRounds),
-          remainingTo68: Math.max(0, 68 - assistantRounds),
-          missingToolCount: r ? r.missingToolCount : 0,
-          lastInputTokens: r ? r.lastInputTokens : 0,
-          contextMax: r ? r.contextMax : 258400,
-          summary: r?.lastSummary || '',
-          errorKind: String(w.error_kind || ''),
-          earlyStopReason: String(w.early_stop_reason || ''),
-          startedStr: String(w.started_str || ''),
-          finishedStr: String(w.finished_str || ''),
-          durationSec,
-          touchedFilesCount: touched.length,
-          touchedFiles: touched.slice(0, 8),
-        };
+    const enrichWorker = (w) => {
+      const tid = String(w.thread_id || '').toLowerCase();
+      const orig = w.kind === 'resume' && tid ? newWorkerByTid.get(tid) : null;
+      const r = (tid && rolloutMap.get(tid)) || (w.cwd && rolloutByCwd.get(String(w.cwd).toLowerCase())) || null;
+      const cwd = String(w.cwd || orig?.cwd || r?.cwd || '');
+      const isActive = w.status === 'running' || w.status === 'starting';
+      const userTurns = r ? r.userTurns : Number(w.completed_turns || 0);
+      const assistantRounds = r ? r.assistantRounds : Number(w.last_assistant_rounds || 0);
+      const apiRounds = r ? r.apiRounds : assistantRounds;
+      const touched = isActive && cwd ? readGitDiffNumstatCached(cwd) : [];
+      const startedAt = Number(w.started_at || 0);
+      const finishedAt = Number(w.finished_at || 0);
+      const durationSec = startedAt > 0
+        ? Math.max(0, Math.round((isActive ? Date.now() / 1000 : (finishedAt || Date.now() / 1000)) - startedAt))
+        : 0;
+      const rawId = String(w.id || '');
+      const displayId = w.kind === 'resume'
+        ? `🔁 回补 · ${orig?.id || (cwd ? basename(cwd) : rawId)}`
+        : rawId;
+      return {
+        id: displayId,
+        rawId,
+        kind: String(w.kind || 'new'),
+        status: String(w.status || 'unknown'),
+        cwd,
+        threadId: tid || (r?.threadId || ''),
+        codexPid: Number(w.codex_pid || w.worker_pid || 0),
+        workerPid: Number(w.worker_pid || 0),
+        model: String(w.model || r?.model || ''),
+        reasoningEffort: String(w.reasoning_effort || ''),
+        userTurns,
+        assistantRounds,
+        apiRounds,
+        remainingTo80: Math.max(0, 80 - assistantRounds),
+        remainingTo68: Math.max(0, 68 - assistantRounds),
+        missingToolCount: r ? r.missingToolCount : 0,
+        lastInputTokens: r ? r.lastInputTokens : 0,
+        contextMax: r ? r.contextMax : 258400,
+        summary: r?.lastSummary || '',
+        errorKind: String(w.error_kind || ''),
+        earlyStopReason: String(w.early_stop_reason || ''),
+        startedStr: String(w.started_str || ''),
+        finishedStr: String(w.finished_str || ''),
+        durationSec,
+        touchedFilesCount: touched.length,
+        touchedFiles: touched.slice(0, 8),
       };
+    };
 
-      const enriched = rawWorkers.map(enrichWorker);
-      const activeWorkers = enriched.filter(w => w.status === 'running' || w.status === 'starting');
-      const doneWorkers = enriched.filter(w => w.status === 'done');
-      const failedWorkers = enriched.filter(w => w.status === 'failed' || w.status === 'stale_exited');
+    const enriched = rawWorkers.map(enrichWorker);
+    const activeWorkers = enriched.filter(w => w.status === 'running' || w.status === 'starting');
+    const doneWorkers = enriched.filter(w => w.status === 'done');
+    const failedWorkers = enriched.filter(w => w.status === 'failed' || w.status === 'stale_exited');
 
-      const st = statusRes.data || {};
-      const payload = {
-        fetchedAt: Date.now(),
-        fetchedStr: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-        profile,
-        homeExists,
-        tasksExists,
-        codexBinAvailable: Boolean(codexBin),
-        watchLock,
-        account: st.account || { account_id: homeExists ? '-' : '未初始化' },
-        paused: Boolean(st.paused),
-        pauseReason: String(st.pause_reason || ''),
-        breaker: st.breaker || { state: 'OPEN', consecutive_429: 0, recommended_max_concurrency: profile.maxConcurrency },
-        effectiveMaxConcurrency: Number(st.effective_max_concurrency ?? profile.maxConcurrency),
-        liveCodexProcs: Number(st.live_codex_procs || 0),
-        occupiedSlots: Number(st.occupied_total_slots || activeWorkers.length),
-        resumeOverview: st.resume_overview || { candidates_total: 0, eligible_now: 0, blocked_by_reason: {} },
-        manifest: st.manifest || { valid_tasks: 0, pending_count: 0, pending_preview: [], issue_count: 0 },
-        counts: {
-          active: activeWorkers.length,
-          done: doneWorkers.length,
-          failed: failedWorkers.length,
-          totalWorkers: enriched.length,
-        },
-        activeWorkers,
-        doneWorkers: doneWorkers.slice(0, 60),
-        failedWorkers: failedWorkers.slice(0, 40),
-        statusError: statusRes.rc !== 0 && !statusRes.data ? (statusRes.stderr || `status exit ${statusRes.rc}`) : '',
-      };
-      stateCache.set(profile.id, { at: Date.now(), data: payload, promise: null });
-      return payload;
-    })();
+    const st = slowEntry?.data || {};
+    const quickManifest = readQuickManifestSummary(profile.tasksPath, rawWorkers);
+    const effectiveCap = localBreaker.state === 'HALT_403'
+      ? 0
+      : Math.min(profile.maxConcurrency, Number(localBreaker.recommended_max_concurrency || profile.maxConcurrency));
 
-    stateCache.set(profile.id, { at: cached?.at || 0, data: cached?.data || null, promise });
-    return promise;
+    return {
+      fetchedAt: Date.now(),
+      fetchedStr: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+      latencyMs: Date.now() - t0,
+      profile,
+      homeExists,
+      tasksExists,
+      codexBinAvailable: Boolean(codexBin),
+      watchLock,
+      account: st.account || { account_id: homeExists ? '-' : '未初始化' },
+      paused: localCtrl.paused,
+      pauseReason: localCtrl.pauseReason,
+      breaker: localBreaker,
+      effectiveMaxConcurrency: effectiveCap,
+      liveCodexProcs: activeWorkers.length,
+      occupiedSlots: activeWorkers.length,
+      resumeOverview: st.resume_overview || { candidates_total: 0, eligible_now: 0, blocked_by_reason: {} },
+      manifest: tasksExists ? quickManifest : (st.manifest || quickManifest),
+      counts: {
+        active: activeWorkers.length,
+        done: doneWorkers.length,
+        failed: failedWorkers.length,
+        totalWorkers: enriched.length,
+      },
+      activeWorkers,
+      doneWorkers: doneWorkers.slice(0, 60),
+      failedWorkers: failedWorkers.slice(0, 40),
+      statusError: slowEntry?.error || '',
+    };
   }
 
   async function startWatch(profile) {

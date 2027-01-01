@@ -1674,6 +1674,71 @@ sys.exit(0)
         caps = sorted(self.capture_dir.glob("t1_*.json"))
         self.assertEqual(len(caps), 1)
 
+    def test_stream_stall_idle_timeout_and_no_false_403_on_agents_text(self) -> None:
+        """实测回归：
+        1) JSONL 普通输出里提及 codex-auto-review（如 AGENTS.md 守则）绝不误判为 auth_403_401；
+        2) 流式卡死超过 --idle-timeout 后自动安全断开、标记 stream_stall_timeout 并绑定 thread_id，绝不触发 HALT_403。
+        """
+        benign_stdout = json.dumps({
+            "type": "item.completed",
+            "item": {"type": "command_execution", "text": "关闭 Codex 自动审批（codex-auto-review，避免触发 403）"},
+        })
+        err_txt = runner.guard.extract_cli_error_text(benign_stdout, "")
+        self.assertNotEqual(runner.guard._classify_cli_failure(err_txt), "auth_403_401")
+        self.assertNotEqual(runner.guard._classify_cli_failure(err_txt), "auth_403_auto_review")
+        # Genuine 403 auto-review error still classifies properly
+        real_403 = "ERROR: unexpected status 403 Forbidden: codex-auto-review is not supported"
+        self.assertEqual(runner.guard._classify_cli_failure(real_403), "auth_403_auto_review")
+
+        proj = self.root / "proj_stall"
+        proj.mkdir(parents=True, exist_ok=True)
+        tid_stall = "dddddddd-eeee-4fff-8111-222222222222"
+        py_impl = self.root / "mock_codex_stall.py"
+        py_impl.write_text(
+            f"""import json, os, pathlib, sys, time
+args = sys.argv[1:]
+if "--help" in args or "-h" in args:
+    print("usage: codex exec --no-subagents")
+    sys.exit(0)
+home = pathlib.Path(os.environ["CODEX_HOME"])
+sdir = home / "sessions" / "2027" / "01" / "01"
+sdir.mkdir(parents=True, exist_ok=True)
+tid = {tid_stall!r}
+rollout = sdir / f"rollout-2027-01-01T20-10-00-{{tid}}.jsonl"
+rollout.write_text(json.dumps({{"type": "session_meta", "payload": {{"id": tid, "cwd": {str(proj)!r}}}}}) + "\\n", encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": tid}}), flush=True)
+time.sleep(60)
+""",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            mock_bin = self.root / "mock_codex_stall.cmd"
+            mock_bin.write_text(f'@echo off\r\n"{sys.executable}" "{py_impl}" %*\r\n', encoding="utf-8")
+        else:
+            mock_bin = self.root / "mock_codex_stall.sh"
+            mock_bin.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_impl}" "$@"\n', encoding="utf-8")
+            mock_bin.chmod(0o755)
+
+        manifest = self.root / "tasks_stall.json"
+        manifest.write_text(
+            json.dumps({"tasks": [{"id": "stall-task", "cwd": str(proj), "turns": ["模拟长时间无响应流式假死任务，测试自动断开与绑定线程。"]}]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        rt = run_runner(
+            self.home, "--max-concurrency", "10", "tick",
+            "--tasks", str(manifest), "--timeout", "120", "--idle-timeout", "1.5",
+            "--stagger-sec", "0", "--jitter", "0",
+            "--codex-bin", str(mock_bin), "--json",
+        )
+        self.assertEqual(rt.returncode, 0, rt.stdout + rt.stderr)
+        workers = self._wait_workers_done(1, timeout=15.0)
+        w = workers[0]
+        self.assertEqual(w["status"], "failed")
+        self.assertEqual(w["error_kind"], "stream_stall_timeout")
+        self.assertEqual(w["thread_id"], tid_stall)
+        st = json.loads(run_runner(self.home, "--max-concurrency", "10", "status", "--tasks", str(manifest), "--json").stdout)
+        self.assertEqual(st["breaker"]["state"], "OPEN")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

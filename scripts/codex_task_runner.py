@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -41,6 +42,7 @@ DEFAULT_MIN_ASSISTANT_ROUNDS = 15
 DEFAULT_MAX_TARGET_ROUNDS = 20
 DEFAULT_TURN1_STOP_ROUNDS = 30
 DEFAULT_MIN_SESSION_TURNS = 2
+DEFAULT_IDLE_TIMEOUT_SEC = 420
 DEFAULT_SHORT_RESCUE_WINDOW_MIN = 1440.0
 DEFAULT_RESUME_COOLDOWN_SEC = 180.0
 DEFAULT_FINISH_GRACE_SEC = 60.0
@@ -1460,6 +1462,7 @@ def cmd_tick(
                     "--max-target-rounds", str(getattr(args, "max_target_rounds", DEFAULT_MAX_TARGET_ROUNDS)),
                     "--turn1-stop-rounds", str(getattr(args, "turn1_stop_rounds", DEFAULT_TURN1_STOP_ROUNDS)),
                     "--min-session-turns", str(getattr(args, "min_session_turns", DEFAULT_MIN_SESSION_TURNS)),
+                    "--idle-timeout", str(getattr(args, "idle_timeout", DEFAULT_IDLE_TIMEOUT_SEC)),
                 ])
                 if eff_effort:
                     wcmd.extend(["--reasoning-effort", eff_effort])
@@ -1538,6 +1541,119 @@ def _ensure_agents_md(codex_home: str | None) -> bool:
         return True
     except OSError:
         return False
+
+
+def _communicate_with_idle_timeout(
+    proc: subprocess.Popen[str],
+    *,
+    total_timeout_sec: float,
+    idle_timeout_sec: float,
+    codex_home: str | None,
+    cwd: str,
+    turn_started: float,
+    known_tid: str = "",
+) -> tuple[int, str, str, str]:
+    """Run proc until completion, total timeout, or stream-stall idle timeout (zero stdout/stderr AND zero rollout growth)."""
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    state: dict[str, Any] = {
+        "last_activity": time.monotonic(),
+        "tid": known_tid,
+        "rollout_size": -1,
+    }
+    lock = threading.Lock()
+
+    def _reader(stream: Any, bucket: list[str], track_tid: bool) -> None:
+        if stream is None:
+            return
+        try:
+            for chunk in iter(stream.readline, ""):
+                if not chunk:
+                    break
+                bucket.append(chunk)
+                with lock:
+                    state["last_activity"] = time.monotonic()
+                    if track_tid and not state["tid"]:
+                        found = _extract_thread_id_from_output(chunk, "")
+                        if found:
+                            state["tid"] = found
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    t_out = threading.Thread(target=_reader, args=(proc.stdout, out_chunks, True), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(proc.stderr, err_chunks, False), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    start_mono = time.monotonic()
+    total_deadline = start_mono + max(5.0, float(total_timeout_sec))
+    timed_out_kind = ""
+    poll_interval = min(1.0, max(0.05, idle_timeout_sec / 6.0)) if idle_timeout_sec > 0 else 0.5
+    last_rollout_check = 0.0
+
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            break
+        now_m = time.monotonic()
+        if now_m >= total_deadline:
+            timed_out_kind = "timeout"
+            break
+        if idle_timeout_sec > 0:
+            with lock:
+                last_act = float(state["last_activity"])
+                cur_tid = str(state["tid"] or "")
+            if (now_m - last_act) >= idle_timeout_sec:
+                # Re-check rollout file byte growth before declaring stall (covers non-JSON silent tool writes)
+                if now_m - last_rollout_check >= min(2.0, poll_interval):
+                    last_rollout_check = now_m
+                    tid_probe = cur_tid or _find_recent_thread_id(codex_home, cwd, turn_started)
+                    if tid_probe:
+                        sdir = guard.resolve_codex_home(codex_home) / "sessions"
+                        rpaths = guard.find_rollouts(sdir, hours=24.0, thread_id=tid_probe) if sdir.is_dir() else []
+                        if rpaths:
+                            try:
+                                sz = sum(p.stat().st_size for p in rpaths if p.is_file())
+                            except OSError:
+                                sz = -1
+                            with lock:
+                                if not state["tid"]:
+                                    state["tid"] = tid_probe
+                                if sz > 0 and state["rollout_size"] >= 0 and sz > state["rollout_size"]:
+                                    state["rollout_size"] = sz
+                                    state["last_activity"] = now_m
+                                    continue
+                                if sz > 0 and state["rollout_size"] < 0:
+                                    state["rollout_size"] = sz
+                with lock:
+                    still_idle = (time.monotonic() - float(state["last_activity"])) >= idle_timeout_sec
+                if still_idle:
+                    timed_out_kind = "stream_stall_timeout"
+                    break
+        time.sleep(poll_interval)
+
+    if timed_out_kind:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+        rc_final = 124
+    else:
+        rc_final = int(proc.returncode or 0)
+
+    t_out.join(timeout=3.0)
+    t_err.join(timeout=3.0)
+    return rc_final, "".join(out_chunks), "".join(err_chunks), timed_out_kind
 
 
 def cmd_run_new_worker(args: argparse.Namespace) -> int:
@@ -1624,6 +1740,8 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             max_target_rounds = max(0, int(getattr(args, "max_target_rounds", DEFAULT_MAX_TARGET_ROUNDS)))
             turn1_stop_rounds = max(0, int(getattr(args, "turn1_stop_rounds", DEFAULT_TURN1_STOP_ROUNDS)))
             min_session_turns = max(1, int(getattr(args, "min_session_turns", DEFAULT_MIN_SESSION_TURNS)))
+            idle_timeout_sec = max(0.0, float(getattr(args, "idle_timeout", DEFAULT_IDLE_TIMEOUT_SEC)))
+            timed_out_kind = ""
             is_multi_turn = len(turns_list) > 1
 
             env = os.environ.copy()
@@ -1731,17 +1849,17 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
                 rec["total_turns"] = len(turns_list)
                 _atomic_write_json(wpath, rec)
 
-                try:
-                    stdout, stderr = proc.communicate(timeout=remaining_sec)
-                    rc = int(proc.returncode)
-                except subprocess.TimeoutExpired:
-                    proc.terminate()
-                    try:
-                        stdout, stderr = proc.communicate(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        stdout, stderr = proc.communicate()
-                    rc = 124
+                rc, stdout, stderr, turn_timeout_kind = _communicate_with_idle_timeout(
+                    proc,
+                    total_timeout_sec=remaining_sec,
+                    idle_timeout_sec=idle_timeout_sec,
+                    codex_home=args.codex_home,
+                    cwd=args.cwd,
+                    turn_started=turn_started,
+                    known_tid=thread_id,
+                )
+                if turn_timeout_kind:
+                    timed_out_kind = turn_timeout_kind
 
                 combined = f"{stdout or ''}\n{stderr or ''}"
                 err_text = guard.extract_cli_error_text(stdout, stderr)
@@ -1775,7 +1893,7 @@ def cmd_run_new_worker(args: argparse.Namespace) -> int:
             guard.cleanup_child_tmp_dir(worker_tmp)
             guard.release_concurrency_slot(slot_path)
 
-        err_kind = "" if rc == 0 else ("timeout" if rc == 124 else guard._classify_cli_failure(err_text))
+        err_kind = "" if rc == 0 else ((timed_out_kind or "timeout") if rc == 124 else guard._classify_cli_failure(err_text))
 
         if rc == 0:
             guard.record_success(args.codex_home, args.max_concurrency)
@@ -2242,6 +2360,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--turn1-stop-rounds", type=int, default=DEFAULT_TURN1_STOP_ROUNDS, help="第 1 个用户回合完成后，若助手轮数严格超过该阈值（默认 30，即 ≥31 轮）则直接自然收尾、不再派发第 2 轮，防止续跑超出 80 轮封顶（0=关闭）")
         parser.add_argument("--min-session-turns", type=int, default=DEFAULT_MIN_SESSION_TURNS, help="多回合任务触发软上限早停前至少完成的用户回合数（默认 2，确保满足用户 ≥ 2 轮规则）")
         parser.add_argument("--timeout", type=int, default=1800, help="单任务总超时秒数（默认 1800s）")
+        parser.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT_SEC, help="流式假死无输出/无日志增长超时秒数（默认 420s=7分钟，超时即断开让下一轮自动续跑，0=关闭）")
         parser.add_argument("--stagger-sec", type=float, default=2.5, help="同批多路启动间隔基数秒（默认 2.5s）")
         parser.add_argument("--jitter", type=float, default=1.5, help="随机抖动秒数（默认 1.5s）")
         parser.add_argument("--max-task-retries", type=int, default=2, help="单条新任务失败后最多自动重试次数（默认 2）")
@@ -2278,6 +2397,7 @@ def build_parser() -> argparse.ArgumentParser:
     pnw.add_argument("--turn1-stop-rounds", type=int, default=DEFAULT_TURN1_STOP_ROUNDS)
     pnw.add_argument("--min-session-turns", type=int, default=DEFAULT_MIN_SESSION_TURNS)
     pnw.add_argument("--timeout", type=int, default=1800)
+    pnw.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT_SEC)
     pnw.add_argument("--delay", type=float, default=0.0)
     pnw.add_argument("--no-full-access", action="store_true")
     pnw.add_argument("--allow-subagents", action="store_true")

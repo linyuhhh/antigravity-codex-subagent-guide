@@ -121,7 +121,9 @@ RE_429 = re.compile(
     re.IGNORECASE,
 )
 RE_403_401 = re.compile(
-    r"(?:http\s*40[13]|\b403\s*forbidden\b|\b401\s*unauthorized\b|永久停用|account\s+(?:is\s+|has\s+been\s+)?disabled|invalid[_ ]api[_ ]key|authentication failed|codex[-_ ]?auto[-_ ]?review)",
+    r"(?:http\s*40[13]|\b403\s*forbidden\b|\b401\s*unauthorized\b|永久停用|account\s+(?:is\s+|has\s+been\s+)?disabled|invalid[_ ]api[_ ]key|authentication failed"
+    r"|(?:403|forbidden|unsupported|not\s+supported|不支持|拒绝|不可用)[^\n]{0,80}codex[-_ ]?auto[-_ ]?review"
+    r"|codex[-_ ]?auto[-_ ]?review[^\n]{0,80}(?:403|forbidden|unsupported|not\s+supported|不支持|拒绝|不可用))",
     re.IGNORECASE,
 )
 RE_403_AUTO_REVIEW = re.compile(
@@ -133,7 +135,8 @@ RE_403_SESSION_BLOCKED = re.compile(
     re.IGNORECASE,
 )
 RE_INTERNAL_PROJECT_BLOCKED = re.compile(
-    r"(?:检测到企业内部项目|企业内网系统|明确的工作项目特征|停止使用受影响的会话.*清理项目后再新开|internal[_ -]?enterprise[_ -]?project)",
+    r"(?:检测到企业内部项目|企业内网系统|明确的工作项目特征|停止使用受影响的会话.*清理项目后再新开|internal[_ -]?enterprise[_ -]?project"
+    r"|检测到专有版权声明|专有版权声明|专有版权文件|Proprietary copyright notice detected|proprietary copyright notice|本会话无法采用，已停止以节省配额)",
     re.IGNORECASE,
 )
 RE_REASONING_OR_CONTEXT_BROKEN = re.compile(
@@ -2079,24 +2082,44 @@ def extract_cli_error_text(stdout: str | None, stderr: str | None) -> str:
     """
     out = stdout or ""
     err = stderr or ""
-    if len(out) + len(err) <= 4000:
-        return f"{out}\n{err}".strip()
+    # Strip benign JSONL tool/message output lines from codex exec --json stdout so repo files or AGENTS.md
+    # mentioning "codex-auto-review" / "403" never pollute CLI failure classification.
+    filtered_out_lines: list[str] = []
+    for ln in out.splitlines():
+        s = ln.strip()
+        if s.startswith("{") and '"type"' in s:
+            try:
+                ev = json.loads(s)
+                if isinstance(ev, dict):
+                    ev_t = str(ev.get("type") or "")
+                    if ev_t in ("thread.started", "turn.started", "turn.completed", "item.started", "item.updated", "item.completed"):
+                        item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+                        if str(item.get("type") or "") != "error":
+                            continue
+            except ValueError:
+                pass
+        filtered_out_lines.append(ln)
+    clean_out = "\n".join(filtered_out_lines)
+    if len(clean_out) + len(err) <= 4000:
+        return f"{clean_out}\n{err}".strip()
     parts: list[str] = []
     err_line_re = re.compile(
         r"(?:^(?:ERROR|Error|fatal):|unexpected status \d{3}|请求已拦截|该会话已被安全策略屏蔽"
-        r"|检测到企业内部项目|assistant_turns_limit|临时请求保护|本次请求暂时受限|80\s*(?:助手)?轮上限|95\s*次调用"
-        r"|codex[-_ ]?auto[-_ ]?review|Missing environment variable:|\"code\"\s*:\s*\"invalid_request_error\")",
+        r"|检测到企业内部项目|检测到专有版权声明|Proprietary copyright notice detected|本会话无法采用，已停止以节省配额"
+        r"|assistant_turns_limit|临时请求保护|本次请求暂时受限|80\s*(?:助手)?轮上限|95\s*次调用"
+        r"|(?:403|forbidden|unsupported|不支持|拒绝)[^\n]{0,80}codex[-_ ]?auto[-_ ]?review"
+        r"|Missing environment variable:|\"code\"\s*:\s*\"invalid_request_error\")",
         re.IGNORECASE,
     )
-    for src in (err, out):
+    for src in (err, clean_out):
         matched = [ln for ln in src.splitlines() if err_line_re.search(ln)]
         if matched:
             parts.extend(matched[-10:])
     tail_err = err[-2500:].strip()
     if tail_err:
         parts.append(tail_err)
-    elif out:
-        parts.append(out[-2500:].strip())
+    elif clean_out:
+        parts.append(clean_out[-2500:].strip())
     return "\n".join(parts).strip()
 
 
@@ -4717,6 +4740,7 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--trip-429", action="store_true", help="外部检测到 429 时触发全局限流冷却与降速")
     pb.add_argument("--trip-403", action="store_true", help="外部检测到 403/401 时触发全局硬停机")
     pb.add_argument("--reason", default="", help="触发原因说明")
+    pb.add_argument("--json", action="store_true", help="输出结构化 JSON（默认即输出 JSON）")
     pb.set_defaults(func=cmd_breaker)
 
     pun = sub.add_parser("unrecoverable", help="查看或按分类清理 unrecoverable.json 黑名单（仅清理软 retry_cap，保留硬阻断）")

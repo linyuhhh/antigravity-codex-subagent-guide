@@ -2322,6 +2322,14 @@ print("ok")
         chk_corp = json.loads(run_cli(self.home, "check", tid_corp, "--json").stdout)
         self.assertEqual((chk_corp["status"], chk_corp["unrecoverable_kind"]), ("UNRECOVERABLE", "internal_project_blocked"))
 
+        # 3b) 2027-01-01 实测新规：「检测到专有版权声明 / Proprietary copyright notice detected」同样归为单会话封存，绝不误触发全局 HALT_403
+        msg_prop = (
+            "unexpected status 403 Forbidden: 检测到专有版权声明，本会话无法采用，已停止以节省配额。"
+            "请新开会话，切换到干净项目并避开专有版权文件。 Proprietary copyright notice detected."
+        )
+        self.assertEqual(guard._classify_cli_failure(msg_prop), "internal_project_blocked")
+        self.assertEqual(guard.classify_tail_error(msg_prop), "internal_project")
+
         # 4) 「临时请求保护」429 子类识别：首次 >=180s 冷静退避并降至 1 并发，连续 2 次直接硬停机 HALT_403 防反复撞风控
         msg_tp = "HTTP 429 临时请求保护：本次请求暂时受限。避免连续取消或重复发送。冷却结束后可重试。"
         self.assertEqual(guard._classify_cli_failure(msg_tp), "rate_limit_429_temp_protection")

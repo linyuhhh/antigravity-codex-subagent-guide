@@ -232,7 +232,7 @@ def _read_tick_lock(codex_home: str | None) -> dict[str, Any] | None:
         return None
     cur_boot = guard.get_boot_id()
     lock_boot = str(data.get("boot_id") or "")
-    if lock_boot and lock_boot != cur_boot:
+    if lock_boot and not guard.is_same_boot(lock_boot, cur_boot):
         lp.unlink(missing_ok=True)
         return None
     pid = int(data.get("pid") or 0)
@@ -299,7 +299,7 @@ def worker_file_path(codex_home: str | None, key: str) -> pathlib.Path:
 def _pid_is_alive_for_boot(pid: int, boot_id: str) -> bool:
     if pid <= 0:
         return False
-    if boot_id and boot_id != guard.get_boot_id():
+    if boot_id and not guard.is_same_boot(boot_id, guard.get_boot_id()):
         return False
     cmdline = guard.get_pid_cmdline(pid)
     if cmdline is None:
@@ -325,7 +325,7 @@ def reconcile_workers(codex_home: str | None) -> list[dict[str, Any]]:
             wboot = str(rec.get("boot_id") or "")
             age = max(0.0, time.time() - float(rec.get("started_at") or 0.0))
             # Give newly spawned detached child a short boot window before probing PIDs
-            if status == "starting" and wpid == 0 and wboot == cur_boot and age <= 10.0:
+            if status == "starting" and wpid == 0 and guard.is_same_boot(wboot, cur_boot) and age <= 10.0:
                 records.append(rec)
                 continue
             alive = _pid_is_alive_for_boot(wpid, wboot) or _pid_is_alive_for_boot(cpid, wboot)
@@ -338,7 +338,7 @@ def reconcile_workers(codex_home: str | None) -> list[dict[str, Any]]:
                 rec["status"] = "stale_exited"
                 rec["finished_at"] = time.time()
                 rec["finished_str"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                rec["error_kind"] = "reboot_or_process_gone" if (wboot and wboot != cur_boot) else "worker_exited"
+                rec["error_kind"] = "reboot_or_process_gone" if (wboot and not guard.is_same_boot(wboot, cur_boot)) else "worker_exited"
                 _atomic_write_json(p, rec)
         records.append(rec)
     return records
@@ -946,7 +946,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     for w in workers:
         st = str(w.get("status") or "unknown")
         by_status[st] = by_status.get(st, 0) + 1
-        is_prior_boot_stale = bool(st == "stale_exited" and w.get("boot_id") and str(w.get("boot_id")) != cur_boot)
+        is_prior_boot_stale = bool(st == "stale_exited" and w.get("boot_id") and not guard.is_same_boot(str(w.get("boot_id")), cur_boot))
         if is_prior_boot_stale:
             stale_prior_boot_count += 1
         sort_ts = max(float(w.get("finished_at") or 0.0), float(w.get("started_at") or 0.0))
@@ -2144,7 +2144,8 @@ def _read_watch_lock(codex_home: str | None) -> dict[str, Any] | None:
                 return {"pid": 0, "boot_id": guard.get_boot_id(), "pending_write": True}
             lp.unlink(missing_ok=True)
         return None
-    if str(data.get("boot_id") or "") != guard.get_boot_id():
+    lock_boot = str(data.get("boot_id") or "")
+    if lock_boot and not guard.is_same_boot(lock_boot, guard.get_boot_id()):
         lp.unlink(missing_ok=True)
         return None
     pid = int(data.get("pid") or 0)

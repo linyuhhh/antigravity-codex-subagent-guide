@@ -364,8 +364,24 @@ def get_boot_id() -> str:
         except Exception:
             pass
 
-    # Windows：读取系统上次启动时间（精确到秒）
+    # Windows：优先零子进程 Win32 NtQuerySystemInformation(SystemTimeOfDayInformation)，毫秒级永不超时
     if os.name == "nt":
+        try:
+            import ctypes
+            import datetime
+
+            buf = (ctypes.c_int64 * 6)()
+            status = ctypes.windll.ntdll.NtQuerySystemInformation(
+                3, ctypes.byref(buf), ctypes.sizeof(buf), None
+            )
+            if status == 0 and buf[0] > 0:
+                dt = datetime.datetime(1601, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(
+                    microseconds=int(buf[0]) // 10
+                )
+                _CACHED_BOOT_ID = f"win-utc:{dt.replace(microsecond=0).isoformat()}"
+                return _CACHED_BOOT_ID
+        except Exception:
+            pass
         try:
             res = subprocess.run(
                 [
@@ -376,7 +392,7 @@ def get_boot_id() -> str:
                 ],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=8,
             )
             val = (res.stdout or "").strip()
             if val:
@@ -397,6 +413,46 @@ def get_boot_id() -> str:
 
     _CACHED_BOOT_ID = f"fallback:{os.uname().nodename if hasattr(os, 'uname') else 'host'}"
     return _CACHED_BOOT_ID
+
+
+def _parse_win_boot_epoch(boot_id: str) -> float | None:
+    """将 win: / win-utc: 格式开机时间统一转为 UTC Unix 秒。"""
+    import datetime
+
+    raw = str(boot_id or "").strip()
+    if raw.startswith("win-utc:"):
+        iso = raw[len("win-utc:") :]
+    elif raw.startswith("win:"):
+        iso = raw[len("win:") :]
+    else:
+        return None
+    iso = re.sub(r"(\.\d{6})\d+", r"\1", iso)
+    if iso.endswith("Z"):
+        iso = iso[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def is_same_boot(recorded_boot: str | None, current_boot: str | None = None) -> bool:
+    """判断两个 boot_id 是否属于同一次开机；探活降级 fallback 绝不误判重启，并兼容 Windows CIM/Win32 两种格式。"""
+    rec = str(recorded_boot or "").strip()
+    cur = str(current_boot if current_boot is not None else get_boot_id()).strip()
+    if not rec or not cur:
+        return True
+    if rec.startswith("fallback:") or cur.startswith("fallback:"):
+        return True
+    if rec == cur:
+        return True
+    t_rec = _parse_win_boot_epoch(rec)
+    t_cur = _parse_win_boot_epoch(cur)
+    if t_rec is not None and t_cur is not None:
+        return abs(t_rec - t_cur) <= 120.0
+    return False
 
 
 def resolve_codex_home(codex_home: str | None) -> pathlib.Path:
@@ -1175,29 +1231,50 @@ def save_scan_cache(codex_home: str | None, cache: dict[str, Any]) -> None:
 
 
 def get_pid_cmdline(pid: int) -> str | None:
-    """检查 PID 是否存活并返回其命令行（返回 None 表示进程已死）。"""
+    """检查 PID 是否存活并返回其可执行文件路径或命令行（返回 None 表示进程已明确退出）。"""
     if pid <= 0:
         return None
     try:
         if os.name == "nt":
-            res = subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction SilentlyContinue; if($p){{ $p.CommandLine }}",
-                ],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=4,
-            )
-            out = (res.stdout or "").strip()
-            if out:
-                return out
-            # 兜底 tasklist（防 CIM 权限限制看不到命令行但进程仍活着）
-            tl = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, errors="replace", timeout=4)
-            return "" if str(pid) in (tl.stdout or "") else None
+            import ctypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            ERROR_ACCESS_DENIED = 5
+            ERROR_INVALID_PARAMETER = 87
+
+            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not h:
+                err = ctypes.get_last_error()
+                if err == ERROR_ACCESS_DENIED:
+                    return ""
+                if err == ERROR_INVALID_PARAMETER:
+                    return None
+                # 罕见系统错误时用 tasklist 兜底，超时保守视为存活（绝不因高负载误杀/误标）
+                try:
+                    tl = subprocess.run(
+                        ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=4,
+                    )
+                    return "" if str(pid) in (tl.stdout or "") else None
+                except Exception:
+                    return ""
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if k32.GetExitCodeProcess(h, ctypes.byref(exit_code)):
+                    if exit_code.value != STILL_ACTIVE:
+                        return None
+                size = ctypes.c_ulong(1024)
+                buf = ctypes.create_unicode_buffer(1024)
+                if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)) and buf.value:
+                    return buf.value
+                return ""
+            finally:
+                k32.CloseHandle(h)
 
         # Linux / 容器优先读 /proc/<pid>/cmdline（毫秒级零子进程）
         proc_cmd = pathlib.Path(f"/proc/{pid}/cmdline")
@@ -1208,6 +1285,10 @@ def get_pid_cmdline(pid: int) -> str | None:
         res = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, timeout=4)
         return (res.stdout or "").strip()
     except PermissionError:
+        return ""
+    except ProcessLookupError:
+        return None
+    except subprocess.TimeoutExpired:
         return ""
     except Exception:
         return None
@@ -1361,8 +1442,8 @@ def read_active_lock(codex_home: str | None, thread_id: str) -> dict[str, Any] |
         data = json.loads(lp.read_text(encoding="utf-8"))
         cur_boot = get_boot_id()
         lock_boot = str(data.get("boot_id") or "")
-        # 核心防云端重启：只要 boot_id 变了，旧锁 100% 是重启前残留的僵尸锁，立刻清理
-        if lock_boot and lock_boot != cur_boot:
+        # 核心防云端重启：只要 boot_id 确实变了，旧锁 100% 是重启前残留的僵尸锁，立刻清理
+        if lock_boot and not is_same_boot(lock_boot, cur_boot):
             lp.unlink(missing_ok=True)
             return None
         pid = int(data.get("pid") or 0)
@@ -1448,7 +1529,7 @@ def _read_active_slot_file(sp: pathlib.Path) -> dict[str, Any] | None:
             return None
         cur_boot = get_boot_id()
         lock_boot = str(data.get("boot_id") or "")
-        if lock_boot and lock_boot != cur_boot:
+        if lock_boot and not is_same_boot(lock_boot, cur_boot):
             sp.unlink(missing_ok=True)
             return None
         pid = int(data.get("pid") or 0)

@@ -1551,6 +1551,39 @@ class TestCodexTaskRunner(unittest.TestCase):
         w2 = [w for w in workers2 if w.get("id") == "p-cap80"][0]
         self.assertEqual((w2["status"], w2.get("early_stop_reason"), w2.get("last_assistant_rounds")), ("done", "session_cap_80_95", 20))
 
+    def test_watch_bounded_human_in_loop_max_new_tasks_and_stop_when_idle(self) -> None:
+        """有界后台人工验收模式：watch --max-new-tasks 1 --stop-when-idle 仅跑 1 条任务后自动退出，绝不继续无人值守刷后续清单。"""
+        projs = [self.root / f"proj_bound_{i}" for i in range(3)]
+        for p in projs:
+            p.mkdir(parents=True, exist_ok=True)
+        manifest = self.root / "tasks_bounded.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {"id": f"b-task-{i}", "cwd": str(projs[i]), "prompt": f"修复模块 {i} 的输入边界校验并补充单测。"}
+                        for i in range(3)
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        mock_ok = self._create_mock_codex("ok")
+        rw = run_runner(
+            self.home, "--max-concurrency", "1",
+            "watch", "--tasks", str(manifest), "--interval", "1",
+            "--max-new-tasks", "1", "--stop-when-idle",
+            "--stagger-sec", "0", "--jitter", "0",
+            "--codex-bin", str(mock_ok),
+        )
+        self.assertEqual(rw.returncode, 0, rw.stdout + rw.stderr)
+        self.assertIn("共新派 1 条", rw.stdout)
+        st = json.loads(run_runner(self.home, "--max-concurrency", "1", "status", "--tasks", str(manifest), "--json").stdout)
+        done_ids = [w["id"] for w in st["recent_new_workers"] if w.get("status") == "done"]
+        self.assertEqual(done_ids, ["b-task-0"])
+        self.assertEqual(st["manifest"]["pending_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

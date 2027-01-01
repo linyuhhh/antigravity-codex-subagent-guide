@@ -1078,7 +1078,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_tick(args: argparse.Namespace) -> int:
+def cmd_tick(
+    args: argparse.Namespace,
+    _summary_out: dict[str, Any] | None = None,
+    _max_new_this_tick: int | None = None,
+) -> int:
     """Single safe scheduling tick for cron or manual invocation: auto-isolates accounts, backfills first, then new tasks."""
     base_home = guard.resolve_codex_home(args.codex_home).resolve()
     locked, lock_err = acquire_tick_lock(str(base_home))
@@ -1295,6 +1299,8 @@ def cmd_tick(args: argparse.Namespace) -> int:
             new_budget = min(remaining_after_resumes, remaining_launch_cap)
             if args.max_new_slots > 0:
                 new_budget = min(new_budget, max(0, args.max_new_slots - active_new_count))
+            if _max_new_this_tick is not None:
+                new_budget = min(new_budget, max(0, _max_new_this_tick))
             selected_new = pending_tasks[:new_budget]
 
         dispatched_resumes: list[dict[str, Any]] = []
@@ -1497,6 +1503,9 @@ def cmd_tick(args: argparse.Namespace) -> int:
             "new_task_block_reason": new_block_reason,
             "manifest_issue_count": len(manifest_issues),
         }
+        if isinstance(_summary_out, dict):
+            _summary_out.clear()
+            _summary_out.update(out)
         if args.json:
             print(json.dumps(out, ensure_ascii=False, indent=2))
         else:
@@ -2081,17 +2090,55 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
     interval = max(1.0, float(args.interval))
     max_iters = max(0, int(args.max_iterations))
+    max_new_tasks = max(0, int(getattr(args, "max_new_tasks", 0) or 0))
+    stop_when_idle = bool(getattr(args, "stop_when_idle", False))
+    dispatched_new_total = 0
     iteration = 0
+    exit_code = 0
     try:
         while not stop_flag[0]:
             iteration += 1
+            tick_summary: dict[str, Any] = {}
+            tick_rc = 0
             try:
                 if args.env_file:
                     _load_env_file_into_environ(args.env_file)
-                cmd_tick(args)
+                tick_args = argparse.Namespace(**vars(args))
+                tick_new_cap: int | None = None
+                if max_new_tasks > 0:
+                    remaining_new = max(0, max_new_tasks - dispatched_new_total)
+                    if remaining_new <= 0:
+                        tick_args.rescue_only = True
+                        tick_new_cap = 0
+                    else:
+                        tick_new_cap = remaining_new
+                tick_rc = cmd_tick(tick_args, _summary_out=tick_summary, _max_new_this_tick=tick_new_cap)
+                dispatched_new_total += len(tick_summary.get("dispatched_new_tasks") or [])
             except Exception as exc:
                 print(f"[watch] tick error={type(exc).__name__}", file=sys.stderr, flush=True)
             sys.stdout.flush()
+
+            if tick_rc == 8 and (stop_when_idle or max_new_tasks > 0):
+                print("[watch] 检测到全局硬停机(HALT_403)，有界后台巡检立即退出等待人工核实。", file=sys.stderr, flush=True)
+                exit_code = 8
+                break
+            if stop_when_idle and tick_summary:
+                occ = int(tick_summary.get("occupied_before_tick") or 0)
+                disp_new_now = len(tick_summary.get("dispatched_new_tasks") or [])
+                disp_res_now = len(tick_summary.get("dispatched_resumes") or [])
+                pend_now = int(tick_summary.get("pending_new_tasks_before_tick") or 0)
+                res_avail = int(tick_summary.get("resume_queue_available") or 0)
+                is_paused = bool(tick_summary.get("paused"))
+                budget_done = max_new_tasks > 0 and dispatched_new_total >= max_new_tasks
+                if is_paused and not budget_done and occ == 0 and disp_new_now == 0 and disp_res_now == 0 and res_avail == 0:
+                    if not args.json:
+                        print("[watch] 当前调度器已暂停（paused），有界后台任务未派发；如需启动请先执行 resume-dispatch。")
+                    break
+                work_exhausted = (budget_done or pend_now == 0) and res_avail == 0
+                if occ == 0 and disp_new_now == 0 and disp_res_now == 0 and work_exhausted:
+                    if not args.json:
+                        print(f"[watch] 本批有界任务已全部跑完（共新派 {dispatched_new_total} 条），自动退出等待你人工验收。")
+                    break
             if max_iters > 0 and iteration >= max_iters:
                 break
             deadline = time.time() + interval
@@ -2099,7 +2146,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 time.sleep(min(0.5, max(0.05, deadline - time.time())))
     finally:
         _release_watch_lock(str(base_home))
-    return 0
+    return exit_code
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2197,11 +2244,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_tick_flags(pt)
     pt.set_defaults(func=cmd_tick)
 
-    pw = sub.add_parser("watch", help="单实例常驻循环调度（支持 --env-file 每轮重载与重启防重复拉起，替代脆弱手写 while 循环）")
+    pw = sub.add_parser("watch", help="单实例常驻/有界后台调度（支持 --max-new-tasks + --stop-when-idle 人工验收停机，零 pkill）")
     _add_tick_flags(pw)
     pw.add_argument("--interval", type=float, default=60.0, help="巡检间隔秒数（默认 60s，空槽即补不空转）")
     pw.add_argument("--env-file", default=None, help="可选：每轮安全重载的 KEY=VALUE 密钥文件路径（绝不打印）")
-    pw.add_argument("--max-iterations", type=int, default=0, help="可选：最多执行轮数（0=常驻无限运行）")
+    pw.add_argument("--max-iterations", type=int, default=0, help="可选：最多执行轮数（0=常驻运行）")
+    pw.add_argument("--max-new-tasks", type=int, default=0, help="可选：本次运行最多新派发任务数（如设 1 或 2，用于单任务/小批次后台运行后人工验收；0=不限）")
+    pw.add_argument("--stop-when-idle", action="store_true", help="有界模式：当已派任务全部跑完且达到 --max-new-tasks 或待派清空时自动退出，不无限空跑")
     pw.set_defaults(func=cmd_watch)
 
     # Internal detached workers (invoked by tick)

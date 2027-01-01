@@ -73,7 +73,7 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" doctor --wor
   - **禁 GPL / AGPL / LGPL & 未排除 `.env` 派发**：`codex_task_runner.py validate / tick / watch` 在派发前自动拦截声明 GPL/AGPL/LGPL 许可或含未排除 `.env` 的目录，避免「开源许可限制，不予采用」白耗额度或触发密钥泄露；
   - **400 密钥前置拦截禁反复重试 & 推理断裂自动封存**：`400` 前置拦截不消耗通过率也不新增记录，严禁误点撤回或原地死循环重试；触发「推理缺失/上下文接续失败」自动记入 `UNRECOVERABLE(reasoning_or_context_broken)` 提示新开会话；触发 `403 · codex-auto-review` 自动给出精准 `approvals_reviewer = "user"` 修复指引。
 - 当某条会话 `assistant_rounds / api_rounds >= 68`（`--handoff-rounds`，适配单会话 **80 助手轮 / 95 次调用** 新上限）或最新 `input_tokens >= 180000`（`--handoff-tokens`）时，`check` / `plan` 会标记 `handoff_recommended: true`，`plan` / `resume` / `record-review --unfinished` 会以 `handoff_recommended` 拦截继续硬续，避免撞上 `assistant_turns_limit` 或 250K 压缩墙；命中 `assistant_turns_limit` 属于正常单会话封顶（不扣通过率、不触发 429/403），新开会话即可继续。
-- **新规专项识别（缓存 v20）**：精准区分 429 子类 **`临时请求保护`**（`rate_limit_429_temp_protection`，自动冷却 ≥3 分钟避免高频连发）、单会话上限 **`assistant_turns_limit`**（封存不误触发限流），以及 **`检测到企业内部项目`**（`internal_project_blocked`，单会话停用跳过、不误触发全局 `HALT_403`）。
+- **新规专项识别与硬停机止损（缓存 v20）**：精准区分 429 子类 **`临时请求保护`**（`rate_limit_429_temp_protection`，第 1 次触发降至 1 并发并冷却 ≥3 分钟，**连续第 2 次直接升级全局 `HALT_403` 硬停机并退出有界巡检**，绝不反复撞风控）、单会话上限 **`assistant_turns_limit`**（封存不误触发限流），以及 **`检测到企业内部项目`**（`internal_project_blocked`，单会话停用跳过、不误触发全局 `HALT_403`）。
 - **零盲区中断审计**：`plan --audit-summary` / `plan --json` 新增 `secret_tainted_breakdown`（区分站方真实拒收 `relay_rejected` 与本地正则预警 `local_regex_only`）、`unrecoverable_breakdown`（区分软熔断 `retry_cap` 与硬阻断 `capped_100` / `context_wall` / `missing_tool_history` / `relay_secret`）以及 `masked_interrupted_report`，确保任何被遮蔽的 24 小时内中断会话都不会静默消失；同时精准解析 `turn_aborted.payload.reason = "interrupted"`。
 - **黑名单分类查看与软熔断清理**：
   ```bash
@@ -108,6 +108,12 @@ python3 scripts/codex_relay_guard.py --codex-home "${CODEX_HOME:?}" doctor --wor
    # 换好新 tasks.json 后再恢复派发
    python3 -B scripts/codex_task_runner.py --codex-home "${CODEX_HOME:?}" resume-dispatch --json
    ```
+5. **人工验收有界后台模式（边做其他开发工作、边后台跑 1 条真实任务，跑完自动退出等你审代码）**：
+   ```bash
+   python3 -B scripts/codex_task_runner.py --codex-home "${CODEX_HOME:?}" --max-concurrency 1 \
+     watch --tasks tasks.json --max-new-tasks 1 --stop-when-idle --interval 30
+   ```
+   - `--max-new-tasks N` 限制本次 `watch` 最多只新派 `N` 条任务（推荐 `1`），达到上限后不再读取后续清单；`--stop-when-idle` 在该条任务跑完（含必要的中断恢复）后自动退出，等待你人工审查代码产出；若命中 `HALT_403`（含连续 2 次「临时请求保护」）立即退出返回 `8`。
 - 脚本**原样传递真实工程提示词**（不再给任务追加任何固定模板尾巴或轮数要求，安全守则与 `HANDOFF.md` 规范统一由项目/全局 `AGENTS.md` 承载），默认**仅自动恢复真正中途断流/异常中断的会话**（绝不对已正常结束的会话机械凑轮），子进程原始输出不回显日志，并直接联动 `codex_relay_guard.py` 的全局 429/403 熔断器与 `env_key` 预检。
 
 ### 每 8 分钟规划一次

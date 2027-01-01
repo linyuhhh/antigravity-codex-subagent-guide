@@ -115,25 +115,27 @@ class TestCodexRelayGuard(unittest.TestCase):
 pathlib.Path({str(args_dump_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
 mode = {mode!r}
 if mode == "ok":
-    p = pathlib.Path({str(target_rollout)!r})
-    extra = [
-        {{"type": "turn_context", "payload": {{"turn": 99}}}},
-        {{"type": "event_msg", "payload": {{"type": "task_started"}}}},
-    ] + [
-        item
-        for i in range(8)
-        for item in (
-            {{"type": "token_usage_record", "payload": {{"total_tokens": 9000 + i}}}},
-            {{"type": "response_item", "payload": {{"type": "custom_tool_call", "call_id": f"mk_{{i}}"}}}},
-            {{"type": "response_item", "payload": {{"type": "custom_tool_call_output", "call_id": f"mk_{{i}}"}}}},
-        )
-    ] + [
-        {{"type": "response_item", "payload": {{"type": "message", "role": "assistant", "content": "resume done"}}}},
-        {{"type": "event_msg", "payload": {{"type": "task_complete"}}}},
-    ]
-    with p.open("a", encoding="utf-8") as f:
-        for r in extra:
-            f.write(json.dumps(r) + "\\n")
+    target_str = {str(target_rollout) if target_rollout is not None else ""!r}
+    if target_str:
+        p = pathlib.Path(target_str)
+        extra = [
+            {{"type": "turn_context", "payload": {{"turn": 99}}}},
+            {{"type": "event_msg", "payload": {{"type": "task_started"}}}},
+        ] + [
+            item
+            for i in range(8)
+            for item in (
+                {{"type": "token_usage_record", "payload": {{"total_tokens": 9000 + i}}}},
+                {{"type": "response_item", "payload": {{"type": "custom_tool_call", "call_id": f"mk_{{i}}"}}}},
+                {{"type": "response_item", "payload": {{"type": "custom_tool_call_output", "call_id": f"mk_{{i}}"}}}},
+            )
+        ] + [
+            {{"type": "response_item", "payload": {{"type": "message", "role": "assistant", "content": "resume done"}}}},
+            {{"type": "event_msg", "payload": {{"type": "task_complete"}}}},
+        ]
+        with p.open("a", encoding="utf-8") as f:
+            for r in extra:
+                f.write(json.dumps(r) + "\\n")
     print("mock resume ok")
     sys.exit(0)
 elif mode == "429":
@@ -2320,13 +2322,18 @@ print("ok")
         chk_corp = json.loads(run_cli(self.home, "check", tid_corp, "--json").stdout)
         self.assertEqual((chk_corp["status"], chk_corp["unrecoverable_kind"]), ("UNRECOVERABLE", "internal_project_blocked"))
 
-        # 4) 「临时请求保护」429 子类识别与 >=180s 冷静退避
+        # 4) 「临时请求保护」429 子类识别：首次 >=180s 冷静退避并降至 1 并发，连续 2 次直接硬停机 HALT_403 防反复撞风控
         msg_tp = "HTTP 429 临时请求保护：本次请求暂时受限。避免连续取消或重复发送。冷却结束后可重试。"
         self.assertEqual(guard._classify_cli_failure(msg_tp), "rate_limit_429_temp_protection")
-        st_tp = guard.trip_429(str(self.home), "test temp protection", 4, subtype="rate_limit_429_temp_protection")
+        st_tp = guard.trip_429(str(self.home), "test temp protection 1", 4, subtype="rate_limit_429_temp_protection")
         self.assertEqual(st_tp["state"], "COOLDOWN_429")
         self.assertEqual(st_tp["last_429_subtype"], "rate_limit_429_temp_protection")
+        self.assertEqual(st_tp["recommended_max_concurrency"], 1)
+        self.assertEqual(st_tp["temp_protection_hits"], 1)
         self.assertGreaterEqual(st_tp["cooldown_until"] - time.time(), 175.0)
+        st_tp2 = guard.trip_429(str(self.home), "test temp protection 2", 4, subtype="rate_limit_429_temp_protection")
+        self.assertEqual(st_tp2["state"], "HALT_403")
+        self.assertIn("临时请求保护", st_tp2["last_reason"])
 
 
 if __name__ == "__main__":

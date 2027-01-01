@@ -1739,21 +1739,29 @@ def trip_429(
         return st
     c = int(st.get("consecutive_429") or 0) + 1
     resolved_subtype = subtype or "rate_limit_429"
-    if resolved_subtype == "rate_limit_429_concurrency":
+    tp_hits = int(st.get("temp_protection_hits") or 0)
+    if resolved_subtype == "rate_limit_429_temp_protection":
+        tp_hits += 1
+        if tp_hits >= 2:
+            # 连续触发「临时请求保护」极可能已是风控定性限制（不会自动解除），立刻硬停机等待人工核实，绝不反复试探撞墙！
+            return trip_403(
+                codex_home,
+                f"连续 {tp_hits} 次触发「临时请求保护」(疑似风控定性限制，不会自动解除)，已硬停机待人工核实后再 --reset：{reason}",
+            )
+        backoff = min(600, 180 * (2 ** (c - 1))) + random.randint(10, 25)
+    elif resolved_subtype == "rate_limit_429_concurrency":
         # Concurrency spikes recover much faster once dropped to 1-slot probe
         backoff = min(180, 30 * (2 ** (c - 1))) + random.randint(3, 8)
-    elif resolved_subtype == "rate_limit_429_temp_protection":
-        # 「临时请求保护」需停几分钟别连点重发，首次至少冷却 ~3 分钟
-        backoff = min(600, 180 * (2 ** (c - 1))) + random.randint(10, 25)
     else:
         backoff = min(600, 60 * (2 ** (c - 1))) + random.randint(5, 15)
     cur_cap = int(st.get("recommended_max_concurrency") or base_max_concurrency)
-    new_cap = max(1, cur_cap // 2)
+    new_cap = 1 if resolved_subtype == "rate_limit_429_temp_protection" else max(1, cur_cap // 2)
     ceiling = max(base_max_concurrency, int(st.get("throttle_ceiling") or base_max_concurrency))
     st.update(
         {
             "state": "COOLDOWN_429",
             "consecutive_429": c,
+            "temp_protection_hits": tp_hits,
             "cooldown_until": time.time() + backoff,
             "cooldown_until_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() + backoff)),
             "throttled_by_429": True,
@@ -1793,6 +1801,7 @@ def record_success(codex_home: str | None, base_max_concurrency: int = 20) -> di
             {
                 "state": "OPEN",
                 "consecutive_429": 0,
+                "temp_protection_hits": 0,
                 "cooldown_until": 0.0,
                 "throttled_by_429": False,
                 "recommended_max_concurrency": base_max_concurrency,
@@ -1812,6 +1821,7 @@ def record_success(codex_home: str | None, base_max_concurrency: int = 20) -> di
         {
             "state": "OPEN",
             "consecutive_429": 0,
+            "temp_protection_hits": 0,
             "cooldown_until": 0.0,
             "throttled_by_429": not recovered_full,
             "recommended_max_concurrency": ceiling if recovered_full else new_cap,
@@ -1828,6 +1838,7 @@ def reset_breaker(codex_home: str | None, base_max_concurrency: int = 20) -> dic
     st = {
         "state": "OPEN",
         "consecutive_429": 0,
+        "temp_protection_hits": 0,
         "cooldown_until": 0.0,
         "throttled_by_429": False,
         "recommended_max_concurrency": base_max_concurrency,

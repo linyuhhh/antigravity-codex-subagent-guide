@@ -1,7 +1,7 @@
 {
   "command": "node",
   "args": [
-    "--max-old-space-size=128",
+    "--max-old-space-size=384",
     "server.mjs"
   ],
   "display_name": "Codex 调度台",

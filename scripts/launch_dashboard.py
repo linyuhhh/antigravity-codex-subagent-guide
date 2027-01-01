@@ -39,7 +39,7 @@ def main() -> int:
             webbrowser.open(url)
         except Exception:
             pass
-    return subprocess.call([node, "--max-old-space-size=128", str(server_mjs), "--port", str(args.port)], env=env)
+    return subprocess.call([node, "--max-old-space-size=384", str(server_mjs), "--port", str(args.port)], env=env)
 
 
 if __name__ == "__main__":

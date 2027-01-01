@@ -20,7 +20,7 @@ export function normalizeProfileInput(raw = {}, fallbackId = '') {
   const envKeyName = String(raw.envKeyName || '').trim().replace(/[^A-Za-z0-9_]/g, '');
   const keySourceFile = String(raw.keySourceFile || '').trim();
   const envFile = String(raw.envFile || '').trim();
-  const maxConcurrency = Math.min(20, Math.max(1, Number.parseInt(raw.maxConcurrency, 10) || 2));
+  const maxConcurrency = Math.min(64, Math.max(1, Number.parseInt(raw.maxConcurrency, 10) || 2));
   const maxTargetRounds = Math.min(75, Math.max(15, Number.parseInt(raw.maxTargetRounds, 10) || 20));
   const intervalSec = Math.min(600, Math.max(5, Number.parseInt(raw.intervalSec, 10) || 30));
   const maxNewTasks = Math.max(0, Number.parseInt(raw.maxNewTasks, 10) || 0);

@@ -441,7 +441,7 @@ ${preloadTag}
     <div class="param-grid">
       <div class="field">
         <label for="inConc">并发上限</label>
-        <input id="inConc" type="number" min="1" max="20" value="2" />
+        <input id="inConc" type="number" min="1" max="64" value="2" />
       </div>
       <div class="field">
         <label for="inRounds">早停轮数</label>

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -74,7 +74,137 @@ test('rollout_inspector matches codex_relay_guard exact turn/round counting and 
     assert.equal(res.model, 'gpt-6.3-astra');
     assert.ok(!res.lastSummary.includes('sk-abcdef'));
     assert.equal(res.lastSummary, '全部回归测试 10/10 通过。');
+
+    // Incremental byte-offset append including a split partial JSON line across writes
+    const splitLine = JSON.stringify({ type: 'token_usage_record', payload: { input_tokens: 18500, cached_input_tokens: 15000 } });
+    const half1 = splitLine.slice(0, 28);
+    const half2 = splitLine.slice(28) + '\n';
+    appendFileSync(rpath, half1, 'utf8');
+    const mid = parseRolloutSummary(rpath, { forceFresh: true });
+    assert.equal(mid.assistantRounds, 3);
+
+    appendFileSync(
+      rpath,
+      half2 +
+      JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'c4' } }) + '\n' +
+      JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c4' } }) + '\n',
+      'utf8',
+    );
+    const after = parseRolloutSummary(rpath, { forceFresh: true });
+    assert.equal(after.assistantRounds, 4);
+    assert.equal(after.apiRounds, 4);
+    assert.equal(after.lastInputTokens, 18500);
+    assert.equal(after.missingToolCount, 0);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SSE /api/stream pushes initial state instantly and streams live rollout round increments', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-dash-sse-'));
+  const homeDir = join(dir, 'iso', '.codex_home');
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const sessDir = join(homeDir, 'sessions', String(now.getFullYear()), pad(now.getMonth() + 1), pad(now.getDate()));
+  const workersDir = join(homeDir, 'relay_guard', 'runner_workers');
+  mkdirSync(sessDir, { recursive: true });
+  mkdirSync(workersDir, { recursive: true });
+
+  const tid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const rpath = join(sessDir, `rollout-2027-01-01T22-00-00-${tid}.jsonl`);
+  writeFileSync(
+    rpath,
+    [
+      { type: 'session_meta', payload: { id: tid, cwd: dir } },
+      { type: 'turn_context', payload: { cwd: dir, model: 'gpt-6.3-astra' } },
+      { type: 'event_msg', payload: { type: 'task_started' } },
+      { type: 'token_usage_record', payload: { input_tokens: 10000 } },
+      { type: 'response_item', payload: { type: 'custom_tool_call', call_id: 's1' } },
+      { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 's1' } },
+    ].map(o => JSON.stringify(o)).join('\n') + '\n',
+    'utf8',
+  );
+  writeFileSync(
+    join(workersDir, 'new_sse_demo.json'),
+    JSON.stringify({ id: 'sse-demo-task', kind: 'new', status: 'running', cwd: dir, thread_id: tid, started_at: Date.now() / 1000 }),
+    'utf8',
+  );
+
+  const app = createDashboardServer({
+    port: 0,
+    token: 'sse-test-token',
+    mode: 'standalone',
+    storePath: join(dir, 'profiles.json'),
+    env: { ...process.env, PIRTEN_API_KEY: 'dummy-test' },
+  });
+  const { url } = await app.listen(0);
+  try {
+    // Reject unauthorized SSE
+    const bad = await fetch(`${url}api/stream`);
+    assert.equal(bad.status, 401);
+
+    const h = { 'x-sidecar-token': 'sse-test-token', 'Content-Type': 'application/json' };
+    await fetch(`${url}api/profiles`, {
+      method: 'POST',
+      headers: h,
+      body: JSON.stringify({ profile: { id: 'sse-p', label: 'SSE 测试', codexHome: homeDir }, setActive: true }),
+    });
+
+    const ac = new AbortController();
+    const t0 = Date.now();
+    const res = await fetch(`${url}api/stream?profileId=sse-p&token=sse-test-token`, { signal: ac.signal });
+    assert.equal(res.status, 200);
+    assert.ok(res.headers.get('content-type')?.includes('text/event-stream'));
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    const events = [];
+
+    const readUntil = async (predicate, timeoutMs = 3000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (predicate()) return;
+        const { value, done } = await Promise.race([
+          reader.read(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('sse read timeout')), Math.max(50, deadline - Date.now()))),
+        ]);
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const dataLine = block.split('\n').find(l => l.startsWith('data: '));
+          if (dataLine) events.push(JSON.parse(dataLine.slice(6)));
+        }
+      }
+      assert.ok(predicate(), 'SSE did not receive expected state update in time');
+    };
+
+    // 1) Initial state arrives fast (<1000ms) with assistantRounds === 1
+    await readUntil(() => events.some(e => e.activeWorkers?.[0]?.assistantRounds === 1), 1500);
+    const firstLatency = Date.now() - t0;
+    assert.ok(firstLatency < 1000, `initial SSE took too long: ${firstLatency}ms`);
+
+    // 2) Append a new round to rollout and expect live push within <1200ms
+    const tAppend = Date.now();
+    appendFileSync(
+      rpath,
+      [
+        { type: 'token_usage_record', payload: { input_tokens: 13000 } },
+        { type: 'response_item', payload: { type: 'custom_tool_call', call_id: 's2' } },
+        { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 's2' } },
+      ].map(o => JSON.stringify(o)).join('\n') + '\n',
+      'utf8',
+    );
+    await readUntil(() => events.some(e => e.activeWorkers?.[0]?.assistantRounds === 2), 1500);
+    const pushLatency = Date.now() - tAppend;
+    assert.ok(pushLatency < 1200, `SSE delta push took too long: ${pushLatency}ms`);
+
+    ac.abort();
+  } finally {
+    await app.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

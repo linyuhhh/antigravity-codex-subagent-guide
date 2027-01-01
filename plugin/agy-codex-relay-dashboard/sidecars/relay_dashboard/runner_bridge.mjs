@@ -7,7 +7,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSyn
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { maskSecrets, scanCodexHomeRollouts } from './rollout_inspector.mjs';
+import { invalidateDirIndex, maskSecrets, scanCodexHomeRollouts } from './rollout_inspector.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const slowStatusCache = new Map(); // profileId -> { at, promise, data, error }
@@ -213,6 +213,18 @@ function readJsonSafe(filePath) {
   }
 }
 
+function readLocalAccountQuick(codexHome) {
+  const reg = readJsonSafe(join(codexHome, 'relay_guard', 'account_registry.json'));
+  if (!reg || typeof reg !== 'object') return null;
+  const accounts = reg.accounts && typeof reg.accounts === 'object' ? Object.values(reg.accounts) : [];
+  const norm = String(codexHome || '').toLowerCase();
+  const match = accounts.find(a => String(a?.home || '').toLowerCase() === norm) || accounts[0];
+  if (match && match.account_id) {
+    return { account_id: String(match.account_id), label: String(match.label || '') };
+  }
+  return null;
+}
+
 function readLocalControl(codexHome) {
   const d = readJsonSafe(join(codexHome, 'relay_guard', 'runner_control.json'));
   return {
@@ -302,7 +314,7 @@ function readAllRunnerWorkers(codexHome) {
   return items;
 }
 
-export function createRunnerBridge(env = process.env) {
+export function createRunnerBridge(env = process.env, { onSlowUpdate } = {}) {
   const scripts = locateRepoScripts(env);
   const pythonBin = locatePythonBin(env);
   const codexBin = locateCodexBin(env);
@@ -336,6 +348,9 @@ export function createRunnerBridge(env = process.env) {
         error: res.rc !== 0 && !res.data ? (res.stderr || `status exit ${res.rc}`) : '',
       };
       slowStatusCache.set(profile.id, entry);
+      if (typeof onSlowUpdate === 'function') {
+        try { onSlowUpdate(profile.id); } catch {}
+      }
       return entry;
     }).catch((err) => {
       const entry = { at: Date.now(), promise: null, data: prev?.data || null, error: err?.message || 'status_error' };
@@ -346,7 +361,7 @@ export function createRunnerBridge(env = process.env) {
     return promise;
   }
 
-  async function collectState(profile, { force = false } = {}) {
+  async function collectState(profile, { force = false, waitSlow = false } = {}) {
     if (!profile) throw new Error('未选择调度目录');
     const t0 = Date.now();
     const homeExists = Boolean(profile.codexHome && existsSync(profile.codexHome));
@@ -356,8 +371,8 @@ export function createRunnerBridge(env = process.env) {
     const slowStale = !slowEntry || (Date.now() - slowEntry.at > 15000);
     if (homeExists && (force || slowStale)) {
       const p = refreshSlowStatusBg(profile, { homeExists, tasksExists });
-      // Wait synchronously only on explicit force when there is no cached slow status yet
-      if (force && !slowEntry?.data) {
+      // Never block initial page load or SSE push; only await when explicitly requested
+      if (waitSlow && !slowEntry?.data) {
         slowEntry = await p;
       }
     }
@@ -451,11 +466,38 @@ export function createRunnerBridge(env = process.env) {
 
     const st = slowEntry?.data || {};
     const quickManifest = readQuickManifestSummary(profile.tasksPath, rawWorkers);
+    const quickAcct = homeExists ? readLocalAccountQuick(profile.codexHome) : null;
     const effectiveCap = localBreaker.state === 'HALT_403'
       ? 0
       : Math.min(profile.maxConcurrency, Number(localBreaker.recommended_max_concurrency || profile.maxConcurrency));
 
+    const resumeOverview = st.resume_overview || { candidates_total: 0, eligible_now: 0, blocked_by_reason: {} };
+    const manifestObj = tasksExists ? quickManifest : (st.manifest || quickManifest);
+    const accountObj = st.account || quickAcct || { account_id: homeExists ? '-' : '未初始化' };
+    const doneSlice = doneWorkers.slice(0, 60);
+    const failedSlice = failedWorkers.slice(0, 40);
+
+    // Deterministic content signature (omits fetchedAt/latencyMs) for zero-jitter SSE diffing
+    const sig = JSON.stringify([
+      profile.id,
+      accountObj.account_id,
+      localCtrl.paused,
+      localBreaker.state,
+      localBreaker.consecutive_429 || 0,
+      effectiveCap,
+      watchLock.running,
+      watchLock.pid,
+      resumeOverview.eligible_now || 0,
+      resumeOverview.candidates_total || 0,
+      manifestObj.pending_count || 0,
+      doneWorkers.length,
+      failedWorkers.length,
+      activeWorkers.map(w => [w.id, w.userTurns, w.assistantRounds, w.lastInputTokens, w.touchedFilesCount, w.summary, w.codexPid]),
+      doneSlice.slice(0, 5).map(w => [w.id, w.userTurns, w.assistantRounds, w.finishedStr]),
+    ]);
+
     return {
+      sig,
       fetchedAt: Date.now(),
       fetchedStr: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
       latencyMs: Date.now() - t0,
@@ -464,15 +506,15 @@ export function createRunnerBridge(env = process.env) {
       tasksExists,
       codexBinAvailable: Boolean(codexBin),
       watchLock,
-      account: st.account || { account_id: homeExists ? '-' : '未初始化' },
+      account: accountObj,
       paused: localCtrl.paused,
       pauseReason: localCtrl.pauseReason,
       breaker: localBreaker,
       effectiveMaxConcurrency: effectiveCap,
       liveCodexProcs: activeWorkers.length,
       occupiedSlots: activeWorkers.length,
-      resumeOverview: st.resume_overview || { candidates_total: 0, eligible_now: 0, blocked_by_reason: {} },
-      manifest: tasksExists ? quickManifest : (st.manifest || quickManifest),
+      resumeOverview,
+      manifest: manifestObj,
       counts: {
         active: activeWorkers.length,
         done: doneWorkers.length,
@@ -480,8 +522,8 @@ export function createRunnerBridge(env = process.env) {
         totalWorkers: enriched.length,
       },
       activeWorkers,
-      doneWorkers: doneWorkers.slice(0, 60),
-      failedWorkers: failedWorkers.slice(0, 40),
+      doneWorkers: doneSlice,
+      failedWorkers: failedSlice,
       statusError: slowEntry?.error || '',
     };
   }
@@ -754,6 +796,7 @@ export function createRunnerBridge(env = process.env) {
     codexBin,
     collectState,
     invalidateCache,
+    invalidateDirIndex,
     startWatch,
     pauseWatch,
     resumeDispatch,

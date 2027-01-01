@@ -591,6 +591,13 @@ let editingProfileId = null;
 let lastReportMd = '';
 let paramsDirty = false;
 let toastTimer = null;
+let sseSource = null;
+let sseConnected = false;
+let fallbackTimer = null;
+let lastActiveHtml = '';
+let lastDoneHtml = '';
+let lastIssuesHtml = '';
+let lastPreviewHtml = '';
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
@@ -680,7 +687,8 @@ function renderState(data) {
   }
   const pp = document.getElementById('pausePill');
   pp.style.display = data.paused ? 'inline-flex' : 'none';
-  document.getElementById('updatedAt').textContent = '更新 ' + (data.fetchedStr || '') + (typeof data.latencyMs === 'number' ? ' · ' + data.latencyMs + 'ms' : '');
+  const streamTag = sseConnected ? '⚡ 实时流 ' : '更新 ';
+  document.getElementById('updatedAt').textContent = streamTag + (data.fetchedStr || '') + (typeof data.latencyMs === 'number' ? ' · ' + data.latencyMs + 'ms' : '');
 
   document.getElementById('kpiActive').textContent = data.counts.active + ' / ' + data.effectiveMaxConcurrency;
   document.getElementById('kpiDone').textContent = data.counts.done;
@@ -693,13 +701,14 @@ function renderState(data) {
   document.getElementById('btnPause').disabled = Boolean(data.paused);
   document.getElementById('btnResume').disabled = !data.paused;
 
-  // Active workers
+  // Active workers (diff-guard to avoid DOM flicker)
   document.getElementById('activeTitle').textContent = '运行中任务 (' + data.activeWorkers.length + ')';
   const activeEl = document.getElementById('activeList');
+  let nextActiveHtml;
   if (data.activeWorkers.length === 0) {
-    activeEl.innerHTML = '<div class="empty">' + (data.homeExists ? '当前没有运行中的 Codex 任务' : '该 CODEX_HOME 目录尚未初始化，可点击“编辑”初始化') + '</div>';
+    nextActiveHtml = '<div class="empty">' + (data.homeExists ? '当前没有运行中的 Codex 任务' : '该 CODEX_HOME 目录尚未初始化，可点击“编辑”初始化') + '</div>';
   } else {
-    activeEl.innerHTML = data.activeWorkers.map(w => {
+    nextActiveHtml = data.activeWorkers.map(w => {
       const pct = Math.min(100, Math.round((w.assistantRounds / 80) * 100));
       const rc = roundClass(w.userTurns, w.assistantRounds);
       const barCls = w.assistantRounds >= 80 ? 'err' : (w.assistantRounds >= 68 ? 'warn' : '');
@@ -726,13 +735,18 @@ function renderState(data) {
       '</div>';
     }).join('');
   }
+  if (nextActiveHtml !== lastActiveHtml) {
+    lastActiveHtml = nextActiveHtml;
+    activeEl.innerHTML = nextActiveHtml;
+  }
 
   // Done workers
   const doneEl = document.getElementById('pane-done');
+  let nextDoneHtml;
   if (data.doneWorkers.length === 0) {
-    doneEl.innerHTML = '<div class="empty">暂无已完成记录</div>';
+    nextDoneHtml = '<div class="empty">暂无已完成记录</div>';
   } else {
-    doneEl.innerHTML = data.doneWorkers.map(w => {
+    nextDoneHtml = data.doneWorkers.map(w => {
       const rc = roundClass(w.userTurns, w.assistantRounds);
       return '<div class="compact-row">' +
         '<div style="min-width:0;flex:1;">' +
@@ -745,6 +759,10 @@ function renderState(data) {
         '</div>' +
       '</div>';
     }).join('');
+  }
+  if (nextDoneHtml !== lastDoneHtml) {
+    lastDoneHtml = nextDoneHtml;
+    doneEl.innerHTML = nextDoneHtml;
   }
 
   // Issues & resume
@@ -762,14 +780,22 @@ function renderState(data) {
       '<div style="display:flex;gap:5px;"><span class="pill err">' + esc(w.errorKind || w.status) + '</span><span class="pill muted">用' + w.userTurns + '·助' + w.assistantRounds + '</span></div>' +
     '</div>');
   }
-  issEl.innerHTML = issParts.length ? issParts.join('') : '<div class="empty">当前无待回补或异常失败记录</div>';
+  const nextIssuesHtml = issParts.length ? issParts.join('') : '<div class="empty">当前无待回补或异常失败记录</div>';
+  if (nextIssuesHtml !== lastIssuesHtml) {
+    lastIssuesHtml = nextIssuesHtml;
+    issEl.innerHTML = nextIssuesHtml;
+  }
 
   // Pending preview
   const prevEl = document.getElementById('pendingPreview');
   const previews = data.manifest?.pending_preview || [];
-  prevEl.innerHTML = previews.length
+  const nextPreviewHtml = previews.length
     ? previews.map(id => '<span class="pill muted">' + esc(id) + '</span>').join('')
     : '<span style="color:var(--muted);font-size:11px;">暂无待派任务</span>';
+  if (nextPreviewHtml !== lastPreviewHtml) {
+    lastPreviewHtml = nextPreviewHtml;
+    prevEl.innerHTML = nextPreviewHtml;
+  }
 }
 
 let pollInFlight = false;
@@ -788,12 +814,60 @@ async function pollState({ force = false } = {}) {
   }
 }
 
-async function refreshAll({ force = false } = {}) {
+function stopFallbackPoll() {
+  if (fallbackTimer) {
+    clearInterval(fallbackTimer);
+    fallbackTimer = null;
+  }
+}
+
+function startFallbackPoll() {
+  if (fallbackTimer) return;
+  fallbackTimer = setInterval(() => {
+    if (!document.hidden && !sseConnected) pollState();
+  }, 1500);
+}
+
+function connectStream(profileId) {
+  if (sseSource) {
+    try { sseSource.close(); } catch {}
+    sseSource = null;
+  }
+  sseConnected = false;
+  if (!profileId || typeof EventSource === 'undefined') {
+    startFallbackPoll();
+    return;
+  }
+  const streamUrl = '/api/stream?profileId=' + encodeURIComponent(profileId) + (TOKEN ? '&token=' + encodeURIComponent(TOKEN) : '');
+  const es = new EventSource(streamUrl);
+  sseSource = es;
+  es.onopen = () => {
+    sseConnected = true;
+    stopFallbackPoll();
+  };
+  es.addEventListener('state', (ev) => {
+    sseConnected = true;
+    stopFallbackPoll();
+    try {
+      renderState(JSON.parse(ev.data));
+    } catch {}
+  });
+  es.onerror = () => {
+    sseConnected = false;
+    startFallbackPoll();
+  };
+}
+
+async function refreshAll({ force = false, reconnect = false } = {}) {
   try {
     const pRes = await api('/api/profiles');
+    const prevId = profilesState.activeProfileId;
     profilesState = pRes;
     renderProfilesDropdown();
-    await pollState({ force });
+    if (reconnect || !sseSource || prevId !== profilesState.activeProfileId) {
+      connectStream(profilesState.activeProfileId);
+    }
+    if (force) await pollState({ force: true });
   } catch (err) {
     showToast(err.message, 'err');
   }
@@ -1035,10 +1109,7 @@ document.getElementById('btnDeleteProfile').addEventListener('click', async () =
 
 document.getElementById('modeBadge').textContent = (BOOT.mode === 'sidecar' ? '侧栏 · v' : 'Web · v') + BOOT.version;
 
-refreshAll({ force: true });
-setInterval(() => {
-  if (!document.hidden) pollState();
-}, 1500);
+refreshAll({ force: false, reconnect: true });
 </script>
 </body>
 </html>`;

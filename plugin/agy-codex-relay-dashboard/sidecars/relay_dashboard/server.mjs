@@ -324,6 +324,7 @@ export function createDashboardServer({
         if (req.method === 'POST' && pathname === '/api/profiles') {
           const body = await readJsonBody(req, 32768);
           const pInput = body.profile || {};
+          const prevProfile = pInput.id ? store.get(pInput.id) : null;
           if (body.initDir && pInput.codexHome) {
             bridge.initIsolatedProfile({
               codexHome: pInput.codexHome,
@@ -331,9 +332,18 @@ export function createDashboardServer({
             });
           }
           const saved = store.upsert(pInput, { setActive: Boolean(body.setActive) });
+          const nextProfile = store.get(pInput.id || saved.activeProfileId);
+          let watchReload = { reloaded: false };
+          if (nextProfile && nextProfile.codexHome) {
+            try {
+              watchReload = await bridge.hotReloadWatchIfRunning(prevProfile, nextProfile);
+            } catch (reloadErr) {
+              watchReload = { reloaded: false, error: reloadErr?.message || String(reloadErr) };
+            }
+          }
           bridge.invalidateCache();
           void sseHub.broadcast(saved.activeProfileId, { force: true });
-          sendJson(res, 200, saved);
+          sendJson(res, 200, { ...saved, watchReload });
           return;
         }
         if (req.method === 'DELETE' && pathname.startsWith('/api/profiles/')) {

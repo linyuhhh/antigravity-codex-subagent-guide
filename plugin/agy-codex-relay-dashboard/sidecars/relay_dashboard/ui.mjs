@@ -885,9 +885,9 @@ async function saveCurrentParams() {
     stopWhenIdle: document.getElementById('inStopIdle').checked,
     tasksPath: document.getElementById('inTasksPath').value.trim(),
   };
-  await api('/api/profiles', { method: 'POST', body: JSON.stringify({ profile: updated, setActive: true }) });
+  const res = await api('/api/profiles', { method: 'POST', body: JSON.stringify({ profile: updated, setActive: true }) });
   paramsDirty = false;
-  showToast('调度参数已保存');
+  showToast(res?.watchReload?.reloaded ? (res.watchReload.message || '参数已保存并热重载巡检进程') : '调度参数已保存');
   await refreshAll({ force: true });
 }
 

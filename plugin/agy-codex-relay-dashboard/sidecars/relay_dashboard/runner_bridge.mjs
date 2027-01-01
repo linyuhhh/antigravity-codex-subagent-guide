@@ -556,7 +556,7 @@ export function createRunnerBridge(env = process.env, { onSlowUpdate } = {}) {
     };
   }
 
-  async function startWatch(profile) {
+  async function startWatch(profile, { preservePause = false } = {}) {
     if (!profile?.codexHome || !existsSync(profile.codexHome)) {
       throw new Error('目标 CODEX_HOME 目录不存在，请先创建或初始化配置');
     }
@@ -568,11 +568,13 @@ export function createRunnerBridge(env = process.env, { onSlowUpdate } = {}) {
       throw new Error(`该目录已有运行中的 watch 巡检进程 (PID ${lock.pid})，无需重复启动`);
     }
     const childEnv = buildChildEnv(profile, env);
-    // Automatically unpause if user explicitly clicked Start
-    await runPythonJson(pythonBin, [
-      scripts.runnerPath, '--codex-home', profile.codexHome, '--max-concurrency', String(profile.maxConcurrency),
-      'resume-dispatch', '--json',
-    ], { env: childEnv, timeoutMs: 10000 });
+    // Automatically unpause if user explicitly clicked Start (preserve pause state during param hot-reload)
+    if (!preservePause) {
+      await runPythonJson(pythonBin, [
+        scripts.runnerPath, '--codex-home', profile.codexHome, '--max-concurrency', String(profile.maxConcurrency),
+        'resume-dispatch', '--json',
+      ], { env: childEnv, timeoutMs: 10000 });
+    }
 
     const args = [
       '-u', '-B', scripts.runnerPath,
@@ -643,6 +645,52 @@ export function createRunnerBridge(env = process.env, { onSlowUpdate } = {}) {
     }
     invalidateCache(profile.id);
     return { ok: true, watchStopped: true, message: '已停止空闲中的 watch 巡检进程。' };
+  }
+
+  async function hotReloadWatchIfRunning(prevProfile, nextProfile) {
+    if (!nextProfile?.codexHome || !existsSync(nextProfile.codexHome)) {
+      return { reloaded: false };
+    }
+    const lock = readWatchLockInfo(nextProfile.codexHome);
+    if (!lock.running || lock.pid <= 0) {
+      return { reloaded: false };
+    }
+    const watchKeys = [
+      'maxConcurrency',
+      'maxTargetRounds',
+      'intervalSec',
+      'maxNewTasks',
+      'stopWhenIdle',
+      'tasksPath',
+      'model',
+      'reasoningEffort',
+      'hours',
+    ];
+    const changed = !prevProfile || watchKeys.some(k => prevProfile[k] !== nextProfile[k]);
+    if (!changed) {
+      return { reloaded: false };
+    }
+    const wasPaused = readLocalControl(nextProfile.codexHome).paused;
+    try {
+      process.kill(lock.pid, 'SIGTERM');
+    } catch {}
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline && isPidAlive(lock.pid)) {
+      await new Promise(r => setTimeout(r, 80));
+    }
+    if (isPidAlive(lock.pid)) {
+      return { reloaded: false, error: `旧巡检进程 PID ${lock.pid} 未能在 2.5s 内退出，未重复拉起` };
+    }
+    try {
+      unlinkSync(join(nextProfile.codexHome, 'relay_guard', 'runner_watch.lock'));
+    } catch {}
+    const started = await startWatch(nextProfile, { preservePause: wasPaused });
+    return {
+      reloaded: true,
+      oldPid: lock.pid,
+      pid: started.pid,
+      message: `已热重载巡检进程（并发 ${nextProfile.maxConcurrency}，早停 ${nextProfile.maxTargetRounds} 轮，不断开运行中任务）`,
+    };
   }
 
   async function resetBreaker(profile) {
@@ -826,6 +874,7 @@ export function createRunnerBridge(env = process.env, { onSlowUpdate } = {}) {
     invalidateCache,
     invalidateDirIndex,
     startWatch,
+    hotReloadWatchIfRunning,
     pauseWatch,
     resumeDispatch,
     stopWatchGraceful,

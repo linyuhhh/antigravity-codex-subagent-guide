@@ -616,6 +616,16 @@ async function api(path, opts = {}) {
   if (TOKEN) headers['x-sidecar-token'] = TOKEN;
   if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
   const res = await fetch(path, { ...opts, headers });
+  if (res.status === 401 && BOOT.mode === 'standalone' && !urlToken) {
+    const up = document.getElementById('updatedAt');
+    if (up) up.textContent = '⚠ 服务已重启，正在自动刷新...';
+    const lastReload = Number(sessionStorage.getItem('relay_dash_401_reload') || 0);
+    if (Date.now() - lastReload > 4000) {
+      sessionStorage.setItem('relay_dash_401_reload', String(Date.now()));
+      setTimeout(() => location.reload(), 250);
+    }
+    throw new Error('面板服务已重启，正在自动刷新页面');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || ('请求失败 HTTP ' + res.status));
   return data;
@@ -854,7 +864,10 @@ function connectStream(profileId) {
   });
   es.onerror = () => {
     sseConnected = false;
+    const up = document.getElementById('updatedAt');
+    if (up) up.textContent = '⚠ 实时流断开，重连中...';
     startFallbackPoll();
+    void pollState();
   };
 }
 

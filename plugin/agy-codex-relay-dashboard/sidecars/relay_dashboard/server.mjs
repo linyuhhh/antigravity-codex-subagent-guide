@@ -5,7 +5,7 @@
  * Uses fs.watch + 250ms byte-offset active tailing + Server-Sent Events (/api/stream) for ~50-250ms live updates.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, watch } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, watch } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -15,6 +15,15 @@ import { createRunnerBridge } from './runner_bridge.mjs';
 import { renderDashboardHtml } from './ui.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+
+function appendServerLog(level, msg, env = process.env) {
+  try {
+    const appData = env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
+    const dir = join(appData, 'plugin_data', 'agy-codex-relay-dashboard');
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, 'server.log'), `[${new Date().toISOString()}] [${level}] ${msg}\n`, 'utf8');
+  } catch {}
+}
 
 function readPluginVersion() {
   try {
@@ -157,6 +166,10 @@ function createSseHub(store, bridge) {
       const payload = `event: state\ndata: ${JSON.stringify(state)}\n\n`;
       const targets = forceClient ? [forceClient] : [...room.clients];
       for (const client of targets) {
+        if (client.res.destroyed || client.res.writableEnded) {
+          room.clients.delete(client);
+          continue;
+        }
         if (!force && !forceClient && client.lastSig === state.sig) continue;
         client.lastSig = state.sig;
         try {
@@ -180,15 +193,29 @@ function createSseHub(store, bridge) {
   }
 
   function subscribe(profileId, req, res) {
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
-    res.write(': connected\n\n');
-
     let room = rooms.get(profileId);
+    const client = { res, lastSig: '' };
+    const onClose = () => {
+      const r = rooms.get(profileId);
+      if (!r) return;
+      r.clients.delete(client);
+      if (r.clients.size === 0) closeRoom(profileId);
+    };
+    req.on('close', onClose);
+    res.on('error', onClose);
+
+    try {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.write(': connected\n\n');
+    } catch {
+      return;
+    }
+
     if (!room) {
       room = {
         clients: new Set(),
@@ -204,6 +231,10 @@ function createSseHub(store, bridge) {
       attachWatchers(profileId, room);
       room.pingTimer = setInterval(() => {
         for (const c of [...room.clients]) {
+          if (c.res.destroyed || c.res.writableEnded) {
+            room.clients.delete(c);
+            continue;
+          }
           try { c.res.write(': ping\n\n'); } catch { room.clients.delete(c); }
         }
         if (room.clients.size === 0) closeRoom(profileId);
@@ -211,15 +242,7 @@ function createSseHub(store, bridge) {
       room.pingTimer.unref?.();
     }
 
-    const client = { res, lastSig: '' };
     room.clients.add(client);
-
-    const onClose = () => {
-      room.clients.delete(client);
-      if (room.clients.size === 0) closeRoom(profileId);
-    };
-    req.on('close', onClose);
-    res.on('error', onClose);
 
     // Push immediate initial snapshot (<25ms) and start adaptive tail loop
     void broadcast(profileId, { force: false, forceClient: client }).then(() => {
@@ -432,6 +455,13 @@ export function createDashboardServer({
     }
   });
 
+  server.on('clientError', (_err, socket) => {
+    try {
+      if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    } catch {}
+    try { socket.destroy(); } catch {}
+  });
+
   return {
     server,
     token: cleanToken,
@@ -491,10 +521,23 @@ if (isDirectRun) {
     env: process.env,
   });
 
+  process.on('uncaughtException', (err) => {
+    appendServerLog('uncaughtException', err?.stack || String(err));
+  });
+  process.on('unhandledRejection', (reason) => {
+    appendServerLog('unhandledRejection', reason?.stack || String(reason));
+  });
+
   app.listen(listenPort).then(({ port, url }) => {
-    console.log(`[relay-dashboard] ready mode=${mode} url=${url} port=${port}`);
+    appendServerLog('info', `ready mode=${mode} url=${url} port=${port} pid=${process.pid}`);
+    try { console.log(`[relay-dashboard] ready mode=${mode} url=${url} port=${port}`); } catch {}
   }).catch((err) => {
-    console.error(`[relay-dashboard] failed to start: ${err.message}`);
+    if (err && err.code === 'EADDRINUSE' && mode === 'standalone') {
+      appendServerLog('info', `port ${listenPort} already in use; exiting duplicate standalone launcher`);
+      process.exit(0);
+    }
+    appendServerLog('fatal', `failed to start: ${err?.message || String(err)}`);
+    try { console.error(`[relay-dashboard] failed to start: ${err.message}`); } catch {}
     process.exit(1);
   });
 
